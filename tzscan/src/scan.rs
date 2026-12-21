@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
-use tzdata_formats::source::{self, Group, MAX_TZIF_LEN};
+use tzdata_formats::source::{self, Group, MAX_TZIF_LEN, Problem, Release};
 use tzdata_formats::{icu, jdk};
-use tzdata_model::{Dataset, Window};
+use tzdata_model::{TzdbInstance, Window};
 
 /// Archives larger than this are not opened.
 const MAX_ARCHIVE_LEN: u64 = 64 << 20;
@@ -44,24 +44,14 @@ pub struct Copy {
     /// `archive!/tree`.
     pub location: String,
     pub kind: CopyKind,
-    pub version: Option<String>,
-    pub version_source: Option<String>,
+    pub release: Option<Release>,
     /// Zones the copy declares, even when their contents cannot be read yet.
     pub zone_count: usize,
     /// Expanded contents, for the kinds that can be read.
-    pub dataset: Option<Dataset>,
+    pub tzdb: Option<TzdbInstance>,
+    /// Entries that looked like zones but could not be read.
+    pub problems: Vec<Problem>,
     pub note: Option<String>,
-}
-
-impl Copy {
-    fn set_version(&mut self, version: String, source: String) {
-        if let Some(ds) = &mut self.dataset {
-            ds.version = Some(version.clone());
-            ds.version_source = Some(source.clone());
-        }
-        self.version = Some(version);
-        self.version_source = Some(source);
-    }
 }
 
 /// A time zone named in application configuration.
@@ -137,10 +127,10 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                 out.copies.push(Copy {
                     location,
                     kind: CopyKind::Icu,
-                    version: None,
-                    version_source: None,
+                    release: None,
                     zone_count: 0,
-                    dataset: None,
+                    tzdb: None,
+                    problems: Vec::new(),
                     note: Some(match version {
                         Some(v) => format!("{v} data; tz release not read yet"),
                         None => "ICU data; tz release not read yet".into(),
@@ -168,8 +158,8 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                         } else {
                             format!("{location}!/{}", group.root)
                         };
-                        if is_zip && let Some((v, s)) = source::detect_zip_version(&real) {
-                            copy.set_version(v, s);
+                        if is_zip {
+                            copy.release = source::detect_zip_version(&real);
                         }
                         out.copies.push(copy);
                     }
@@ -190,9 +180,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
     for group in source::group_entries(tzif) {
         let mut copy = tree_copy(&group, CopyKind::Zoneinfo, window);
         copy.location = format!("/{}", group.root);
-        if let Some((v, s)) = source::detect_dir_version(&root.join(&group.root)) {
-            copy.set_version(v, s);
-        }
+        copy.release = source::detect_dir_version(&root.join(&group.root));
         out.copies.push(copy);
     }
     out.copies.sort_by(|a, b| a.location.cmp(&b.location));
@@ -200,14 +188,14 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
 }
 
 fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> Copy {
-    let dataset = source::dataset_from_entries(&group.entries, window);
+    let (tzdb, problems) = source::tzdb_from_entries(&group.entries, window);
     Copy {
         location: String::new(),
         kind,
-        version: None,
-        version_source: None,
-        zone_count: dataset.zones.len(),
-        dataset: Some(dataset),
+        release: None,
+        zone_count: tzdb.zones().len(),
+        tzdb: Some(tzdb),
+        problems,
         note: None,
     }
 }
@@ -217,10 +205,10 @@ fn jdk_copy(path: &Path, location: String) -> Copy {
     Copy {
         location,
         kind: CopyKind::Jdk,
-        version: header.as_ref().map(|h| h.versions.join(",")),
-        version_source: header.as_ref().map(|_| "tzdb.dat header".into()),
+        release: header.as_ref().map(|h| Release { label: h.versions.join(","), source: "tzdb.dat header".into() }),
         zone_count: header.as_ref().map_or(0, |h| h.region_ids.len()),
-        dataset: None,
+        tzdb: None,
+        problems: Vec::new(),
         note: Some(if header.is_some() { "rules not read yet" } else { "unreadable tzdb.dat" }.into()),
     }
 }

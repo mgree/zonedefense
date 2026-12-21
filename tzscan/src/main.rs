@@ -13,10 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{Class, DatasetDiff, Options, Side, ZoneDiff, compare_datasets, known, render};
+use tzdata_compare::{Class, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, known, render};
 use tzdata_formats::source::{LoadError, load_path};
-use tzdata_model::civil::{format_date, format_utc, parse_time};
-use tzdata_model::{Dataset, Window};
+use tzdata_model::civil::{UtcDate, parse_time};
+use tzdata_model::{ContentHash, Timestamp, TzdbInstance, Window};
 
 use crate::inuse::InUse;
 use crate::scan::{CopyKind, Scan};
@@ -46,7 +46,7 @@ struct Cli {
     /// Flat root filesystem tar to scan, such as `crane export` output.
     #[arg(long, value_name = "FILE")]
     rootfs_tar: Option<PathBuf>,
-    /// Dataset to compare every copy against, on the host running tzscan.
+    /// Copy of time zone data to compare every copy against, on the host running tzscan.
     #[arg(long, value_name = "PATH")]
     reference: Option<PathBuf>,
     /// Treat this zone as in use; repeatable.
@@ -60,7 +60,7 @@ struct Cli {
     exclude: Vec<PathBuf>,
     #[arg(long, default_value_t = 1970)]
     from_year: i64,
-    #[arg(long, default_value_t = 2050)]
+    #[arg(long, default_value_t = 2100)]
     to_year: i64,
     /// Classify relative to this time instead of the clock.
     #[arg(long)]
@@ -121,7 +121,7 @@ struct CopyReport<'a> {
     version: Option<&'a str>,
     version_source: Option<&'a str>,
     zones: usize,
-    fingerprint: Option<String>,
+    fingerprint: Option<ContentHash>,
     note: Option<&'a str>,
     is_reference: bool,
     /// Same content as the reference.
@@ -160,7 +160,7 @@ struct Finding<'a> {
     /// Differences in zones in use (every zone with --all-zones).
     reported: Vec<ZoneDiff>,
     #[serde(skip)]
-    diff: DatasetDiff,
+    diff: TzdbDiff,
 }
 
 #[derive(Serialize)]
@@ -168,9 +168,9 @@ struct Report<'a> {
     scanned: String,
     files_seen: u64,
     unreadable: u64,
-    window_start: String,
-    window_end: String,
-    now: String,
+    window_start: UtcDate,
+    window_end: UtcDate,
+    now: Timestamp,
     reference: Option<String>,
     reference_version: Option<&'a str>,
     in_use: &'a [InUse],
@@ -220,7 +220,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let window = Window::years(cli.from_year, cli.to_year);
     let now = match &cli.now {
         Some(s) => parse_time(s).ok_or_else(|| Error::BadNow(s.clone()))?,
-        None => SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::ClockBeforeEpoch)?.as_secs() as i64,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::ClockBeforeEpoch)
+            .map(|d| Timestamp::from_unix_secs(d.as_secs() as i64))?,
     };
     let opts = Options { now, recent_secs: cli.recent_years * 365 * 86_400 };
 
@@ -254,12 +257,19 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let scan = scan::scan(&root, &excludes, window);
 
     let external_reference = match &cli.reference {
-        Some(p) => Some(load_path(p, window).map_err(Error::Reference)?.dataset),
+        Some(p) => Some(load_path(p, window).map_err(Error::Reference)?),
         None => None,
     };
     let reference_idx = if external_reference.is_some() { None } else { pick_reference(&scan) };
-    let reference: Option<&Dataset> =
-        external_reference.as_ref().or_else(|| reference_idx.and_then(|i| scan.copies[i].dataset.as_ref()));
+    let reference: Option<&TzdbInstance> = match &external_reference {
+        Some(loaded) => Some(&loaded.tzdb),
+        None => reference_idx.and_then(|i| scan.copies[i].tzdb.as_ref()),
+    };
+    let reference_release: Option<&str> = match &external_reference {
+        Some(loaded) => loaded.release.as_ref(),
+        None => reference_idx.and_then(|i| scan.copies[i].release.as_ref()),
+    }
+    .map(|r| r.label.as_str());
     let reference_name = match (&cli.reference, reference_idx) {
         (Some(p), _) => Some(p.display().to_string()),
         (None, Some(i)) => Some(scan.copies[i].location.clone()),
@@ -275,32 +285,32 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let mut failed = false;
     let threshold = cli.fail_on.threshold();
     for (i, copy) in scan.copies.iter().enumerate() {
-        let fp = copy.dataset.as_ref().map(|d| d.fingerprint());
+        let fp = copy.tzdb.as_ref().map(|d| d.fingerprint());
         let is_reference = reference_idx == Some(i);
-        let label_differs = copy.dataset.is_none()
-            && copy.version.is_some()
-            && reference.and_then(|r| r.version.as_ref()).is_some_and(|rv| copy.version.as_deref() != Some(rv));
+        let label = copy.release.as_ref().map(|r| r.label.as_str());
+        let label_differs =
+            copy.tzdb.is_none() && label.is_some() && reference_release.is_some_and(|rv| label != Some(rv));
         copies.push(CopyReport {
             location: &copy.location,
             kind: copy.kind,
-            version: copy.version.as_deref(),
-            version_source: copy.version_source.as_deref(),
+            version: label,
+            version_source: copy.release.as_ref().map(|r| r.source.as_str()),
             zones: copy.zone_count,
-            fingerprint: fp.map(|f| f.hex()),
+            fingerprint: fp,
             note: copy.note.as_deref(),
             is_reference,
             matches_reference: fp.zip(reference_fp).map(|(a, b)| a == b),
             label_differs,
             partial: false,
-            problems: copy.dataset.as_ref().map_or(0, |d| d.problems.len()),
+            problems: copy.problems.len(),
         });
-        let (Some(ds), Some(r)) = (&copy.dataset, reference) else { continue };
-        let partial = ds.zones.len() * 2 < r.zones.len();
+        let (Some(ds), Some(r)) = (&copy.tzdb, reference) else { continue };
+        let partial = ds.zones().len() * 2 < r.zones().len();
         copies.last_mut().unwrap().partial = partial;
         let mut diff = if is_reference || fp == reference_fp {
-            DatasetDiff { window, now, compared: ds.zones.len(), identical: ds.zones.len(), diffs: Vec::new() }
+            TzdbDiff { window, now, compared: ds.zones().len(), identical: ds.zones().len(), diffs: Vec::new() }
         } else {
-            compare_datasets(ds, r, &opts, None)
+            compare_tzdbs(ds, r, &opts, None)
         };
         if partial {
             diff.diffs.retain(|d| !(d.class == Class::Missing && d.only_in == Some(Side::Right)));
@@ -309,11 +319,11 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
         // A zone in use that a full copy lacks fails to load, whatever the reference has.
         if !partial {
-            for zone in in_use_names.iter().filter(|z| !ds.zones.contains_key(*z)) {
+            for zone in in_use_names.iter().filter(|z| !ds.zones().contains_key(*z)) {
                 if reported.iter().any(|d| d.name == *zone) {
                     continue;
                 }
-                let alias = known::aliases(zone).into_iter().find(|a| ds.zones.contains_key(*a));
+                let alias = known::aliases(zone).into_iter().find(|a| ds.zones().contains_key(*a));
                 let missing = ZoneDiff {
                     name: zone.clone(),
                     class: Class::Missing,
@@ -330,10 +340,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             }
         }
         let coverage = partial.then(|| Coverage {
-            zones: ds.zones.len(),
-            reference_zones: r.zones.len(),
-            names: (ds.zones.len() <= COVERAGE_NAMES).then(|| ds.zones.keys().cloned().collect()),
-            lacks_in_use: in_use_names.iter().filter(|z| !ds.zones.contains_key(*z)).cloned().collect(),
+            zones: ds.zones().len(),
+            reference_zones: r.zones().len(),
+            names: (ds.zones().len() <= COVERAGE_NAMES).then(|| ds.zones().keys().cloned().collect()),
+            lacks_in_use: in_use_names.iter().filter(|z| !ds.zones().contains_key(*z)).cloned().collect(),
         });
         if diff.diffs.is_empty() && coverage.is_none() {
             continue;
@@ -354,11 +364,11 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         scanned,
         files_seen: scan.files_seen,
         unreadable: scan.unreadable,
-        window_start: format_date(window.start),
-        window_end: format_date(window.end),
-        now: format_utc(now),
+        window_start: window.start.date(),
+        window_end: window.end.date(),
+        now,
         reference: reference_name,
-        reference_version: reference.and_then(|r| r.version.as_deref()),
+        reference_version: reference_release,
         in_use: &in_use,
         notes: &notes,
         copies,
@@ -379,14 +389,14 @@ fn is_in_use(d: &ZoneDiff, in_use: &[String]) -> bool {
 /// The scanned system's /usr/share/zoneinfo, else the tree with the most zones (ties
 /// broken by the latest release label).
 fn pick_reference(scan: &Scan) -> Option<usize> {
-    let readable = || scan.copies.iter().enumerate().filter(|(_, c)| c.dataset.is_some());
+    let readable = || scan.copies.iter().enumerate().filter(|(_, c)| c.tzdb.is_some());
     readable()
         .find(|(_, c)| c.location == "/usr/share/zoneinfo")
-        .or_else(|| readable().max_by_key(|(_, c)| (c.zone_count, c.version.clone())))
+        .or_else(|| readable().max_by_key(|(_, c)| (c.zone_count, c.release.as_ref().map(|r| r.label.clone()))))
         .map(|(i, _)| i)
 }
 
-fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&Dataset>) -> String {
+fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstance>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable);
     let _ = writeln!(out, "window {} to {}, now {}", r.window_start, r.window_end, r.now);
@@ -407,7 +417,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&Dataset>) -
         out.push_str("  none found (use --zone to name some)\n");
     }
     for u in r.in_use {
-        let missing = reference.is_some_and(|d| !d.zones.contains_key(&u.zone));
+        let missing = reference.is_some_and(|d| !d.zones().contains_key(&u.zone));
         let _ = writeln!(
             out,
             "  {}{}  ({})",
@@ -436,7 +446,11 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&Dataset>) -
                 None => c.note.unwrap_or("").to_string(),
             }
         };
-        let content = c.fingerprint.as_deref().map_or("-".to_string(), |f| f[..12].to_string());
+        let short = c.fingerprint.map(|f| f.short());
+        let content: &dyn std::fmt::Display = match &short {
+            Some(s) => s,
+            None => &"-",
+        };
         let _ = writeln!(
             out,
             "  {:<loc_w$}  {:<8} {:<8} {:>4} zones  {:<12}  {}",
