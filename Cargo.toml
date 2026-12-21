@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/tzdata-model",
     "crates/tzdata-formats",
+    "crates/tzdata-model",
     "crates/tzdata-compare",
+    "tzdiff",
 ]
 
 [workspace.package]

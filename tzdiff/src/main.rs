@@ -1,0 +1,216 @@
+//! tzdiff: compare two time zone datasets and classify the differences.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, ValueEnum};
+use serde::Serialize;
+use thiserror::Error;
+use tzdata_compare::{Class, DatasetDiff, Options, compare_datasets, render};
+use tzdata_formats::source::{LoadError, Loaded, load_path};
+use tzdata_model::Window;
+use tzdata_model::civil::{format_date, format_utc, parse_time};
+
+/// Compare two time zone datasets in canonical form and classify the differences.
+///
+/// Each source may be a zoneinfo directory, a zip or tar(.gz) archive of TZif files
+/// (such as Go's zoneinfo.zip or dateutil's tarball), or a single TZif file. Zones are
+/// expanded over a common window, so fat and slim TZif files, and leap-second "right"
+/// files, compare equal when they describe the same times.
+///
+/// Exit status: 0 if no difference reaches --fail-on, 1 if one does, 2 on error.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// The first dataset (called "left" in the report).
+    left: PathBuf,
+    /// The second dataset (called "right" in the report).
+    right: PathBuf,
+    /// First year of the comparison window.
+    #[arg(long, default_value_t = 1970)]
+    from_year: i64,
+    /// Year at which the comparison window ends (exclusive).
+    #[arg(long, default_value_t = 2050)]
+    to_year: i64,
+    /// Classify relative to this time instead of the clock: YYYY-MM-DD, an RFC 3339 UTC
+    /// time, or Unix seconds.
+    #[arg(long)]
+    now: Option<String>,
+    /// Past differences ending within this many years count as "recent".
+    #[arg(long, default_value_t = 5)]
+    recent_years: i64,
+    /// Compare only this zone; repeatable.
+    #[arg(long = "zone", value_name = "NAME")]
+    zones: Vec<String>,
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+    /// Exit 1 if any difference is at least this severe.
+    #[arg(long, value_enum, default_value_t = FailOn::Actionable)]
+    fail_on: FailOn,
+    /// Show every difference, not only actionable ones and recent corrections.
+    #[arg(long)]
+    all: bool,
+    /// Divergent intervals to show per zone in text output.
+    #[arg(long, default_value_t = 3)]
+    max_intervals: usize,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FailOn {
+    Never,
+    Current,
+    /// Current and future differences, including the 2038 limit.
+    Future,
+    /// Future differences plus missing and renamed zones.
+    Actionable,
+    Recent,
+    Past,
+    Any,
+}
+
+impl FailOn {
+    fn threshold(self) -> Option<Class> {
+        match self {
+            FailOn::Never => None,
+            FailOn::Current => Some(Class::Current),
+            FailOn::Future => Some(Class::Limit2038),
+            FailOn::Actionable => Some(Class::Renamed),
+            FailOn::Recent => Some(Class::Recent),
+            FailOn::Past => Some(Class::Past),
+            FailOn::Any => Some(Class::Metadata),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SourceSummary<'a> {
+    path: &'a PathBuf,
+    description: &'a str,
+    version: Option<&'a str>,
+    version_source: Option<&'a str>,
+    zones: usize,
+    fingerprint: String,
+    problems: &'a [(String, String)],
+}
+
+impl<'a> SourceSummary<'a> {
+    fn new(path: &'a PathBuf, l: &'a Loaded) -> Self {
+        SourceSummary {
+            path,
+            description: &l.description,
+            version: l.dataset.version.as_deref(),
+            version_source: l.dataset.version_source.as_deref(),
+            zones: l.dataset.zones.len(),
+            fingerprint: l.dataset.fingerprint().hex(),
+            problems: &l.dataset.problems,
+        }
+    }
+
+    fn line(&self) -> String {
+        let version = match (self.version, self.version_source) {
+            (Some(v), Some(s)) => format!("tzdata {v} (from {s})"),
+            (Some(v), None) => format!("tzdata {v}"),
+            _ => "no release label".into(),
+        };
+        format!("{}; {version}; {} zones; content {}", self.description, self.zones, &self.fingerprint[..12])
+    }
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    left: SourceSummary<'a>,
+    right: SourceSummary<'a>,
+    window_start: String,
+    window_end: String,
+    now: String,
+    counts: Vec<(Class, usize)>,
+    result: &'a DatasetDiff,
+}
+
+#[derive(Debug, Error)]
+enum Error {
+    #[error("--from-year {from} must be before --to-year {to}")]
+    BadWindow { from: i64, to: i64 },
+    #[error("cannot parse --now {0:?}: expected YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ or Unix seconds")]
+    BadNow(String),
+    #[error("the system clock is set before 1970; pass --now")]
+    ClockBeforeEpoch,
+    #[error("cannot load the {side} dataset: {source}")]
+    Load {
+        side: &'static str,
+        #[source]
+        source: LoadError,
+    },
+    #[error("cannot write the JSON report: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("tzdiff: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode, Error> {
+    if cli.from_year >= cli.to_year {
+        return Err(Error::BadWindow { from: cli.from_year, to: cli.to_year });
+    }
+    let window = Window::years(cli.from_year, cli.to_year);
+    let now = match &cli.now {
+        Some(s) => parse_time(s).ok_or_else(|| Error::BadNow(s.clone()))?,
+        None => SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::ClockBeforeEpoch)?.as_secs() as i64,
+    };
+    let opts = Options { now, recent_secs: cli.recent_years * 365 * 86_400 };
+    let left = load_path(&cli.left, window).map_err(|source| Error::Load { side: "left", source })?;
+    let right = load_path(&cli.right, window).map_err(|source| Error::Load { side: "right", source })?;
+    let only = (!cli.zones.is_empty()).then_some(cli.zones.as_slice());
+    let diff = compare_datasets(&left.dataset, &right.dataset, &opts, only);
+
+    let report = Report {
+        left: SourceSummary::new(&cli.left, &left),
+        right: SourceSummary::new(&cli.right, &right),
+        window_start: format_date(window.start),
+        window_end: format_date(window.end),
+        now: format_utc(now),
+        counts: Class::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
+        result: &diff,
+    };
+    match cli.format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        Format::Text => print!("{}", text(&report, &cli)),
+    }
+
+    let failed = cli.fail_on.threshold().is_some_and(|t| diff.worst().is_some_and(|w| w <= t));
+    Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
+}
+
+fn text(r: &Report, cli: &Cli) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("left:  {}\n", r.left.line()));
+    out.push_str(&format!("right: {}\n", r.right.line()));
+    out.push_str(&format!("window {} to {}, now {}\n", r.window_start, r.window_end, r.now));
+    for (side, s) in [("left", &r.left), ("right", &r.right)] {
+        for (name, err) in s.problems {
+            out.push_str(&format!("warning: {side} {name}: {err}\n"));
+        }
+    }
+    let d = r.result;
+    out.push_str(&format!("\n{} zones in both, {} identical; {}\n", d.compared, d.identical, render::class_counts(d)));
+    if !d.diffs.is_empty() {
+        out.push('\n');
+        let through = if cli.all { Class::Metadata } else { Class::Recent };
+        render::zone_diffs(&mut out, d, "left", "right", through, cli.max_intervals);
+    }
+    out
+}
