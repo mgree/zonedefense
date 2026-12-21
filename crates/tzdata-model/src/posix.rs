@@ -320,14 +320,14 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::civil::{format_utc, year_start};
+    use crate::civil::{UtcTime, year_start};
 
     fn year(tz: &str, y: i64) -> Vec<(String, i32, String)> {
         PosixTz::parse(tz)
             .unwrap()
             .transitions(year_start(y) - 1, year_start(y + 1))
             .into_iter()
-            .map(|(t, l)| (format_utc(t), l.utoff, l.abbr))
+            .map(|(t, l)| (UtcTime(t).to_string(), l.utoff, l.abbr))
             .collect()
     }
 
@@ -490,7 +490,7 @@ mod tests {
         let changes = |y| -> Vec<(String, &'static str)> {
             tz.transitions(year_start(y), year_start(y + 1) + 1)
                 .into_iter()
-                .map(|(t, l)| (format_utc(t), if l.is_dst { "EDT" } else { "EST" }))
+                .map(|(t, l)| (UtcTime(t).to_string(), if l.is_dst { "EDT" } else { "EST" }))
                 .collect()
         };
         // 2022 is common: the start falls at the year's end.
@@ -598,8 +598,8 @@ mod tests {
                 "{s}: {} transitions vs jiff's {}; first difference at index {first}: ours {:?}, jiff {:?}",
                 got.len(),
                 expected.len(),
-                got.get(first).map(|(t, l)| (format_utc(*t), l)),
-                expected.get(first).map(|(t, l)| (format_utc(*t), l)),
+                got.get(first).map(|(t, l)| (UtcTime(*t), l)),
+                expected.get(first).map(|(t, l)| (UtcTime(*t), l)),
             );
         }
     }

@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::civil::{format_offset, year_start};
+use std::fmt;
+
+use crate::civil::{UtcOffset, year_start};
 use crate::hash::ContentHash;
 use crate::posix::PosixTz;
 
@@ -16,9 +18,14 @@ pub struct LocalTimeType {
     pub abbr: String,
 }
 
-impl LocalTimeType {
-    pub fn describe(&self) -> String {
-        format!("{} {}{}", format_offset(self.utoff), self.abbr, if self.is_dst { " (DST)" } else { "" })
+/// `UTC-05:00 EST`, or `UTC-04:00 EDT (DST)`. Abbreviations can be 255 bytes, more than
+/// the stack buffer behind padding holds, so this ignores width and alignment.
+impl fmt::Display for LocalTimeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let offset = UtcOffset(self.utoff);
+        let abbr = &self.abbr;
+        let dst = if self.is_dst { " (DST)" } else { "" };
+        write!(f, "{offset} {abbr}{dst}")
     }
 }
 

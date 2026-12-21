@@ -4,6 +4,10 @@
 //! calendar's adoption, and year 0 exists (1 BCE). TZif and POSIX TZ count time the same
 //! way. The tests check every day from year -9999 to 9999 against `jiff`.
 
+use std::fmt;
+
+use serde::{Serialize, Serializer};
+
 pub const SECS_PER_DAY: i64 = 86_400;
 
 /// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
@@ -62,27 +66,86 @@ pub fn year_of(t: i64) -> i64 {
     civil_from_days(t.div_euclid(SECS_PER_DAY)).0
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ`.
-pub fn format_utc(t: i64) -> String {
-    let (y, m, d) = civil_from_days(t.div_euclid(SECS_PER_DAY));
-    let s = t.rem_euclid(SECS_PER_DAY);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
+/// Format into a stack buffer, then hand the text to [`fmt::Formatter::pad`], so the
+/// caller's width, alignment and precision apply (`{:<24}`) without an allocation.
+pub(crate) fn pad(f: &mut fmt::Formatter<'_>, args: fmt::Arguments<'_>) -> fmt::Result {
+    struct Buf {
+        bytes: [u8; 64],
+        len: usize,
+    }
+    impl fmt::Write for Buf {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let end = self.len + s.len();
+            self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut buf = Buf { bytes: [0; 64], len: 0 };
+    fmt::Write::write_fmt(&mut buf, args)?;
+    // Only whole `&str`s are copied in, so the bytes are UTF-8.
+    f.pad(std::str::from_utf8(&buf.bytes[..buf.len]).map_err(|_| fmt::Error)?)
 }
 
-/// `YYYY-MM-DD` of the UTC date containing `t`.
-pub fn format_date(t: i64) -> String {
-    let (y, m, d) = civil_from_days(t.div_euclid(SECS_PER_DAY));
-    format!("{y:04}-{m:02}-{d:02}")
+/// Unix seconds, displayed as `YYYY-MM-DDTHH:MM:SSZ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcTime(pub i64);
+
+/// Serializes as its display string.
+impl Serialize for UtcTime {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
 }
 
-/// `UTC+05:30`, `UTC-03:00`, `UTC+00:19:32`.
-pub fn format_offset(utoff: i32) -> String {
-    let sign = if utoff < 0 { '-' } else { '+' };
-    let a = utoff.unsigned_abs();
-    if a.is_multiple_of(60) {
-        format!("UTC{sign}{:02}:{:02}", a / 3600, a / 60 % 60)
-    } else {
-        format!("UTC{sign}{:02}:{:02}:{:02}", a / 3600, a / 60 % 60, a % 60)
+impl fmt::Display for UtcTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (y, m, d) = civil_from_days(self.0.div_euclid(SECS_PER_DAY));
+        let s = self.0.rem_euclid(SECS_PER_DAY);
+        let (hh, mm, ss) = (s / 3600, s / 60 % 60, s % 60);
+        pad(f, format_args!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+    }
+}
+
+/// Unix seconds, displayed as the UTC date that contains them: `YYYY-MM-DD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcDate(pub i64);
+
+/// Serializes as its display string.
+impl Serialize for UtcDate {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl fmt::Display for UtcDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (y, m, d) = civil_from_days(self.0.div_euclid(SECS_PER_DAY));
+        pad(f, format_args!("{y:04}-{m:02}-{d:02}"))
+    }
+}
+
+/// Seconds east of UTC, displayed as `UTC+05:30`, `UTC-03:00` or `UTC-04:56:02`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UtcOffset(pub i32);
+
+/// Serializes as its display string.
+impl Serialize for UtcOffset {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl fmt::Display for UtcOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.0 < 0 { '-' } else { '+' };
+        let a = self.0.unsigned_abs();
+        let (hh, mm, ss) = (a / 3600, a / 60 % 60, a % 60);
+        if ss == 0 {
+            pad(f, format_args!("UTC{sign}{hh:02}:{mm:02}"))
+        } else {
+            pad(f, format_args!("UTC{sign}{hh:02}:{mm:02}:{ss:02}"))
+        }
     }
 }
 
@@ -146,12 +209,23 @@ mod tests {
 
     #[test]
     fn formatting() {
-        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(format_utc(2_147_483_647), "2038-01-19T03:14:07Z");
-        assert_eq!(format_utc(-1), "1969-12-31T23:59:59Z");
-        assert_eq!(format_offset(19_800), "UTC+05:30");
-        assert_eq!(format_offset(-10_800), "UTC-03:00");
-        assert_eq!(format_offset(-17_762), "UTC-04:56:02");
+        assert_eq!(UtcTime(0).to_string(), "1970-01-01T00:00:00Z");
+        assert_eq!(UtcTime(2_147_483_647).to_string(), "2038-01-19T03:14:07Z");
+        assert_eq!(UtcTime(-1).to_string(), "1969-12-31T23:59:59Z");
+        assert_eq!(UtcDate(-1).to_string(), "1969-12-31");
+        assert_eq!(UtcOffset(19_800).to_string(), "UTC+05:30");
+        assert_eq!(UtcOffset(-10_800).to_string(), "UTC-03:00");
+        assert_eq!(UtcOffset(-17_762).to_string(), "UTC-04:56:02");
+        assert_eq!(UtcOffset(0).to_string(), "UTC+00:00");
+        assert_eq!(serde_json::to_string(&UtcTime(0)).unwrap(), "\"1970-01-01T00:00:00Z\"");
+        // The caller's width and alignment apply.
+        assert_eq!(format!("[{:<11}]", UtcOffset(3600)), "[UTC+01:00  ]");
+        assert_eq!(format!("[{:>12}]", UtcDate(0)), "[  1970-01-01]");
+        // The most extreme values fit the buffer (`to_string` panics if formatting fails).
+        // i64 seconds span about ±292,277,024,627 years around 1970.
+        assert_eq!(UtcTime(i64::MIN).to_string(), "-292277022657-01-27T08:29:52Z");
+        assert_eq!(UtcTime(i64::MAX).to_string(), "292277026596-12-04T15:30:07Z");
+        assert_eq!(UtcOffset(i32::MIN).to_string(), "UTC-596523:14:08");
         assert_eq!(weekday(0), 4);
     }
 
@@ -271,7 +345,7 @@ mod tests {
                 dt.minute(),
                 dt.second()
             );
-            assert_eq!(format_utc(t), want, "{t}");
+            assert_eq!(UtcTime(t).to_string(), want, "{t}");
             assert_eq!(year_of(t), dt.year() as i64, "{t}");
             if (0..=9999).contains(&dt.year()) {
                 assert_eq!(parse_time(&want), Some(t), "{want}");

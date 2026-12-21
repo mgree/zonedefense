@@ -13,6 +13,6 @@ pub mod posix;
 mod zone;
 
 pub use dataset::Dataset;
-pub use hash::ContentHash;
+pub use hash::{ContentHash, ShortHash};
 pub use posix::PosixTz;
 pub use zone::{LocalTimeType, RawZone, Transition, Window, Y2038, Zone};
