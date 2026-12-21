@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use tzdata_formats::tzif;
-use tzdata_model::{Dataset, PosixTz};
+use tzdata_model::{PosixTz, TzdbInstance};
 
 use crate::scan::ConfiguredZone;
 
@@ -30,7 +30,7 @@ pub fn zone_from_path(p: &str) -> Option<String> {
 pub fn detect(
     root: &Path,
     live: bool,
-    reference: Option<&Dataset>,
+    reference: Option<&TzdbInstance>,
     configured: &[ConfiguredZone],
     extra: &[String],
 ) -> (Vec<InUse>, Vec<String>) {
@@ -50,7 +50,7 @@ pub fn detect(
         } else if let Ok(bytes) = fs::read(&localtime) {
             match (reference, tzif::parse_raw(&bytes)) {
                 (Some(r), Ok(raw)) => {
-                    let hash = raw.expand(r.window).content_hash();
+                    let hash = raw.expand(r.window()).content_hash();
                     match r.zones_matching(hash).first() {
                         Some(z) => found.push((z.to_string(), "/etc/localtime (content match)".into())),
                         None => notes.push("/etc/localtime matches no zone in the reference copy".into()),
@@ -77,7 +77,7 @@ pub fn detect(
         let name = tz.strip_prefix(':').unwrap_or(&tz);
         if let Some(z) = zone_from_path(name) {
             found.push((z, "TZ".into()));
-        } else if reference.is_some_and(|r| r.zones.contains_key(name)) || PosixTz::parse(name).is_err() {
+        } else if reference.is_some_and(|r| r.zones().contains_key(name)) || PosixTz::parse(name).is_err() {
             found.push((name.to_string(), "TZ".into()));
         } else {
             notes.push(format!("TZ={tz} is a POSIX rule, not a zone name"));
