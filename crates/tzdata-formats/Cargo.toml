@@ -1,0 +1,17 @@
+[package]
+name = "tzdata-formats"
+description = "Parsers for time zone data formats (TZif, zoneinfo archives, JDK tzdb.dat headers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tzdata-model.workspace = true
+thiserror.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+flate2.workspace = true
+tar.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

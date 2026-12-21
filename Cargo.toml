@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/tzdata-model",
+    "crates/tzdata-formats",
 ]
 
 [workspace.package]
@@ -12,6 +13,7 @@ repository = "https://github.com/mgree/zonedefense"
 
 [workspace.dependencies]
 tzdata-model = { path = "crates/tzdata-model" }
+tzdata-formats = { path = "crates/tzdata-formats" }
 thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,493 @@
+//! Loading zoneinfo trees from directories, zip files and tar archives.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+use tzdata_model::{Dataset, Window};
+
+use crate::{jdk, tzif};
+
+/// Directory names that occur inside zone names. A TZif file's zoneinfo root is found by
+/// walking up from it past these.
+pub const AREAS: &[&str] = &[
+    "Africa",
+    "America",
+    "Antarctica",
+    "Arctic",
+    "Asia",
+    "Atlantic",
+    "Australia",
+    "Brazil",
+    "Canada",
+    "Chile",
+    "Etc",
+    "Europe",
+    "Indian",
+    "Mexico",
+    "Pacific",
+    "US",
+    "SystemV",
+    // Subareas of America.
+    "Argentina",
+    "Indiana",
+    "Kentucky",
+    "North_Dakota",
+];
+
+/// TZif files in zoneinfo trees that are not zones.
+pub const NOT_ZONES: &[&str] = &["localtime", "posixrules"];
+
+/// Whether a file name can be the last component of a zone name. Zone names use only
+/// ASCII letters, digits, `_`, `-` and `+`, so this rules out files such as jiff's
+/// `concatenated-zoneinfo.dat` that merely start with a TZif header.
+pub fn is_zone_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && !NOT_ZONES.contains(&name)
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+'))
+}
+
+/// Zone files are small; anything bigger is not one.
+pub const MAX_TZIF_LEN: u64 = 1 << 20;
+
+#[derive(Debug, Error)]
+pub enum LoadError {
+    #[error("{0}: {1}")]
+    Io(PathBuf, #[source] io::Error),
+    #[error("{0}: {1}")]
+    Format(PathBuf, String),
+    #[error("{0}: no TZif data found")]
+    Empty(PathBuf),
+    #[error("{path}: JDK tzdb.dat (tzdb {versions}) is not supported yet")]
+    UnsupportedJdk { path: PathBuf, versions: String },
+}
+
+/// Split a TZif file's path into the length of its zoneinfo root and its zone name:
+/// `usr/share/zoneinfo/America/Argentina/Salta` gives 3 and `America/Argentina/Salta`.
+pub fn split_zone_path<S: AsRef<str>>(components: &[S]) -> (usize, String) {
+    assert!(!components.is_empty());
+    let mut i = components.len() - 1;
+    while i > 0 && AREAS.contains(&components[i - 1].as_ref()) {
+        i -= 1;
+    }
+    let name = components[i..].iter().map(|c| c.as_ref()).collect::<Vec<_>>().join("/");
+    (i, name)
+}
+
+/// TZif entries that share a zoneinfo root.
+#[derive(Debug, Default)]
+pub struct Group {
+    /// The root's path components joined with `/`; empty for an archive's top level.
+    pub root: String,
+    /// Zone name and TZif bytes.
+    pub entries: Vec<(String, Vec<u8>)>,
+}
+
+/// Group TZif entries, given by path components, by zoneinfo root.
+pub fn group_entries(entries: impl IntoIterator<Item = (Vec<String>, Vec<u8>)>) -> Vec<Group> {
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for (components, bytes) in entries {
+        if !components.last().is_some_and(|n| is_zone_file_name(n)) {
+            continue;
+        }
+        let (root_len, name) = split_zone_path(&components);
+        let root = components[..root_len].join("/");
+        let g = groups.entry(root.clone()).or_insert_with(|| Group { root, entries: Vec::new() });
+        g.entries.push((name, bytes));
+    }
+    groups.into_values().collect()
+}
+
+/// Parse and expand TZif entries into a dataset. Unparseable entries are recorded in
+/// `problems`.
+pub fn dataset_from_entries(entries: &[(String, Vec<u8>)], window: Window) -> Dataset {
+    let mut ds = Dataset::new(window);
+    for (name, bytes) in entries {
+        match tzif::parse_raw(bytes) {
+            Ok(raw) => {
+                ds.zones.insert(name.clone(), raw.expand(window));
+            }
+            Err(e) => ds.problems.push((name.clone(), e.to_string())),
+        }
+    }
+    ds
+}
+
+/// Read a file if it starts with the TZif magic and is small enough to be one.
+pub fn read_if_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut f = File::open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_TZIF_LEN || meta.len() < 44 {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() || !tzif::is_tzif(&magic) {
+        return Ok(None);
+    }
+    let mut bytes = magic.to_vec();
+    f.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Load a zoneinfo tree rooted at `dir`. Zone names are paths relative to `dir`. The
+/// `posix/` and `right/` subtrees some distributions ship are separate copies and are
+/// skipped.
+pub fn load_dir(dir: &Path, window: Window) -> Result<Dataset, LoadError> {
+    let mut entries = Vec::new();
+    let walker = walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name();
+    let walker = walker.into_iter().filter_entry(|e| {
+        !(e.depth() == 1 && e.file_type().is_dir() && matches!(e.file_name().to_str(), Some("posix" | "right")))
+    });
+    for entry in walker {
+        let entry = entry.map_err(|e| LoadError::Io(dir.to_path_buf(), e.into()))?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let Ok(Some(bytes)) = read_if_tzif(entry.path()) else { continue };
+        let rel = entry.path().strip_prefix(dir).unwrap();
+        let name = rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/");
+        if !entry.file_name().to_str().is_some_and(is_zone_file_name) {
+            continue;
+        }
+        entries.push((name, bytes));
+    }
+    if entries.is_empty() {
+        return Err(LoadError::Empty(dir.to_path_buf()));
+    }
+    let mut ds = dataset_from_entries(&entries, window);
+    if let Some((v, src)) = detect_dir_version(dir) {
+        ds.version = Some(v);
+        ds.version_source = Some(src);
+    }
+    Ok(ds)
+}
+
+/// A TZif file's path components and bytes.
+pub type ArchiveEntry = (Vec<String>, Vec<u8>);
+
+/// TZif entries of a zip archive, as path components.
+pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
+        if !f.is_file() || f.size() > MAX_TZIF_LEN {
+            continue;
+        }
+        let mut data = Vec::with_capacity(f.size() as usize);
+        if f.read_to_end(&mut data).is_err() || !tzif::is_tzif(&data) {
+            continue;
+        }
+        let Ok(name) = f.name() else { continue };
+        out.push((split_archive_path(&name), data));
+    }
+    Ok(out)
+}
+
+/// TZif entries of a tar archive, gzipped or not, as path components. Hard and symbolic
+/// links to TZif entries (zoneinfo tarballs use them for aliases) are followed within the
+/// archive.
+pub fn tar_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader: Box<dyn Read + '_> =
+        if bytes.starts_with(&[0x1f, 0x8b]) { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(bytes) };
+    let mut archive = tar::Archive::new(reader);
+    let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
+    let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for entry in archive.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = split_archive_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy());
+        let ty = entry.header().entry_type();
+        if ty.is_hard_link() || ty.is_symlink() {
+            let Ok(Some(target)) = entry.link_name() else { continue };
+            let target = target.to_string_lossy();
+            let target = if ty.is_symlink() && !target.starts_with('/') {
+                let mut p: Vec<String> = path[..path.len().saturating_sub(1)].to_vec();
+                for c in target.split('/') {
+                    match c {
+                        "" | "." => {}
+                        ".." => {
+                            p.pop();
+                        }
+                        c => p.push(c.to_string()),
+                    }
+                }
+                p
+            } else {
+                split_archive_path(&target)
+            };
+            links.push((path, target));
+            continue;
+        }
+        if !ty.is_file() || entry.size() > MAX_TZIF_LEN {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if tzif::is_tzif(&data) {
+            files.insert(path, data);
+        }
+    }
+    // Links to links: resolve repeatedly, a bounded number of times.
+    for _ in 0..8 {
+        let mut added = false;
+        for (path, target) in &links {
+            if !files.contains_key(path)
+                && let Some(data) = files.get(target).cloned()
+            {
+                files.insert(path.clone(), data);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn split_archive_path(p: &str) -> Vec<String> {
+    p.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect()
+}
+
+pub fn is_zip(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
+}
+
+pub fn is_tar(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b]) || bytes.get(257..262) == Some(b"ustar")
+}
+
+/// A dataset loaded by [`load_path`], with a note on what was read.
+#[derive(Debug)]
+pub struct Loaded {
+    pub dataset: Dataset,
+    pub description: String,
+}
+
+/// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
+/// (whose zone is named after the file). An archive holding several zoneinfo trees
+/// yields its largest.
+pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
+    let io_err = |e| LoadError::Io(path.to_path_buf(), e);
+    let meta = fs::metadata(path).map_err(io_err)?;
+    if meta.is_dir() {
+        for jdk_file in ["lib/tzdb.dat", "jre/lib/tzdb.dat", "tzdb.dat"] {
+            let p = path.join(jdk_file);
+            if p.is_file() && !path.join("America").exists() {
+                return Err(jdk_error(&p));
+            }
+        }
+        let dataset = load_dir(path, window)?;
+        return Ok(Loaded { description: format!("zoneinfo directory {}", path.display()), dataset });
+    }
+    let bytes = fs::read(path).map_err(io_err)?;
+    if tzif::is_tzif(&bytes) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dataset = dataset_from_entries(&[(name, bytes)], window);
+        return Ok(Loaded { description: format!("TZif file {}", path.display()), dataset });
+    }
+    if jdk::read_header(&bytes).is_ok() {
+        return Err(jdk_error(path));
+    }
+    let (kind, entries) = if is_zip(&bytes) {
+        ("zip", zip_entries(&bytes))
+    } else if is_tar(&bytes) {
+        ("tar", tar_entries(&bytes))
+    } else {
+        return Err(LoadError::Format(path.to_path_buf(), "not a directory, TZif file, zip or tar archive".into()));
+    };
+    let entries = entries.map_err(|e| LoadError::Format(path.to_path_buf(), e))?;
+    let groups = group_entries(entries);
+    let n_groups = groups.len();
+    let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
+    let mut dataset = dataset_from_entries(&group.entries, window);
+    if kind == "zip"
+        && let Some((v, src)) = detect_zip_version(path)
+    {
+        dataset.version = Some(v);
+        dataset.version_source = Some(src);
+    }
+    let mut description = format!("{kind} archive {}", path.display());
+    if !group.root.is_empty() {
+        description.push_str(&format!(", tree {}/", group.root));
+    }
+    if n_groups > 1 {
+        description.push_str(&format!(" (largest of {n_groups} trees)"));
+    }
+    Ok(Loaded { dataset, description })
+}
+
+fn jdk_error(path: &Path) -> LoadError {
+    let versions = fs::read(path)
+        .ok()
+        .and_then(|b| jdk::read_header(&b).ok())
+        .map(|h| h.versions.join(", "))
+        .unwrap_or_else(|| "unknown".into());
+    LoadError::UnsupportedJdk { path: path.to_path_buf(), versions }
+}
+
+/// `2024a` from the first line of `tzdata.zi`, `# version 2024a`.
+pub fn version_from_tzdata_zi(text: &str) -> Option<String> {
+    let v = text.lines().next()?.strip_prefix("# version ")?.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// The value of `NAME = "value"` or `NAME = 'value'` in Python or shell source.
+fn assignment(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix(name)?.trim_start();
+        let v = rest.strip_prefix('=')?.trim();
+        let v = v.trim_matches(|c| c == '"' || c == '\'');
+        (!v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')).then(|| v.to_string())
+    })
+}
+
+/// The release label of a zoneinfo directory and where it was found: `+VERSION` and
+/// `tzdata.zi` (tzcode installs), or the `__init__.py` of Python's `tzdata`
+/// (`IANA_VERSION`) and `pytz` (`OLSON_VERSION`) packages.
+pub fn detect_dir_version(dir: &Path) -> Option<(String, String)> {
+    let read = |p: PathBuf| fs::read_to_string(p).ok();
+    if let Some(v) = read(dir.join("+VERSION")) {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some((v.to_string(), "+VERSION".into()));
+        }
+    }
+    // Builds from a git checkout label tzdata.zi "unknown" or "unknown-dirty"; a
+    // package's own declaration is better then.
+    let zi = read(dir.join("tzdata.zi")).and_then(|t| version_from_tzdata_zi(&t));
+    if let Some(v) = &zi
+        && !v.starts_with("unknown")
+    {
+        return Some((v.clone(), "tzdata.zi".into()));
+    }
+    if let Some(init) = dir.parent().and_then(|p| read(p.join("__init__.py"))) {
+        for name in ["IANA_VERSION", "OLSON_VERSION"] {
+            if let Some(v) = assignment(&init, name) {
+                return Some((v, format!("../__init__.py {name}")));
+            }
+        }
+    }
+    zi.map(|v| (v, "tzdata.zi".into()))
+}
+
+/// Go ships `lib/time/zoneinfo.zip` next to `update.bash`, which records `DATA=2024a`.
+pub fn detect_zip_version(zip: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(zip.parent()?.join("update.bash")).ok()?;
+    assignment(&text, "DATA").map(|v| (v, "update.bash DATA".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tzif::{Tzif, TzifType};
+
+    pub(crate) fn utc_tzif() -> Vec<u8> {
+        Tzif {
+            version: 2,
+            transitions: vec![],
+            transition_types: vec![],
+            types: vec![TzifType { utoff: 0, is_dst: false, abbr: "UTC".into() }],
+            leaps: vec![],
+            footer: Some("UTC0".into()),
+        }
+        .to_bytes()
+    }
+
+    fn comps(p: &str) -> Vec<String> {
+        split_archive_path(p)
+    }
+
+    #[test]
+    fn splits_zone_paths() {
+        assert_eq!(
+            split_zone_path(&comps("usr/share/zoneinfo/America/Argentina/Salta")),
+            (3, "America/Argentina/Salta".into())
+        );
+        assert_eq!(split_zone_path(&comps("usr/share/zoneinfo/posix/Europe/Kyiv")), (4, "Europe/Kyiv".into()));
+        assert_eq!(split_zone_path(&comps("zoneinfo/UTC")), (1, "UTC".into()));
+        assert_eq!(split_zone_path(&comps("UTC")), (0, "UTC".into()));
+    }
+
+    #[test]
+    fn groups_by_root() {
+        let t = utc_tzif();
+        let groups = group_entries(vec![
+            (comps("a/zoneinfo/UTC"), t.clone()),
+            (comps("a/zoneinfo/Etc/UTC"), t.clone()),
+            (comps("a/zoneinfo/localtime"), t.clone()),
+            (comps("b/tz/Europe/Paris"), t.clone()),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].root, "a/zoneinfo");
+        assert_eq!(groups[0].entries.len(), 2);
+        assert_eq!(groups[1].entries[0].0, "Europe/Paris");
+    }
+
+    #[test]
+    fn loads_dir_and_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tzdata/zoneinfo");
+        fs::create_dir_all(root.join("Etc")).unwrap();
+        fs::create_dir_all(root.join("right")).unwrap();
+        fs::write(root.join("UTC"), utc_tzif()).unwrap();
+        fs::write(root.join("Etc/UTC"), utc_tzif()).unwrap();
+        fs::write(root.join("right/UTC"), utc_tzif()).unwrap();
+        fs::write(root.join("README"), "not a zone").unwrap();
+        fs::write(dir.path().join("tzdata/__init__.py"), "IANA_VERSION = \"2024a\"\n").unwrap();
+        let ds = load_path(&root, Window::default()).unwrap().dataset;
+        assert_eq!(ds.zones.keys().collect::<Vec<_>>(), vec!["Etc/UTC", "UTC"]);
+        assert_eq!(ds.version.as_deref(), Some("2024a"));
+
+        let zip_path = dir.path().join("zoneinfo.zip");
+        let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        for name in ["UTC", "Etc/UTC"] {
+            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut w, &utc_tzif()).unwrap();
+        }
+        w.finish().unwrap();
+        fs::write(dir.path().join("update.bash"), "CODE=2024a\nDATA=2024b\n").unwrap();
+        let ds = load_path(&zip_path, Window::default()).unwrap().dataset;
+        assert_eq!(ds.zones.len(), 2);
+        assert_eq!(ds.version.as_deref(), Some("2024b"));
+    }
+
+    #[test]
+    fn tar_links() {
+        let mut b = tar::Builder::new(Vec::new());
+        let data = utc_tzif();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_cksum();
+        b.append_data(&mut h, "Etc/UTC", data.as_slice()).unwrap();
+        for (ty, name, target) in [
+            (tar::EntryType::Link, "UTC", "Etc/UTC"),
+            (tar::EntryType::Symlink, "Etc/Zulu", "UTC"),
+            (tar::EntryType::Symlink, "Zulu", "Etc/Zulu"),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(ty);
+            h.set_size(0);
+            b.append_link(&mut h, name, target).unwrap();
+        }
+        let bytes = b.into_inner().unwrap();
+        let names: Vec<String> = tar_entries(&bytes).unwrap().into_iter().map(|(p, _)| p.join("/")).collect();
+        assert_eq!(names, vec!["Etc/UTC", "Etc/Zulu", "UTC", "Zulu"]);
+    }
+
+    #[test]
+    fn zone_file_names() {
+        assert!(is_zone_file_name("GMT+0"));
+        assert!(is_zone_file_name("Port-au-Prince"));
+        assert!(!is_zone_file_name("concatenated-zoneinfo.dat"));
+        assert!(!is_zone_file_name("localtime"));
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version_from_tzdata_zi("# version 2026f\n# This zic input"), Some("2026f".into()));
+        assert_eq!(assignment("OLSON_VERSION = '2024a'", "OLSON_VERSION"), Some("2024a".into()));
+    }
+}
