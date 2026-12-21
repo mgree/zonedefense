@@ -1,6 +1,6 @@
 [package]
 name = "tzdiff"
-description = "Compare two time zone datasets and classify the differences"
+description = "Compare two copies of time zone data and classify the differences"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

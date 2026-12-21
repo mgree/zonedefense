@@ -3,6 +3,7 @@ use std::process::Command;
 
 use serde_json::Value;
 use tzdata_formats::tzif::Tzif;
+use tzdata_model::Timestamp;
 
 fn testdata(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
@@ -69,9 +70,9 @@ fn limit_2038() {
     // Write the fat 32-bit form zic used to emit: explicit transitions through 2037.
     let footer = tzdata_model::PosixTz::parse(v1.footer.as_deref().unwrap()).unwrap();
     let last = *v1.transitions.last().unwrap();
-    for (t, ltt) in footer.transitions(last, i32::MAX as i64) {
+    for (t, ltt) in footer.transitions(Timestamp::from_unix_secs(last), tzdata_model::Y2038) {
         let idx = v1.types.iter().position(|ty| ty.utoff == ltt.utoff && ty.abbr == ltt.abbr).unwrap();
-        v1.transitions.push(t);
+        v1.transitions.push(t.unix_secs());
         v1.transition_types.push(idx as u8);
     }
     v1.version = 1;
