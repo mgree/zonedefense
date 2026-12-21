@@ -4,6 +4,7 @@ members = [
     "crates/tzdata-model",
     "crates/tzdata-formats",
     "crates/tzdata-compare",
+    "tzscan",
     "tzdiff",
 ]
 
