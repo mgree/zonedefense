@@ -1,0 +1,22 @@
+[package]
+name = "tzscan"
+description = "Find every copy of time zone data on a system and report where copies disagree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tzdata-model.workspace = true
+tzdata-formats.workspace = true
+tzdata-compare.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true
+tar.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+zip.workspace = true
