@@ -1,0 +1,94 @@
+# zonedefense
+
+Find copies of time zone data that disagree.
+
+- `tzscan`: find every copy of tz data on a system, fingerprint each, report where copies disagree, zones in use first.
+- `tzdiff`: compare two copies of tz data and classify the differences.
+
+## Build
+
+```sh
+cargo build --release
+cargo test
+```
+
+## tzdiff
+
+```sh
+tzdiff /usr/share/zoneinfo /usr/local/go/lib/time/zoneinfo.zip
+tzdiff --zone America/Winnipeg --fail-on current vendored/zoneinfo /usr/share/zoneinfo
+tzdiff --format json old/ new/
+```
+
+- Inputs: zoneinfo directories, zip or tar(.gz) archives of TZif files, single TZif files.
+- Exit status: 0 if no difference reaches `--fail-on` (default `actionable`), 1 if one does, 2 on error.
+
+## tzscan
+
+```sh
+tzscan                              # running system, from /
+tzscan /mnt/image-root              # any directory as a root
+tzscan --rootfs-tar rootfs.tar      # e.g. from `crane export IMAGE rootfs.tar`
+tzscan --image debian:bookworm      # pulls with crane, or skopeo and umoci
+tzscan --reference ./iana-2026f/    # compare every copy with a known-good build
+```
+
+- Reference: `--reference`, else the root's `/usr/share/zoneinfo`, else the largest copy.
+- Zones in use: `/etc/localtime`, `/etc/timezone`, `/etc/sysconfig/clock`, `TZ` (live scans), `postgresql.conf`, `--zone`.
+- Reported in detail: zones in use. Other zones are counted; `--all-zones` shows them.
+- An in-use zone missing from a full copy is a finding.
+- Partial copy (under half the reference's zones):
+  - reports the zones it covers (when few) and the zones in use it lacks
+  - doesn't fail the run unless `--strict-partial`
+- Exit status: as for `tzdiff`, counting reported differences only.
+
+## Comparison
+
+- Every copy is expanded over a common window (default 1970–2100) and hashed by content.
+- Fat, slim and leap-second (`right/`) TZif files expand identically.
+- Times after the last explicit transition come from the TZif file's POSIX TZ rule string.
+- Version 1 (32-bit) files are marked as limited to 2038.
+- Release labels come from `+VERSION`, `tzdata.zi`, pytz `OLSON_VERSION`, Python `tzdata` `IANA_VERSION` and Go `update.bash`. A copy whose labels disagree (a partial upgrade) gets a warning.
+
+Difference classes, most severe first:
+
+| Class | Meaning |
+|---|---|
+| `current` | different UTC offsets now |
+| `future` | different offsets later: a rule change one copy lacks |
+| `limit-2038` | future differences from 32-bit data running out |
+| `missing` | zone in only one copy |
+| `renamed` | zone in only one copy; the other has it under another name |
+| `recent` | past differences ending within `--recent-years` (default 5) |
+| `past` | older differences since 1970 |
+| `historical` | differences only before 1970 |
+| `metadata` | same offsets; abbreviations or DST flags differ |
+
+`--fail-on actionable` (default) fails on everything through `renamed`.
+
+## Layout
+
+```
+crates/tzdata-model/     canonical zones, POSIX TZ rules, content hashing
+crates/tzdata-formats/   format parsers; directory, zip and tar loading
+crates/tzdata-compare/   diff, classification, text rendering
+tzscan/                  binary
+tzdiff/                  binary
+testdata/                real tz copies from several sources
+```
+
+## Status
+
+| Copy | Found | Contents compared |
+|---|---|---|
+| zoneinfo directories (system, PostgreSQL, Python `tzdata`, `pytz`) | yes | yes |
+| Go `zoneinfo.zip`, other zips of TZif | yes | yes |
+| dateutil tarball | yes | yes |
+| JDK `tzdb.dat` | yes | release label only |
+| ICU `icudt*.dat`, `zoneinfo64.res` | by name | no |
+
+Limitations and priorities: [ROADMAP.md](ROADMAP.md).
+
+## License
+
+[MPL-2.0](LICENSE). Test data from the tz database is public domain.
