@@ -1,4 +1,4 @@
-//! tzdiff: compare two time zone datasets and classify the differences.
+//! tzdiff: compare two copies of time zone data and classify the differences.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -7,12 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{Class, DatasetDiff, Options, compare_datasets, render};
+use tzdata_compare::{Class, Options, TzdbDiff, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, Loaded, load_path};
-use tzdata_model::Window;
-use tzdata_model::civil::{format_date, format_utc, parse_time};
+use tzdata_model::civil::{UtcDate, parse_time};
+use tzdata_model::{ContentHash, Timestamp, Window};
 
-/// Compare two time zone datasets in canonical form and classify the differences.
+/// Compare two copies of time zone data in canonical form and classify the differences.
 ///
 /// Each source may be a zoneinfo directory, a zip or tar(.gz) archive of TZif files
 /// (such as Go's zoneinfo.zip or dateutil's tarball), or a single TZif file. Zones are
@@ -23,15 +23,15 @@ use tzdata_model::civil::{format_date, format_utc, parse_time};
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// The first dataset (called "left" in the report).
+    /// The first copy (called "left" in the report).
     left: PathBuf,
-    /// The second dataset (called "right" in the report).
+    /// The second copy (called "right" in the report).
     right: PathBuf,
     /// First year of the comparison window.
     #[arg(long, default_value_t = 1970)]
     from_year: i64,
     /// Year at which the comparison window ends (exclusive).
-    #[arg(long, default_value_t = 2050)]
+    #[arg(long, default_value_t = 2100)]
     to_year: i64,
     /// Classify relative to this time instead of the clock: YYYY-MM-DD, an RFC 3339 UTC
     /// time, or Unix seconds.
@@ -96,8 +96,9 @@ struct SourceSummary<'a> {
     version: Option<&'a str>,
     version_source: Option<&'a str>,
     zones: usize,
-    fingerprint: String,
-    problems: &'a [(String, String)],
+    fingerprint: ContentHash,
+    /// Entries that could not be read: name and reason.
+    problems: Vec<(&'a str, String)>,
 }
 
 impl<'a> SourceSummary<'a> {
@@ -105,11 +106,11 @@ impl<'a> SourceSummary<'a> {
         SourceSummary {
             path,
             description: &l.description,
-            version: l.dataset.version.as_deref(),
-            version_source: l.dataset.version_source.as_deref(),
-            zones: l.dataset.zones.len(),
-            fingerprint: l.dataset.fingerprint().hex(),
-            problems: &l.dataset.problems,
+            version: l.release.as_ref().map(|r| r.label.as_str()),
+            version_source: l.release.as_ref().map(|r| r.source.as_str()),
+            zones: l.tzdb.zones().len(),
+            fingerprint: l.tzdb.fingerprint(),
+            problems: l.problems.iter().map(|p| (p.name.as_str(), p.error.to_string())).collect(),
         }
     }
 
@@ -119,7 +120,7 @@ impl<'a> SourceSummary<'a> {
             (Some(v), None) => format!("tzdata {v}"),
             _ => "no release label".into(),
         };
-        format!("{}; {version}; {} zones; content {}", self.description, self.zones, &self.fingerprint[..12])
+        format!("{}; {version}; {} zones; content {}", self.description, self.zones, self.fingerprint.short())
     }
 }
 
@@ -127,11 +128,11 @@ impl<'a> SourceSummary<'a> {
 struct Report<'a> {
     left: SourceSummary<'a>,
     right: SourceSummary<'a>,
-    window_start: String,
-    window_end: String,
-    now: String,
+    window_start: UtcDate,
+    window_end: UtcDate,
+    now: Timestamp,
     counts: Vec<(Class, usize)>,
-    result: &'a DatasetDiff,
+    result: &'a TzdbDiff,
 }
 
 #[derive(Debug, Error)]
@@ -142,7 +143,7 @@ enum Error {
     BadNow(String),
     #[error("the system clock is set before 1970; pass --now")]
     ClockBeforeEpoch,
-    #[error("cannot load the {side} dataset: {source}")]
+    #[error("cannot load the {side} copy: {source}")]
     Load {
         side: &'static str,
         #[source]
@@ -169,20 +170,23 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let window = Window::years(cli.from_year, cli.to_year);
     let now = match &cli.now {
         Some(s) => parse_time(s).ok_or_else(|| Error::BadNow(s.clone()))?,
-        None => SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::ClockBeforeEpoch)?.as_secs() as i64,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::ClockBeforeEpoch)
+            .map(|d| Timestamp::from_unix_secs(d.as_secs() as i64))?,
     };
     let opts = Options { now, recent_secs: cli.recent_years * 365 * 86_400 };
     let left = load_path(&cli.left, window).map_err(|source| Error::Load { side: "left", source })?;
     let right = load_path(&cli.right, window).map_err(|source| Error::Load { side: "right", source })?;
     let only = (!cli.zones.is_empty()).then_some(cli.zones.as_slice());
-    let diff = compare_datasets(&left.dataset, &right.dataset, &opts, only);
+    let diff = compare_tzdbs(&left.tzdb, &right.tzdb, &opts, only);
 
     let report = Report {
         left: SourceSummary::new(&cli.left, &left),
         right: SourceSummary::new(&cli.right, &right),
-        window_start: format_date(window.start),
-        window_end: format_date(window.end),
-        now: format_utc(now),
+        window_start: window.start.date(),
+        window_end: window.end.date(),
+        now,
         counts: Class::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
         result: &diff,
     };
@@ -201,7 +205,7 @@ fn text(r: &Report, cli: &Cli) -> String {
     out.push_str(&format!("right: {}\n", r.right.line()));
     out.push_str(&format!("window {} to {}, now {}\n", r.window_start, r.window_end, r.now));
     for (side, s) in [("left", &r.left), ("right", &r.right)] {
-        for (name, err) in s.problems {
+        for (name, err) in &s.problems {
             out.push_str(&format!("warning: {side} {name}: {err}\n"));
         }
     }
