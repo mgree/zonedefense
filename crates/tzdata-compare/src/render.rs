@@ -2,10 +2,10 @@
 
 use std::fmt::Write;
 
-use crate::{Class, DatasetDiff, Side, ZoneDiff};
+use crate::{Class, Side, TzdbDiff, ZoneDiff};
 
 /// `2 future, 3 recent`, most severe first; `no differences` if empty.
-pub fn class_counts(diff: &DatasetDiff) -> String {
+pub fn class_counts(diff: &TzdbDiff) -> String {
     let parts: Vec<String> = Class::ALL
         .iter()
         .filter_map(|&c| match diff.count(c) {
@@ -18,7 +18,7 @@ pub fn class_counts(diff: &DatasetDiff) -> String {
 
 /// One zone's difference: a header line, then up to `max_intervals` divergences.
 /// `left` and `right` name the two copies.
-pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &DatasetDiff, left: &str, right: &str, max_intervals: usize) {
+pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &TzdbDiff, left: &str, right: &str, max_intervals: usize) {
     let _ = write!(out, "  {:<11} {}", d.class.label(), d.name);
     let side_name = |s: Side| if s == Side::Left { left } else { right };
     match (d.only_in, &d.counterpart) {
@@ -39,7 +39,7 @@ pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &DatasetDiff, left: &str,
     let mut divs: Vec<_> = d.divergences.iter().collect();
     divs.sort_by_key(|v| (v.class, v.start));
     for v in divs.iter().take(max_intervals) {
-        let _ = writeln!(out, "      {}", v.describe(diff.window));
+        let _ = writeln!(out, "      {}", v.display(diff.window));
     }
     if divs.len() > max_intervals {
         let _ = writeln!(out, "      ... {} more intervals", divs.len() - max_intervals);
@@ -53,7 +53,7 @@ pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &DatasetDiff, left: &str,
 /// backward-compatibility links would otherwise take a line per link.
 pub fn zone_diffs(
     out: &mut String,
-    diff: &DatasetDiff,
+    diff: &TzdbDiff,
     left: &str,
     right: &str,
     detail_through: Class,
@@ -87,7 +87,7 @@ pub fn zone_diffs(
 }
 
 /// Wrapped lists of the compactly rendered missing zones.
-fn missing_lists(out: &mut String, diff: &DatasetDiff, left: &str, right: &str, compact: &dyn Fn(&ZoneDiff) -> bool) {
+fn missing_lists(out: &mut String, diff: &TzdbDiff, left: &str, right: &str, compact: &dyn Fn(&ZoneDiff) -> bool) {
     for (side, name) in [(Side::Left, left), (Side::Right, right)] {
         let names: Vec<&str> =
             diff.diffs.iter().filter(|d| compact(d) && d.only_in == Some(side)).map(|d| d.name.as_str()).collect();

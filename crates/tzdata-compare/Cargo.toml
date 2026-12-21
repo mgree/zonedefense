@@ -1,6 +1,6 @@
 [package]
 name = "tzdata-compare"
-description = "Compare canonical time zone datasets and classify the differences"
+description = "Compare tz database instances zone by zone and classify the differences"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
