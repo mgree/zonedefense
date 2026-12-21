@@ -1,0 +1,11 @@
+[package]
+name = "tzdata-compare"
+description = "Compare canonical time zone datasets and classify the differences"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tzdata-model.workspace = true
+serde.workspace = true
