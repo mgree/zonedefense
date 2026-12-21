@@ -84,7 +84,7 @@ impl RawZone {
             .initial
             .clone()
             .or_else(|| events.first().map(|(_, l)| l.clone()))
-            .or_else(|| self.footer.as_ref().map(|f| f.std.clone()))
+            .or_else(|| self.footer.as_ref().map(|f| f.steady_state().unwrap_or(&f.std).clone()))
             .unwrap_or(LocalTimeType { utoff: 0, is_dst: false, abbr: "-00".into() });
         if let Some(footer) = &self.footer {
             let after = match events.last() {
