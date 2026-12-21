@@ -27,25 +27,27 @@ pub enum RuleDate {
 }
 
 impl RuleDate {
-    /// Zero-based day of year in year `y`.
-    fn day_of_year(self, y: i64) -> i64 {
+    /// Zero-based day of year in year `y`; `None` if the fields are out of range (which
+    /// [`PosixTz::parse`] never produces).
+    fn day_of_year(self, y: i64) -> Option<i64> {
         match self {
-            RuleDate::Julian1(n) => {
+            RuleDate::Julian1(n @ 1..=365) => {
                 let n = n as i64 - 1;
-                if is_leap(y) && n >= 59 { n + 1 } else { n }
+                Some(if is_leap(y) && n >= 59 { n + 1 } else { n })
             }
-            RuleDate::Julian0(n) => n as i64,
-            RuleDate::MonthWeekDay { month, week, day } => {
+            RuleDate::Julian0(n @ 0..=365) => Some(n as i64),
+            RuleDate::MonthWeekDay { month, week: week @ 1..=5, day: day @ 0..=6 } => {
                 let m = month as u32;
+                let len = days_in_month(y, m)? as i64;
                 let first = days_from_civil(y, m, 1);
                 let first_dow = weekday(first) as i64;
                 let mut d = (day as i64 - first_dow).rem_euclid(7) + (week as i64 - 1) * 7;
-                let len = days_in_month(y, m) as i64;
                 while d >= len {
                     d -= 7;
                 }
-                first + d - days_from_civil(y, 1, 1)
+                Some(first + d - days_from_civil(y, 1, 1))
             }
+            _ => None,
         }
     }
 }
@@ -108,6 +110,7 @@ impl PosixTz {
 
     /// Rule transitions strictly between `after` and `before`, in time order. Transitions
     /// that fall at the same instant are all returned, in rule order; the last one wins.
+    /// A rule built by hand with out-of-range dates yields no transitions.
     pub fn transitions(&self, after: i64, before: i64) -> Vec<(i64, LocalTimeType)> {
         let Some((dst, rule)) = &self.dst else {
             return Vec::new();
@@ -116,10 +119,12 @@ impl PosixTz {
         let first = year_of(after) - 1;
         let last = year_of(before) + 1;
         for y in first..=last {
+            let (Some(start_day), Some(end_day)) = (rule.start.day_of_year(y), rule.end.day_of_year(y)) else {
+                return Vec::new();
+            };
             let jan1 = days_from_civil(y, 1, 1) * SECS_PER_DAY;
-            let start =
-                jan1 + rule.start.day_of_year(y) * SECS_PER_DAY + rule.start_time as i64 - self.std.utoff as i64;
-            let end = jan1 + rule.end.day_of_year(y) * SECS_PER_DAY + rule.end_time as i64 - dst.utoff as i64;
+            let start = jan1 + start_day * SECS_PER_DAY + rule.start_time as i64 - self.std.utoff as i64;
+            let end = jan1 + end_day * SECS_PER_DAY + rule.end_time as i64 - dst.utoff as i64;
             out.push((start, (y, 0), dst.clone()));
             out.push((end, (y, 1), self.std.clone()));
         }
@@ -320,9 +325,12 @@ mod tests {
 
     #[test]
     fn julian_days() {
-        assert_eq!(RuleDate::Julian1(60).day_of_year(2024), 60); // March 1
-        assert_eq!(RuleDate::Julian1(60).day_of_year(2023), 59);
-        assert_eq!(RuleDate::Julian0(59).day_of_year(2024), 59); // Feb 29
+        assert_eq!(RuleDate::Julian1(60).day_of_year(2024), Some(60)); // March 1
+        assert_eq!(RuleDate::Julian1(60).day_of_year(2023), Some(59));
+        assert_eq!(RuleDate::Julian0(59).day_of_year(2024), Some(59)); // Feb 29
+        assert_eq!(RuleDate::Julian1(0).day_of_year(2024), None);
+        assert_eq!(RuleDate::MonthWeekDay { month: 13, week: 1, day: 0 }.day_of_year(2024), None);
+        assert_eq!(RuleDate::MonthWeekDay { month: 3, week: 0, day: 0 }.day_of_year(2024), None);
     }
 
     #[test]

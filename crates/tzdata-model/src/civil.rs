@@ -1,4 +1,8 @@
 //! Proleptic Gregorian calendar arithmetic on Unix seconds, without external crates.
+//!
+//! Proleptic: the Gregorian rules apply to every year, including those before the
+//! calendar's adoption, and year 0 exists (1 BCE). TZif and POSIX TZ count time the same
+//! way. The tests check every day from year -9999 to 9999 against `jiff`.
 
 pub const SECS_PER_DAY: i64 = 86_400;
 
@@ -32,13 +36,14 @@ pub fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
-pub fn days_in_month(y: i64, m: u32) -> u32 {
+/// The length of month `m` (1 to 12) of year `y`; `None` for a month out of range.
+pub fn days_in_month(y: i64, m: u32) -> Option<u32> {
     match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap(y) => 29,
-        2 => 28,
-        _ => panic!("month out of range: {m}"),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if is_leap(y) => Some(29),
+        2 => Some(28),
+        _ => None,
     }
 }
 
@@ -81,34 +86,45 @@ pub fn format_offset(utoff: i32) -> String {
     }
 }
 
-/// Parse `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM[:SS]Z`, or a decimal Unix time.
+/// Parse a time given on the command line, as UTC:
+///
+/// - `YYYY-MM-DD`: midnight UTC
+/// - `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MMZ`: the `Z` is required, so a local
+///   time is never taken for UTC by mistake
+/// - an optionally negative decimal integer: Unix seconds
+///
+/// Years are four digits; every field is range-checked.
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
-    if let Ok(n) = s.parse::<i64>() {
-        return Some(n);
+    let digits = |s: &str, n: usize| -> Option<u32> {
+        (s.len() == n && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse().ok()).flatten()
+    };
+    if let Some(n) = s.strip_prefix('-').unwrap_or(s).bytes().all(|c| c.is_ascii_digit()).then(|| s.parse::<i64>()) {
+        return n.ok();
     }
-    let (date, time) = match s.split_once(['T', ' ']) {
-        Some((d, t)) => (d, Some(t.trim_end_matches('Z'))),
+    let (date, time) = match s.split_once('T') {
+        Some((d, t)) => (d, Some(t.strip_suffix('Z')?)),
         None => (s, None),
     };
-    let mut it = date.splitn(3, '-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let d: u32 = it.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+    let mut it = date.split('-');
+    let y = digits(it.next()?, 4)? as i64;
+    let m = digits(it.next()?, 2)?;
+    let d = digits(it.next()?, 2)?;
+    if it.next().is_some() || d == 0 || d > days_in_month(y, m)? {
         return None;
     }
     let mut secs = 0i64;
     if let Some(t) = time {
         let parts: Vec<&str> = t.split(':').collect();
-        if parts.len() < 2 || parts.len() > 3 {
+        if !(2..=3).contains(&parts.len()) {
             return None;
         }
-        let mut mult = 3600;
-        for p in parts {
-            let v: i64 = p.parse().ok()?;
-            secs += v * mult;
-            mult /= 60;
+        for (part, (max, mult)) in parts.iter().zip([(23, 3600), (59, 60), (59, 1)]) {
+            let v = digits(part, 2)?;
+            if v > max {
+                return None;
+            }
+            secs += v as i64 * mult;
         }
     }
     Some(days_from_civil(y, m, d) * SECS_PER_DAY + secs)
@@ -143,7 +159,123 @@ mod tests {
     fn parsing() {
         assert_eq!(parse_time("1970-01-02"), Some(86_400));
         assert_eq!(parse_time("2038-01-19T03:14:07Z"), Some(2_147_483_647));
+        assert_eq!(parse_time("2026-12-21T10:30Z"), Some(parse_time("2026-12-21").unwrap() + 37_800));
         assert_eq!(parse_time("12345"), Some(12_345));
-        assert_eq!(parse_time("2023-02-29"), None);
+        assert_eq!(parse_time("-86400"), Some(-86_400));
+        assert_eq!(parse_time(" 2024-02-29 "), Some(19_782 * 86_400));
+    }
+
+    #[test]
+    fn parsing_rejects() {
+        for bad in [
+            "2023-02-29",           // not a leap year
+            "2024-13-01",           // month
+            "2024-00-01",           // month
+            "2024-04-31",           // day
+            "2024-04-00",           // day
+            "2024-4-1",             // field widths
+            "24-04-01",             // field widths
+            "2024-04-01-",          // trailing field
+            "2024-04-01T10:00",     // no Z
+            "2024-04-01 10:00Z",    // space separator
+            "2024-04-01T24:00Z",    // hour
+            "2024-04-01T10:60Z",    // minute
+            "2024-04-01T10:00:60Z", // second (Unix time has no leap seconds)
+            "2024-04-01T10:-5Z",    // sign
+            "2024-04-01T+1:00Z",    // sign
+            "2024-04-01T10Z",       // too few fields
+            "2024-04-01T10:00:00:00Z",
+            "2024-04-01T10:00+05:00",
+            "+12345",
+            "1e9",
+            "",
+        ] {
+            assert_eq!(parse_time(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn month_lengths() {
+        assert_eq!(days_in_month(2024, 2), Some(29));
+        assert_eq!(days_in_month(1900, 2), Some(28));
+        assert_eq!(days_in_month(2000, 2), Some(29));
+        assert_eq!(days_in_month(2024, 0), None);
+        assert_eq!(days_in_month(2024, 13), None);
+    }
+
+    /// Every day from -9999-01-01 to 9999-12-31: dates round-trip, follow one another,
+    /// and weekdays cycle.
+    #[test]
+    fn every_day_is_consistent() {
+        let first = days_from_civil(-9999, 1, 1);
+        let last = days_from_civil(9999, 12, 31);
+        let mut prev = civil_from_days(first - 1);
+        for z in first..=last {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!(days_from_civil(y, m, d), z);
+            assert!((1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m).unwrap(), "{y}-{m}-{d}");
+            let (py, pm, pd) = prev;
+            let expected = if pd < days_in_month(py, pm).unwrap() {
+                (py, pm, pd + 1)
+            } else if pm < 12 {
+                (py, pm + 1, 1)
+            } else {
+                (py + 1, 1, 1)
+            };
+            assert_eq!((y, m, d), expected);
+            assert_eq!(weekday(z), (weekday(z - 1) + 1) % 7);
+            prev = (y, m, d);
+        }
+    }
+
+    /// The same span, against an independent implementation.
+    #[test]
+    fn every_day_matches_jiff() {
+        use jiff::civil::{Date, Weekday};
+        let mut date = Date::new(-9999, 1, 1).unwrap();
+        for z in days_from_civil(-9999, 1, 1)..=days_from_civil(9999, 12, 31) {
+            let (y, m, d) = civil_from_days(z);
+            assert_eq!((y, m, d), (date.year() as i64, date.month() as u32, date.day() as u32));
+            assert_eq!(days_in_month(y, m), Some(date.days_in_month() as u32));
+            assert_eq!(is_leap(y), date.in_leap_year());
+            assert_eq!(Weekday::from_sunday_zero_offset(weekday(z) as i8).unwrap(), date.weekday());
+            if z < days_from_civil(9999, 12, 31) {
+                date = date.tomorrow().unwrap();
+            }
+        }
+    }
+
+    /// Instants spread over jiff's whole range, against jiff's formatting.
+    #[test]
+    fn instants_match_jiff() {
+        let (lo, hi) = (jiff::Timestamp::MIN.as_second(), jiff::Timestamp::MAX.as_second());
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut samples = vec![lo, hi, -1, 0, 1, i32::MAX as i64, i32::MIN as i64];
+        for _ in 0..200_000 {
+            // xorshift64*: deterministic, no extra dependency.
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let r = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            samples.push(lo + (r % (hi - lo + 1) as u64) as i64);
+        }
+        for t in samples {
+            let ts = jiff::Timestamp::from_second(t).unwrap();
+            let dt = jiff::tz::Offset::UTC.to_datetime(ts);
+            let want = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            );
+            assert_eq!(format_utc(t), want, "{t}");
+            assert_eq!(year_of(t), dt.year() as i64, "{t}");
+            if (0..=9999).contains(&dt.year()) {
+                assert_eq!(parse_time(&want), Some(t), "{want}");
+            }
+        }
     }
 }
