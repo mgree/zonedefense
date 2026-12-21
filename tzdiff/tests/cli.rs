@@ -1,0 +1,92 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tzdata_formats::tzif::Tzif;
+
+fn testdata(p: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
+}
+
+fn tzdiff(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+fn class_of(report: &Value, zone: &str) -> String {
+    report["result"]["diffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == zone)
+        .unwrap_or_else(|| panic!("{zone} not in diffs"))["class"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn pytz_2023c_vs_debian_2026f() {
+    let (left, right) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    let (code, out) =
+        tzdiff(&["--now", "2026-12-21", "--format", "json", left.to_str().unwrap(), right.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["right"]["version"], "2026f");
+    assert_eq!(class_of(&report, "America/Winnipeg"), "current");
+    assert_eq!(class_of(&report, "Europe/Kiev"), "renamed");
+    assert_eq!(class_of(&report, "America/Nuuk"), "metadata");
+    assert_eq!(report["result"]["identical"], 7);
+}
+
+#[test]
+fn fail_on_and_zone_filter() {
+    let (left, right) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    let (l, r) = (left.to_str().unwrap(), right.to_str().unwrap());
+    assert_eq!(tzdiff(&["--now", "2026-12-21", "--fail-on", "never", l, r]).0, 0);
+    assert_eq!(tzdiff(&["--now", "2026-12-21", "--zone", "America/New_York", l, r]).0, 0);
+    // Before the Winnipeg change, the difference is in the future.
+    let (code, out) = tzdiff(&["--now", "2026-01-01", "--zone", "America/Winnipeg", "--fail-on", "current", l, r]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("future      America/Winnipeg"), "{out}");
+}
+
+#[test]
+fn identical_and_errors() {
+    let d = testdata("debian-2026f");
+    let (code, out) = tzdiff(&[d.to_str().unwrap(), d.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(out.contains("9 zones in both, 9 identical; no differences"), "{out}");
+    assert_eq!(tzdiff(&["/nonexistent", d.to_str().unwrap()]).0, 2);
+}
+
+/// A 32-bit-only copy of a DST zone diverges from a full one in 2038.
+#[test]
+fn limit_2038() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = std::fs::read(testdata("debian-2026f/America/New_York")).unwrap();
+    let mut v1 = Tzif::parse(&full).unwrap();
+    // Write the fat 32-bit form zic used to emit: explicit transitions through 2037.
+    let footer = tzdata_model::PosixTz::parse(v1.footer.as_deref().unwrap()).unwrap();
+    let last = *v1.transitions.last().unwrap();
+    for (t, ltt) in footer.transitions(last, i32::MAX as i64) {
+        let idx = v1.types.iter().position(|ty| ty.utoff == ltt.utoff && ty.abbr == ltt.abbr).unwrap();
+        v1.transitions.push(t);
+        v1.transition_types.push(idx as u8);
+    }
+    v1.version = 1;
+    v1.footer = None;
+    for (sub, bytes) in [("old", v1.to_bytes()), ("new", full)] {
+        std::fs::create_dir_all(dir.path().join(sub).join("America")).unwrap();
+        std::fs::write(dir.path().join(sub).join("America/New_York"), bytes).unwrap();
+    }
+    let (code, out) = tzdiff(&[
+        "--now",
+        "2026-12-21",
+        dir.path().join("old").to_str().unwrap(),
+        dir.path().join("new").to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("limit-2038  America/New_York"), "{out}");
+    assert!(out.contains("2038-03-14T07:00:00Z"), "{out}");
+}
