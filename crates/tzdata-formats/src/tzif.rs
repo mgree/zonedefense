@@ -1,7 +1,7 @@
 //! TZif (RFC 8536) reading and writing.
 
 use thiserror::Error;
-use tzdata_model::{LocalTimeType, PosixTz, RawZone};
+use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TzifError {
@@ -30,6 +30,8 @@ pub struct TzifType {
 pub struct Tzif {
     /// 1 to 4.
     pub version: u8,
+    /// Transition times as stored: seconds since 1970, but counting leap seconds in a
+    /// file with leap records, so not Unix time until [`Tzif::to_raw_zone`] converts them.
     pub transitions: Vec<i64>,
     pub transition_types: Vec<u8>,
     pub types: Vec<TzifType>,
@@ -197,7 +199,7 @@ impl Tzif {
             .transitions
             .iter()
             .zip(&self.transition_types)
-            .map(|(&t, &ty)| (t - correction(t), self.ltt(ty)))
+            .map(|(&t, &ty)| (Timestamp::from_unix_secs(t - correction(t)), self.ltt(ty)))
             .collect();
         let footer = match self.footer.as_deref() {
             None | Some("") => None,
