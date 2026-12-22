@@ -408,7 +408,7 @@ mod tests {
             assert_eq!(tz.steady_state().unwrap().abbr, "EDT");
             assert!(tz.transitions(year_start(1900), year_start(2100)).is_empty(), "{s}");
             let z = rule_only(tz).expand(crate::Window::years(2020, 2030));
-            assert_eq!((z.initial.abbr.as_str(), z.transitions.len()), ("EDT", 0), "{s}");
+            assert_eq!((z.initial().abbr.as_str(), z.transitions().len()), ("EDT", 0), "{s}");
         }
         // An hour short of a year: two hours of EST every New Year.
         let tz = PosixTz::parse("EST5EDT,0/0,J365/23").unwrap();
@@ -584,9 +584,9 @@ mod tests {
             (info.offset().seconds(), info.dst().is_dst(), info.abbreviation().to_string())
         };
         let ltt = |l: &LocalTimeType| (l.utoff, l.is_dst, l.abbr.clone());
-        assert_eq!(ltt(&zone.initial), state(window.start), "{s}: initial state");
+        assert_eq!(ltt(zone.initial()), state(window.start), "{s}: initial state");
         // A few cycles of the rule are enough to check `at`; every instant would be slow.
-        for tr in zone.transitions.iter().take(10) {
+        for tr in zone.transitions().iter().take(10) {
             assert_eq!(ltt(&ours.at(tr.at)), state(tr.at), "{s}: at {}", tr.at);
             assert_eq!(ltt(&ours.at(tr.at - 1)), state(tr.at - 1), "{s}: at {} - 1", tr.at);
         }
@@ -607,7 +607,7 @@ mod tests {
                 current = next;
             }
         }
-        let got: Vec<_> = zone.transitions.iter().map(|tr| (tr.at, ltt(&tr.to))).collect();
+        let got: Vec<_> = zone.transitions().iter().map(|tr| (tr.at, ltt(&tr.to))).collect();
         if got != expected {
             let first = got.iter().zip(&expected).position(|(a, b)| a != b).unwrap_or(got.len().min(expected.len()));
             panic!(

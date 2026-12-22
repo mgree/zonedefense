@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::civil::Timestamp;
 
-/// A SHA-256 over a [`Canonical`] encoding of expanded data.
+/// A SHA-256 over a canonical encoding of expanded data, for comparing copies within one run.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ContentHash(pub [u8; 32]);
 

@@ -82,7 +82,7 @@ mod tests {
         raw.transitions = vec![(parse_time("1990-01-01").unwrap(), bbb.clone())];
         tzdb.insert("X", &raw);
         let z = &tzdb.zones()["X"];
-        assert_eq!((z.window, &z.initial, z.transitions.len()), (w, &bbb, 0));
+        assert_eq!((z.window(), z.initial(), z.transitions().len()), (w, &bbb, 0));
     }
 
     #[test]

@@ -96,16 +96,21 @@ pub struct RawZone {
 
 /// A zone expanded over a window: the local time type at the window's start, then every
 /// change of local time type inside the window. Normalized: no transition repeats the
-/// type already in effect, and no two transitions share an instant.
+/// type already in effect, and no two transitions share an instant. Only
+/// [`RawZone::expand`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Zone {
-    pub window: Window,
-    pub initial: LocalTimeType,
-    pub transitions: Vec<Transition>,
-    pub limited_2038: bool,
+    window: Window,
+    initial: LocalTimeType,
+    transitions: Vec<Transition>,
+    limited_2038: bool,
 }
 
 impl RawZone {
+    /// The zone's behavior over `window`: its explicit transitions, then the footer
+    /// rule's after the last of them, reduced to the type in effect at the window's start
+    /// and every real change inside it. Two sources that describe the same behavior, such
+    /// as fat and slim TZif files, expand to equal zones.
     pub fn expand(&self, window: Window) -> Zone {
         let mut events: Vec<(Timestamp, LocalTimeType)> = self.transitions.clone();
         events.sort_by_key(|(t, _)| *t);
@@ -154,6 +159,25 @@ impl RawZone {
 }
 
 impl Zone {
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// The local time type at the window's start.
+    pub fn initial(&self) -> &LocalTimeType {
+        &self.initial
+    }
+
+    /// Every change of local time type inside the window, in time order.
+    pub fn transitions(&self) -> &[Transition] {
+        &self.transitions
+    }
+
+    /// Whether the source only describes times up to 2038 (32-bit TZif without a footer).
+    pub fn limited_2038(&self) -> bool {
+        self.limited_2038
+    }
+
     /// The local time type in effect at `t`, which must lie in the window.
     pub fn at(&self, t: Timestamp) -> &LocalTimeType {
         match self.transitions.partition_point(|tr| tr.at <= t) {
