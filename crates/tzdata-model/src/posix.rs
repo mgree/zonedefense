@@ -333,6 +333,10 @@ impl Parser<'_> {
 mod tests {
     use super::*;
 
+    fn rule_only(tz: PosixTz) -> crate::RawZone {
+        crate::RawZone { initial: tz.std.clone(), transitions: vec![], footer: Some(tz), limited_2038: false }
+    }
+
     fn year(tz: &str, y: i64) -> Vec<(String, i32, String)> {
         PosixTz::parse(tz)
             .unwrap()
@@ -404,7 +408,7 @@ mod tests {
             assert!(tz.is_permanent_dst(), "{s}");
             assert_eq!(tz.steady_state().unwrap().abbr, "EDT");
             assert!(tz.transitions(year_start(1900), year_start(2100)).is_empty(), "{s}");
-            let z = crate::RawZone { footer: Some(tz), ..Default::default() }.expand(crate::Window::years(2020, 2030));
+            let z = rule_only(tz).expand(crate::Window::years(2020, 2030));
             assert_eq!((z.initial.abbr.as_str(), z.transitions.len()), ("EDT", 0), "{s}");
         }
         // An hour short of a year: two hours of EST every New Year.
@@ -577,7 +581,7 @@ mod tests {
         let ours = PosixTz::parse(s).unwrap_or_else(|e| panic!("{e}"));
         let theirs = jiff::tz::TimeZone::posix(s).unwrap_or_else(|e| panic!("jiff: {s}: {e}"));
         let window = crate::Window::years(1900, 2100);
-        let zone = crate::RawZone { footer: Some(ours.clone()), ..Default::default() }.expand(window);
+        let zone = rule_only(ours.clone()).expand(window);
 
         let state = |t: Timestamp| {
             let info = theirs.to_offset_info(jiff_ts(t));

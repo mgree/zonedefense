@@ -82,10 +82,10 @@ impl Canonical for Transition {
 }
 
 /// A zone as a source format describes it, before expansion.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RawZone {
     /// The local time type in effect before the first transition.
-    pub initial: Option<LocalTimeType>,
+    pub initial: LocalTimeType,
     /// Explicit transitions, in time order.
     pub transitions: Vec<(Timestamp, LocalTimeType)>,
     /// Rule for times after the last explicit transition.
@@ -109,12 +109,7 @@ impl RawZone {
     pub fn expand(&self, window: Window) -> Zone {
         let mut events: Vec<(Timestamp, LocalTimeType)> = self.transitions.clone();
         events.sort_by_key(|(t, _)| *t);
-        let initial = self
-            .initial
-            .clone()
-            .or_else(|| events.first().map(|(_, l)| l.clone()))
-            .or_else(|| self.footer.as_ref().map(|f| f.steady_state().unwrap_or(&f.std).clone()))
-            .unwrap_or(LocalTimeType { utoff: 0, is_dst: false, abbr: "-00".into() });
+        let mut state = self.initial.clone();
         if let Some(footer) = &self.footer {
             let after = match events.last_mut() {
                 // Readers follow the rule after the last explicit transition, and glibc
@@ -124,16 +119,19 @@ impl RawZone {
                     *ltt = footer.at(*t);
                     *t
                 }
-                // Without explicit transitions the rule governs all time; start a year
-                // early so the state at the window's start is right.
-                None => window.start - 366 * 86_400,
+                // Without explicit transitions the rule governs all time, as jiff and
+                // Python's zoneinfo read it. (glibc ignores the rule and uses the
+                // initial type throughout; zic never writes such a file.)
+                None => {
+                    state = footer.at(window.start);
+                    window.start
+                }
             };
             if after < window.end {
                 events.extend(footer.transitions(after, window.end));
             }
         }
 
-        let mut state = initial;
         let mut out: Vec<Transition> = Vec::new();
         for (t, ltt) in events {
             if t <= window.start {
@@ -236,7 +234,7 @@ mod tests {
         let footer = PosixTz::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
         let window = Window::years(2020, 2030);
         let slim = RawZone {
-            initial: Some(est.clone()),
+            initial: est.clone(),
             transitions: vec![(t("2007-11-04T06:00:00Z"), est.clone())],
             footer: Some(footer.clone()),
             limited_2038: false,
@@ -259,8 +257,9 @@ mod tests {
 
     #[test]
     fn footer_only_zone() {
+        // The rule governs all time, whatever the initial type says.
         let raw = RawZone {
-            initial: None,
+            initial: ltt(0, false, "XXX"),
             transitions: vec![],
             footer: Some(PosixTz::parse("CET-1CEST,M3.5.0,M10.5.0/3").unwrap()),
             limited_2038: false,
@@ -268,6 +267,11 @@ mod tests {
         let z = raw.expand(Window::years(2024, 2025));
         assert_eq!(z.initial.abbr, "CET");
         assert_eq!(z.transitions.len(), 2);
+        // A window that opens in summer opens in daylight time.
+        let z = raw.expand(Window { start: t("2024-07-01"), end: t("2025-07-01") });
+        assert_eq!(z.initial.abbr, "CEST");
+        let abbrs: Vec<_> = z.transitions.iter().map(|tr| (tr.at, tr.to.abbr.as_str())).collect();
+        assert_eq!(abbrs, [(t("2024-10-27T01:00:00Z"), "CET"), (t("2025-03-30T01:00:00Z"), "CEST")]);
     }
 
     #[test]
@@ -275,7 +279,7 @@ mod tests {
         let est = ltt(-18000, false, "EST");
         let edt = ltt(-14400, true, "EDT");
         let raw = RawZone {
-            initial: Some(est.clone()),
+            initial: est.clone(),
             transitions: vec![(t("2037-03-08T07:00:00Z"), edt.clone()), (t("2037-11-01T06:00:00Z"), est.clone())],
             footer: None,
             limited_2038: true,
@@ -285,9 +289,9 @@ mod tests {
         assert!(z.limited_2038);
     }
 
-    fn explicit(initial: Option<&LocalTimeType>, transitions: &[(&str, &LocalTimeType)]) -> RawZone {
+    fn explicit(initial: &LocalTimeType, transitions: &[(&str, &LocalTimeType)]) -> RawZone {
         RawZone {
-            initial: initial.cloned(),
+            initial: initial.clone(),
             transitions: transitions.iter().map(|(at, l)| (t(at), (*l).clone())).collect(),
             footer: None,
             limited_2038: false,
@@ -299,25 +303,18 @@ mod tests {
     fn window_edges() {
         let (a, b, c) = (ltt(0, false, "AAA"), ltt(3600, false, "BBB"), ltt(7200, false, "CCC"));
         let w = Window::years(2020, 2021);
-        let z = explicit(Some(&a), &[("2020-01-01", &b), ("2020-12-31T23:59:59Z", &c), ("2021-01-01", &a)]).expand(w);
+        let z = explicit(&a, &[("2020-01-01", &b), ("2020-12-31T23:59:59Z", &c), ("2021-01-01", &a)]).expand(w);
         assert_eq!(z.initial, b);
         assert_eq!(z.transitions, [Transition { at: t("2020-12-31T23:59:59Z"), to: c.clone() }]);
-        let z = explicit(Some(&a), &[("2019-12-31T23:59:59Z", &b)]).expand(w);
+        let z = explicit(&a, &[("2019-12-31T23:59:59Z", &b)]).expand(w);
         assert_eq!((z.initial, z.transitions.len()), (b, 0));
     }
 
     #[test]
-    fn nothing_to_expand() {
-        let w = Window::years(2020, 2021);
+    fn no_transitions() {
         let a = ltt(3600, false, "AAA");
-        let z = explicit(Some(&a), &[]).expand(w);
+        let z = explicit(&a, &[]).expand(Window::years(2020, 2021));
         assert_eq!((&z.initial, z.transitions.len()), (&a, 0));
-        // No initial type: the first transition's type stands in for it.
-        let z = explicit(None, &[("2020-06-01", &a)]).expand(w);
-        assert_eq!((&z.initial, z.transitions.len()), (&a, 0));
-        // Nothing at all: RFC 9636's `-00`, local time unknown.
-        let z = RawZone::default().expand(w);
-        assert_eq!((z.initial, z.transitions.len()), (ltt(0, false, "-00"), 0));
     }
 
     /// Of several transitions at one instant, the last wins; if it restores the type
@@ -326,11 +323,11 @@ mod tests {
     fn transitions_at_one_instant() {
         let (a, b, c) = (ltt(0, false, "AAA"), ltt(3600, false, "BBB"), ltt(7200, false, "CCC"));
         let w = Window::years(2020, 2021);
-        let z = explicit(Some(&a), &[("2020-06-01", &b), ("2020-06-01", &c)]).expand(w);
+        let z = explicit(&a, &[("2020-06-01", &b), ("2020-06-01", &c)]).expand(w);
         assert_eq!(z.transitions, [Transition { at: t("2020-06-01"), to: c.clone() }]);
-        let z = explicit(Some(&a), &[("2020-06-01", &b), ("2020-06-01", &a)]).expand(w);
+        let z = explicit(&a, &[("2020-06-01", &b), ("2020-06-01", &a)]).expand(w);
         assert_eq!(z.transitions, []);
-        let z = explicit(Some(&a), &[("2020-03-01", &b), ("2020-06-01", &c), ("2020-06-01", &b)]).expand(w);
+        let z = explicit(&a, &[("2020-03-01", &b), ("2020-06-01", &c), ("2020-06-01", &b)]).expand(w);
         assert_eq!(z.transitions, [Transition { at: t("2020-03-01"), to: b.clone() }]);
     }
 
@@ -341,7 +338,7 @@ mod tests {
         let a = ltt(0, false, "AAA");
         let renamed = ltt(0, false, "BBB");
         let dst = ltt(0, true, "AAA");
-        let z = explicit(Some(&a), &[("2020-03-01", &a), ("2020-06-01", &renamed), ("2020-09-01", &dst)])
+        let z = explicit(&a, &[("2020-03-01", &a), ("2020-06-01", &renamed), ("2020-09-01", &dst)])
             .expand(Window::years(2020, 2021));
         assert_eq!(z.transitions.iter().map(|tr| tr.to.clone()).collect::<Vec<_>>(), [renamed, dst]);
     }
@@ -357,7 +354,7 @@ mod tests {
         let (est, edt) = (ltt(-18000, false, "EST"), ltt(-14400, true, "EDT"));
         let raw = RawZone {
             footer: Some(PosixTz::parse("EST5EDT,M3.2.0,M11.1.0").unwrap()),
-            ..explicit(Some(&est), &[("2020-06-01", &est)])
+            ..explicit(&est, &[("2020-06-01", &est)])
         };
         let z = raw.expand(Window::years(2020, 2022));
         // Before the transition, the file's initial type applies.
