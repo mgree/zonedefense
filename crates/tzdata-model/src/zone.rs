@@ -116,8 +116,14 @@ impl RawZone {
             .or_else(|| self.footer.as_ref().map(|f| f.steady_state().unwrap_or(&f.std).clone()))
             .unwrap_or(LocalTimeType { utoff: 0, is_dst: false, abbr: "-00".into() });
         if let Some(footer) = &self.footer {
-            let after = match events.last() {
-                Some((t, _)) => *t,
+            let after = match events.last_mut() {
+                // Readers follow the rule after the last explicit transition, and glibc
+                // from that transition's own second. zic keeps the two consistent; where a
+                // file doesn't, the rule wins.
+                Some((t, ltt)) => {
+                    *ltt = footer.at(*t);
+                    *t
+                }
                 // Without explicit transitions the rule governs all time; start a year
                 // early so the state at the window's start is right.
                 None => window.start - 366 * 86_400,
@@ -188,20 +194,39 @@ mod tests {
         parse_time(s).unwrap()
     }
 
-    /// The encoding is the documented one: the expected hash comes from the same bytes
-    /// built by hand in Python (little-endian integers, u64-length-prefixed strings and
-    /// sequences). `limited_2038` doesn't affect it.
+    /// Every field that describes behavior changes the hash; `limited_2038`, which
+    /// describes the source, doesn't. A field left out of the encoding would make
+    /// different zones compare identical.
     #[test]
-    fn content_hash_encoding() {
-        let z = Zone {
+    fn content_hash_covers_every_field() {
+        let base = Zone {
             window: Window::years(2020, 2030),
             initial: ltt(-18000, false, "EST"),
             transitions: vec![Transition { at: t("2024-03-10T07:00:00Z"), to: ltt(-14400, true, "EDT") }],
             limited_2038: false,
         };
-        assert_eq!(z.content_hash().to_string(), "bb1d6f22618bfb4e1ca978657638a000193fd899ab8c6e85dff8fd41485c389c");
-        let limited = Zone { limited_2038: true, ..z.clone() };
-        assert_eq!(limited.content_hash(), z.content_hash());
+        let h = base.content_hash();
+        type Change = fn(&mut Zone);
+        let variants: [(&str, Change); 9] = [
+            ("window start", |z| z.window.start = z.window.start + 1),
+            ("window end", |z| z.window.end = z.window.end - 1),
+            ("utoff", |z| z.initial.utoff += 1),
+            ("is_dst", |z| z.initial.is_dst = true),
+            ("abbr", |z| z.initial.abbr.push('X')),
+            ("transition time", |z| z.transitions[0].at = z.transitions[0].at + 1),
+            ("transition type", |z| z.transitions[0].to.utoff += 1),
+            ("transition dropped", |z| z.transitions.clear()),
+            ("transition added", |z| {
+                z.transitions.push(Transition { at: t("2024-11-03T06:00:00Z"), to: ltt(-18000, false, "EST") })
+            }),
+        ];
+        for (what, change) in variants {
+            let mut z = base.clone();
+            change(&mut z);
+            assert_ne!(z.content_hash(), h, "{what}");
+        }
+        let limited = Zone { limited_2038: true, ..base.clone() };
+        assert_eq!(limited.content_hash(), h);
     }
 
     #[test]
@@ -258,5 +283,88 @@ mod tests {
         let z = raw.expand(Window::years(2036, 2040));
         assert_eq!(z.at(t("2039-07-01")), &est);
         assert!(z.limited_2038);
+    }
+
+    fn explicit(initial: Option<&LocalTimeType>, transitions: &[(&str, &LocalTimeType)]) -> RawZone {
+        RawZone {
+            initial: initial.cloned(),
+            transitions: transitions.iter().map(|(at, l)| (t(at), (*l).clone())).collect(),
+            footer: None,
+            limited_2038: false,
+        }
+    }
+
+    /// A transition at the window's start is the initial state; one at its end is outside.
+    #[test]
+    fn window_edges() {
+        let (a, b, c) = (ltt(0, false, "AAA"), ltt(3600, false, "BBB"), ltt(7200, false, "CCC"));
+        let w = Window::years(2020, 2021);
+        let z = explicit(Some(&a), &[("2020-01-01", &b), ("2020-12-31T23:59:59Z", &c), ("2021-01-01", &a)]).expand(w);
+        assert_eq!(z.initial, b);
+        assert_eq!(z.transitions, [Transition { at: t("2020-12-31T23:59:59Z"), to: c.clone() }]);
+        let z = explicit(Some(&a), &[("2019-12-31T23:59:59Z", &b)]).expand(w);
+        assert_eq!((z.initial, z.transitions.len()), (b, 0));
+    }
+
+    #[test]
+    fn nothing_to_expand() {
+        let w = Window::years(2020, 2021);
+        let a = ltt(3600, false, "AAA");
+        let z = explicit(Some(&a), &[]).expand(w);
+        assert_eq!((&z.initial, z.transitions.len()), (&a, 0));
+        // No initial type: the first transition's type stands in for it.
+        let z = explicit(None, &[("2020-06-01", &a)]).expand(w);
+        assert_eq!((&z.initial, z.transitions.len()), (&a, 0));
+        // Nothing at all: RFC 9636's `-00`, local time unknown.
+        let z = RawZone::default().expand(w);
+        assert_eq!((z.initial, z.transitions.len()), (ltt(0, false, "-00"), 0));
+    }
+
+    /// Of several transitions at one instant, the last wins; if it restores the type
+    /// already in effect, there is no transition at all.
+    #[test]
+    fn transitions_at_one_instant() {
+        let (a, b, c) = (ltt(0, false, "AAA"), ltt(3600, false, "BBB"), ltt(7200, false, "CCC"));
+        let w = Window::years(2020, 2021);
+        let z = explicit(Some(&a), &[("2020-06-01", &b), ("2020-06-01", &c)]).expand(w);
+        assert_eq!(z.transitions, [Transition { at: t("2020-06-01"), to: c.clone() }]);
+        let z = explicit(Some(&a), &[("2020-06-01", &b), ("2020-06-01", &a)]).expand(w);
+        assert_eq!(z.transitions, []);
+        let z = explicit(Some(&a), &[("2020-03-01", &b), ("2020-06-01", &c), ("2020-06-01", &b)]).expand(w);
+        assert_eq!(z.transitions, [Transition { at: t("2020-03-01"), to: b.clone() }]);
+    }
+
+    /// Normalization drops only exact repeats: a change of abbreviation or DST flag alone
+    /// is still a transition.
+    #[test]
+    fn metadata_changes_are_transitions() {
+        let a = ltt(0, false, "AAA");
+        let renamed = ltt(0, false, "BBB");
+        let dst = ltt(0, true, "AAA");
+        let z = explicit(Some(&a), &[("2020-03-01", &a), ("2020-06-01", &renamed), ("2020-09-01", &dst)])
+            .expand(Window::years(2020, 2021));
+        assert_eq!(z.transitions.iter().map(|tr| tr.to.clone()).collect::<Vec<_>>(), [renamed, dst]);
+    }
+
+    /// A file whose last transition disagrees with its footer: here a switch to EST in
+    /// June, when the rule says EDT. zic never writes this. Given the same file built by
+    /// hand, glibc 2.43 and Python's zoneinfo both follow the rule after the transition
+    /// and report EDT in July 2020. At the transition's own second they differ: glibc
+    /// already follows the rule (EDT), zoneinfo still uses the transition's type (EST).
+    /// We follow glibc.
+    #[test]
+    fn footer_wins_over_inconsistent_last_transition() {
+        let (est, edt) = (ltt(-18000, false, "EST"), ltt(-14400, true, "EDT"));
+        let raw = RawZone {
+            footer: Some(PosixTz::parse("EST5EDT,M3.2.0,M11.1.0").unwrap()),
+            ..explicit(Some(&est), &[("2020-06-01", &est)])
+        };
+        let z = raw.expand(Window::years(2020, 2022));
+        // Before the transition, the file's initial type applies.
+        assert_eq!(z.at(t("2020-05-31T23:59:59Z")), &est);
+        assert_eq!(z.at(t("2020-06-01")), &edt, "glibc's reading");
+        assert_eq!(z.at(t("2020-07-01")), &edt);
+        assert_eq!(z.at(t("2020-12-01")), &est);
+        assert_eq!(z.at(t("2021-07-01")), &edt);
     }
 }

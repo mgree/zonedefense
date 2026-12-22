@@ -166,6 +166,19 @@ impl PosixTz {
         }
     }
 
+    /// The local time type the rule gives at `t`.
+    pub fn at(&self, t: Timestamp) -> LocalTimeType {
+        if let Some(steady) = self.steady_state() {
+            return steady.clone();
+        }
+        // Two years back always holds a whole cycle of the rule.
+        match self.transitions(t - 2 * 366 * SECS_PER_DAY, t + 1).pop() {
+            Some((_, ltt)) => ltt,
+            // Only a rule built by hand with out-of-range dates has no transitions.
+            None => self.std.clone(),
+        }
+    }
+
     /// Rule transitions strictly between `after` and `before`, in time order. Transitions
     /// that fall at the same instant are all returned, in rule order; the last one wins.
     /// A zone in [`steady_state`](Self::steady_state) has none. A rule built by hand with
@@ -564,7 +577,7 @@ mod tests {
         let ours = PosixTz::parse(s).unwrap_or_else(|e| panic!("{e}"));
         let theirs = jiff::tz::TimeZone::posix(s).unwrap_or_else(|e| panic!("jiff: {s}: {e}"));
         let window = crate::Window::years(1900, 2100);
-        let zone = crate::RawZone { footer: Some(ours), ..Default::default() }.expand(window);
+        let zone = crate::RawZone { footer: Some(ours.clone()), ..Default::default() }.expand(window);
 
         let state = |t: Timestamp| {
             let info = theirs.to_offset_info(jiff_ts(t));
@@ -572,6 +585,11 @@ mod tests {
         };
         let ltt = |l: &LocalTimeType| (l.utoff, l.is_dst, l.abbr.clone());
         assert_eq!(ltt(&zone.initial), state(window.start), "{s}: initial state");
+        // A few cycles of the rule are enough to check `at`; every instant would be slow.
+        for tr in zone.transitions.iter().take(10) {
+            assert_eq!(ltt(&ours.at(tr.at)), state(tr.at), "{s}: at {}", tr.at);
+            assert_eq!(ltt(&ours.at(tr.at - 1)), state(tr.at - 1), "{s}: at {} - 1", tr.at);
+        }
 
         let mut expected = Vec::new();
         let mut current = state(window.start);
