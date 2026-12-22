@@ -6,8 +6,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tzdata_model::{Dataset, Window};
+use tzdata_model::{TzdbInstance, Window};
 
+use crate::tzif::TzifError;
 use crate::{jdk, tzif};
 
 /// Directory names that occur inside zone names. A TZif file's zoneinfo root is found by
@@ -100,19 +101,38 @@ pub fn group_entries(entries: impl IntoIterator<Item = (Vec<String>, Vec<u8>)>) 
     groups.into_values().collect()
 }
 
-/// Parse and expand TZif entries into a dataset. Unparseable entries are recorded in
-/// `problems`.
-pub fn dataset_from_entries(entries: &[(String, Vec<u8>)], window: Window) -> Dataset {
-    let mut ds = Dataset::new(window);
+/// A tz release label, such as `2024a`, and where it was found, such as `+VERSION`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub label: String,
+    pub source: String,
+}
+
+impl Release {
+    fn new(label: impl Into<String>, source: impl Into<String>) -> Release {
+        Release { label: label.into(), source: source.into() }
+    }
+}
+
+/// An entry that could not be read as a zone.
+#[derive(Debug)]
+pub struct Problem {
+    pub name: String,
+    pub error: TzifError,
+}
+
+/// Parse TZif entries and expand them into an instance; the entries that can't be parsed
+/// are returned as problems.
+pub fn tzdb_from_entries(entries: &[(String, Vec<u8>)], window: Window) -> (TzdbInstance, Vec<Problem>) {
+    let mut tzdb = TzdbInstance::new(window);
+    let mut problems = Vec::new();
     for (name, bytes) in entries {
         match tzif::parse_raw(bytes) {
-            Ok(raw) => {
-                ds.zones.insert(name.clone(), raw.expand(window));
-            }
-            Err(e) => ds.problems.push((name.clone(), e.to_string())),
+            Ok(raw) => tzdb.insert(name.clone(), &raw),
+            Err(error) => problems.push(Problem { name: name.clone(), error }),
         }
     }
-    ds
+    (tzdb, problems)
 }
 
 /// Read a file if it starts with the TZif magic and is small enough to be one.
@@ -134,7 +154,7 @@ pub fn read_if_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Load a zoneinfo tree rooted at `dir`. Zone names are paths relative to `dir`. The
 /// `posix/` and `right/` subtrees some distributions ship are separate copies and are
 /// skipped.
-pub fn load_dir(dir: &Path, window: Window) -> Result<Dataset, LoadError> {
+pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
     let mut entries = Vec::new();
     let walker = walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name();
     let walker = walker.into_iter().filter_entry(|e| {
@@ -156,12 +176,13 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Dataset, LoadError> {
     if entries.is_empty() {
         return Err(LoadError::Empty(dir.to_path_buf()));
     }
-    let mut ds = dataset_from_entries(&entries, window);
-    if let Some((v, src)) = detect_dir_version(dir) {
-        ds.version = Some(v);
-        ds.version_source = Some(src);
-    }
-    Ok(ds)
+    let (tzdb, problems) = tzdb_from_entries(&entries, window);
+    Ok(Loaded {
+        tzdb,
+        description: format!("zoneinfo directory {}", dir.display()),
+        release: detect_dir_version(dir),
+        problems,
+    })
 }
 
 /// A TZif file's path components and bytes.
@@ -259,11 +280,15 @@ pub fn is_tar(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x1f, 0x8b]) || bytes.get(257..262) == Some(b"ustar")
 }
 
-/// A dataset loaded by [`load_path`], with a note on what was read.
+/// An instance loaded by [`load_path`], and what is known about where it came from.
 #[derive(Debug)]
 pub struct Loaded {
-    pub dataset: Dataset,
+    pub tzdb: TzdbInstance,
+    /// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
     pub description: String,
+    pub release: Option<Release>,
+    /// Entries that looked like zones but could not be read.
+    pub problems: Vec<Problem>,
 }
 
 /// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
@@ -279,14 +304,13 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
                 return Err(jdk_error(&p));
             }
         }
-        let dataset = load_dir(path, window)?;
-        return Ok(Loaded { description: format!("zoneinfo directory {}", path.display()), dataset });
+        return load_dir(path, window);
     }
     let bytes = fs::read(path).map_err(io_err)?;
     if tzif::is_tzif(&bytes) {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dataset = dataset_from_entries(&[(name, bytes)], window);
-        return Ok(Loaded { description: format!("TZif file {}", path.display()), dataset });
+        let (tzdb, problems) = tzdb_from_entries(&[(name, bytes)], window);
+        return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), release: None, problems });
     }
     if jdk::read_header(&bytes).is_ok() {
         return Err(jdk_error(path));
@@ -302,13 +326,8 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     let groups = group_entries(entries);
     let n_groups = groups.len();
     let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
-    let mut dataset = dataset_from_entries(&group.entries, window);
-    if kind == "zip"
-        && let Some((v, src)) = detect_zip_version(path)
-    {
-        dataset.version = Some(v);
-        dataset.version_source = Some(src);
-    }
+    let (tzdb, problems) = tzdb_from_entries(&group.entries, window);
+    let release = if kind == "zip" { detect_zip_version(path) } else { None };
     let mut description = format!("{kind} archive {}", path.display());
     if !group.root.is_empty() {
         description.push_str(&format!(", tree {}/", group.root));
@@ -316,7 +335,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     if n_groups > 1 {
         description.push_str(&format!(" (largest of {n_groups} trees)"));
     }
-    Ok(Loaded { dataset, description })
+    Ok(Loaded { tzdb, description, release, problems })
 }
 
 fn jdk_error(path: &Path) -> LoadError {
@@ -347,12 +366,12 @@ fn assignment(text: &str, name: &str) -> Option<String> {
 /// The release label of a zoneinfo directory and where it was found: `+VERSION` and
 /// `tzdata.zi` (tzcode installs), or the `__init__.py` of Python's `tzdata`
 /// (`IANA_VERSION`) and `pytz` (`OLSON_VERSION`) packages.
-pub fn detect_dir_version(dir: &Path) -> Option<(String, String)> {
+pub fn detect_dir_version(dir: &Path) -> Option<Release> {
     let read = |p: PathBuf| fs::read_to_string(p).ok();
     if let Some(v) = read(dir.join("+VERSION")) {
         let v = v.trim();
         if !v.is_empty() {
-            return Some((v.to_string(), "+VERSION".into()));
+            return Some(Release::new(v, "+VERSION"));
         }
     }
     // Builds from a git checkout label tzdata.zi "unknown" or "unknown-dirty"; a
@@ -361,22 +380,22 @@ pub fn detect_dir_version(dir: &Path) -> Option<(String, String)> {
     if let Some(v) = &zi
         && !v.starts_with("unknown")
     {
-        return Some((v.clone(), "tzdata.zi".into()));
+        return Some(Release::new(v, "tzdata.zi"));
     }
     if let Some(init) = dir.parent().and_then(|p| read(p.join("__init__.py"))) {
         for name in ["IANA_VERSION", "OLSON_VERSION"] {
             if let Some(v) = assignment(&init, name) {
-                return Some((v, format!("../__init__.py {name}")));
+                return Some(Release::new(v, format!("../__init__.py {name}")));
             }
         }
     }
-    zi.map(|v| (v, "tzdata.zi".into()))
+    zi.map(|v| Release::new(v, "tzdata.zi"))
 }
 
 /// Go ships `lib/time/zoneinfo.zip` next to `update.bash`, which records `DATA=2024a`.
-pub fn detect_zip_version(zip: &Path) -> Option<(String, String)> {
+pub fn detect_zip_version(zip: &Path) -> Option<Release> {
     let text = fs::read_to_string(zip.parent()?.join("update.bash")).ok()?;
-    assignment(&text, "DATA").map(|v| (v, "update.bash DATA".into()))
+    assignment(&text, "DATA").map(|v| Release::new(v, "update.bash DATA"))
 }
 
 #[cfg(test)]
@@ -436,10 +455,13 @@ mod tests {
         fs::write(root.join("Etc/UTC"), utc_tzif()).unwrap();
         fs::write(root.join("right/UTC"), utc_tzif()).unwrap();
         fs::write(root.join("README"), "not a zone").unwrap();
+        // Starts like TZif but is cut short: a problem, not a zone.
+        fs::write(root.join("Etc/Broken"), [&b"TZif2"[..], &[0; 50]].concat()).unwrap();
         fs::write(dir.path().join("tzdata/__init__.py"), "IANA_VERSION = \"2024a\"\n").unwrap();
-        let ds = load_path(&root, Window::default()).unwrap().dataset;
-        assert_eq!(ds.zones.keys().collect::<Vec<_>>(), vec!["Etc/UTC", "UTC"]);
-        assert_eq!(ds.version.as_deref(), Some("2024a"));
+        let loaded = load_path(&root, Window::default()).unwrap();
+        assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), vec!["Etc/UTC", "UTC"]);
+        assert_eq!(loaded.release, Some(Release::new("2024a", "../__init__.py IANA_VERSION")));
+        assert_eq!(loaded.problems.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Etc/Broken"]);
 
         let zip_path = dir.path().join("zoneinfo.zip");
         let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
@@ -449,9 +471,10 @@ mod tests {
         }
         w.finish().unwrap();
         fs::write(dir.path().join("update.bash"), "CODE=2024a\nDATA=2024b\n").unwrap();
-        let ds = load_path(&zip_path, Window::default()).unwrap().dataset;
-        assert_eq!(ds.zones.len(), 2);
-        assert_eq!(ds.version.as_deref(), Some("2024b"));
+        let loaded = load_path(&zip_path, Window::default()).unwrap();
+        assert_eq!(loaded.tzdb.zones().len(), 2);
+        assert_eq!(loaded.release, Some(Release::new("2024b", "update.bash DATA")));
+        assert!(loaded.problems.is_empty());
     }
 
     #[test]

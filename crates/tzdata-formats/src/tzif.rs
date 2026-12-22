@@ -205,7 +205,7 @@ impl Tzif {
             None | Some("") => None,
             Some(f) => Some(PosixTz::parse(f)?),
         };
-        Ok(RawZone { initial: Some(self.ltt(0)), transitions, footer, limited_2038: self.version == 1 })
+        Ok(RawZone { initial: self.ltt(0), transitions, footer, limited_2038: self.version == 1 })
     }
 
     /// Serialize. Version 2+ output carries a version 1 block holding the transitions
