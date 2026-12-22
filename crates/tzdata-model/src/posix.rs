@@ -17,9 +17,10 @@ pub struct ParseError {
     pub reason: &'static str,
 }
 
-/// When in the year a rule takes effect.
+/// When in the year a rule takes effect. Only the parser makes these, so the fields are
+/// always in range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuleDate {
+enum RuleDate {
     /// `Jn`: day 1..=365, February 29 is never counted.
     Julian1(u16),
     /// `n`: zero-based day 0..=365, counting February 29 in leap years.
@@ -29,27 +30,25 @@ pub enum RuleDate {
 }
 
 impl RuleDate {
-    /// Zero-based day of year in year `y`; `None` if the fields are out of range (which
-    /// [`PosixTz::parse`] never produces).
-    fn day_of_year(self, y: i64) -> Option<i64> {
+    /// Zero-based day of year in year `y`.
+    fn day_of_year(self, y: i64) -> i64 {
         match self {
-            RuleDate::Julian1(n @ 1..=365) => {
+            RuleDate::Julian1(n) => {
                 let n = n as i64 - 1;
-                Some(if is_leap(y) && n >= 59 { n + 1 } else { n })
+                if is_leap(y) && n >= 59 { n + 1 } else { n }
             }
-            RuleDate::Julian0(n @ 0..=365) => Some(n as i64),
-            RuleDate::MonthWeekDay { month, week: week @ 1..=5, day: day @ 0..=6 } => {
+            RuleDate::Julian0(n) => n as i64,
+            RuleDate::MonthWeekDay { month, week, day } => {
                 let m = month as u32;
-                let len = days_in_month(y, m)? as i64;
+                let len = days_in_month(y, m).expect("the parser checks the month") as i64;
                 let first = days_from_civil(y, m, 1);
                 let first_dow = weekday(first) as i64;
                 let mut d = (day as i64 - first_dow).rem_euclid(7) + (week as i64 - 1) * 7;
                 while d >= len {
                     d -= 7;
                 }
-                Some(first + d - days_from_civil(y, 1, 1))
+                first + d - days_from_civil(y, 1, 1)
             }
-            _ => None,
         }
     }
 
@@ -58,25 +57,26 @@ impl RuleDate {
     fn julian_day(self, leap: bool) -> Option<i64> {
         match self {
             RuleDate::MonthWeekDay { .. } => None,
-            julian => julian.day_of_year(if leap { 2000 } else { 2001 }),
+            julian => Some(julian.day_of_year(if leap { 2000 } else { 2001 })),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rule {
-    pub start: RuleDate,
+struct Rule {
+    start: RuleDate,
     /// Seconds after local midnight, in standard time.
-    pub start_time: i32,
-    pub end: RuleDate,
+    start_time: i32,
+    end: RuleDate,
     /// Seconds after local midnight, in daylight time.
-    pub end_time: i32,
+    end_time: i32,
 }
 
+/// A parsed POSIX TZ string. Only [`PosixTz::parse`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PosixTz {
-    pub std: LocalTimeType,
-    pub dst: Option<(LocalTimeType, Rule)>,
+    std: LocalTimeType,
+    dst: Option<(LocalTimeType, Rule)>,
 }
 
 /// Longest abbreviation accepted, as in jiff.
@@ -166,23 +166,24 @@ impl PosixTz {
         }
     }
 
+    /// Standard time.
+    pub fn std(&self) -> &LocalTimeType {
+        &self.std
+    }
+
     /// The local time type the rule gives at `t`.
     pub fn at(&self, t: Timestamp) -> LocalTimeType {
         if let Some(steady) = self.steady_state() {
             return steady.clone();
         }
-        // Two years back always holds a whole cycle of the rule.
-        match self.transitions(t - 2 * 366 * SECS_PER_DAY, t + 1).pop() {
-            Some((_, ltt)) => ltt,
-            // Only a rule built by hand with out-of-range dates has no transitions.
-            None => self.std.clone(),
-        }
+        // A rule that isn't steady changes twice a year, so two years back holds a change.
+        let (_, ltt) = self.transitions(t - 2 * 366 * SECS_PER_DAY, t + 1).pop().expect("a change in two years");
+        ltt
     }
 
     /// Rule transitions strictly between `after` and `before`, in time order. Transitions
     /// that fall at the same instant are all returned, in rule order; the last one wins.
-    /// A zone in [`steady_state`](Self::steady_state) has none. A rule built by hand with
-    /// out-of-range dates yields none either.
+    /// A zone in [`steady_state`](Self::steady_state) has none.
     pub fn transitions(&self, after: Timestamp, before: Timestamp) -> Vec<(Timestamp, LocalTimeType)> {
         let Some((dst, rule)) = &self.dst else {
             return Vec::new();
@@ -196,9 +197,7 @@ impl PosixTz {
         let first = year_of(after) - 1;
         let last = year_of(before) + 1;
         for y in first..=last {
-            let (Some(start_day), Some(end_day)) = (rule.start.day_of_year(y), rule.end.day_of_year(y)) else {
-                return Vec::new();
-            };
+            let (start_day, end_day) = (rule.start.day_of_year(y), rule.end.day_of_year(y));
             let jan1 = year_start(y);
             let instant = |date: RuleDate, day: i64, time: i32, utoff: i32| {
                 if date == RuleDate::Julian0(365) && !is_leap(y) {
@@ -427,12 +426,9 @@ mod tests {
 
     #[test]
     fn julian_days() {
-        assert_eq!(RuleDate::Julian1(60).day_of_year(2024), Some(60)); // March 1
-        assert_eq!(RuleDate::Julian1(60).day_of_year(2023), Some(59));
-        assert_eq!(RuleDate::Julian0(59).day_of_year(2024), Some(59)); // Feb 29
-        assert_eq!(RuleDate::Julian1(0).day_of_year(2024), None);
-        assert_eq!(RuleDate::MonthWeekDay { month: 13, week: 1, day: 0 }.day_of_year(2024), None);
-        assert_eq!(RuleDate::MonthWeekDay { month: 3, week: 0, day: 0 }.day_of_year(2024), None);
+        assert_eq!(RuleDate::Julian1(60).day_of_year(2024), 60); // March 1
+        assert_eq!(RuleDate::Julian1(60).day_of_year(2023), 59);
+        assert_eq!(RuleDate::Julian0(59).day_of_year(2024), 59); // Feb 29
     }
 
     #[test]
