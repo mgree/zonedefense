@@ -2,12 +2,12 @@ use serde::Serialize;
 
 use std::fmt;
 
-use crate::civil::{UtcOffset, year_start};
-use crate::hash::ContentHash;
+use crate::civil::{Timestamp, UtcOffset, year_start};
+use crate::hash::{Canonical, ContentHash, Encoder};
 use crate::posix::PosixTz;
 
 /// The last instant representable in 32-bit TZif data.
-pub const Y2038: i64 = i32::MAX as i64;
+pub const Y2038: Timestamp = Timestamp::from_unix_secs(i32::MAX as i64);
 
 /// An offset from UTC with its daylight-saving flag and abbreviation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -29,23 +29,19 @@ impl fmt::Display for LocalTimeType {
     }
 }
 
-impl LocalTimeType {
-    /// Appends an unambiguous encoding, for hashing. The abbreviation's length is a u32:
-    /// TZif bounds abbreviations only by its u32 character count.
-    fn encode_into(&self, buf: &mut Vec<u8>) {
-        buf.extend_from_slice(&self.utoff.to_le_bytes());
-        buf.push(self.is_dst as u8);
-        let len = u32::try_from(self.abbr.len()).expect("abbreviation longer than u32::MAX bytes");
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(self.abbr.as_bytes());
+impl Canonical for LocalTimeType {
+    fn encode(&self, e: &mut Encoder) {
+        e.i32(self.utoff);
+        e.bool(self.is_dst);
+        e.str(&self.abbr);
     }
 }
 
 /// The range of time over which zones are expanded and compared: `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Window {
-    pub start: i64,
-    pub end: i64,
+    pub start: Timestamp,
+    pub end: Timestamp,
 }
 
 impl Window {
@@ -59,6 +55,13 @@ impl Window {
     }
 }
 
+impl Canonical for Window {
+    fn encode(&self, e: &mut Encoder) {
+        e.timestamp(self.start);
+        e.timestamp(self.end);
+    }
+}
+
 impl Default for Window {
     fn default() -> Self {
         Window::years(1970, 2100)
@@ -67,8 +70,15 @@ impl Default for Window {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Transition {
-    pub at: i64,
+    pub at: Timestamp,
     pub to: LocalTimeType,
+}
+
+impl Canonical for Transition {
+    fn encode(&self, e: &mut Encoder) {
+        e.timestamp(self.at);
+        self.to.encode(e);
+    }
 }
 
 /// A zone as a source format describes it, before expansion.
@@ -77,7 +87,7 @@ pub struct RawZone {
     /// The local time type in effect before the first transition.
     pub initial: Option<LocalTimeType>,
     /// Explicit transitions, in time order.
-    pub transitions: Vec<(i64, LocalTimeType)>,
+    pub transitions: Vec<(Timestamp, LocalTimeType)>,
     /// Rule for times after the last explicit transition.
     pub footer: Option<PosixTz>,
     /// The source can only describe times up to 2038-01-19 (32-bit TZif without a footer).
@@ -97,7 +107,7 @@ pub struct Zone {
 
 impl RawZone {
     pub fn expand(&self, window: Window) -> Zone {
-        let mut events: Vec<(i64, LocalTimeType)> = self.transitions.clone();
+        let mut events: Vec<(Timestamp, LocalTimeType)> = self.transitions.clone();
         events.sort_by_key(|(t, _)| *t);
         let initial = self
             .initial
@@ -141,24 +151,27 @@ impl RawZone {
 
 impl Zone {
     /// The local time type in effect at `t`, which must lie in the window.
-    pub fn at(&self, t: i64) -> &LocalTimeType {
+    pub fn at(&self, t: Timestamp) -> &LocalTimeType {
         match self.transitions.partition_point(|tr| tr.at <= t) {
             0 => &self.initial,
             i => &self.transitions[i - 1].to,
         }
     }
 
+    /// A hash of the zone's behavior over its window: equal for any two zones that agree
+    /// at every instant, whatever their source.
     pub fn content_hash(&self) -> ContentHash {
-        let mut buf = Vec::with_capacity(32 + self.transitions.len() * 16);
-        buf.extend_from_slice(b"zonedefense-zone-v1\0");
-        buf.extend_from_slice(&self.window.start.to_le_bytes());
-        buf.extend_from_slice(&self.window.end.to_le_bytes());
-        self.initial.encode_into(&mut buf);
-        for tr in &self.transitions {
-            buf.extend_from_slice(&tr.at.to_le_bytes());
-            tr.to.encode_into(&mut buf);
-        }
-        ContentHash::of(&buf)
+        ContentHash::of(self)
+    }
+}
+
+impl Canonical for Zone {
+    fn encode(&self, e: &mut Encoder) {
+        // `limited_2038` is left out: it describes the source, and its effect on behavior
+        // is already in the transitions.
+        self.window.encode(e);
+        self.initial.encode(e);
+        e.seq(self.transitions.iter());
     }
 }
 
@@ -171,16 +184,24 @@ mod tests {
         LocalTimeType { utoff, is_dst, abbr: abbr.into() }
     }
 
-    fn t(s: &str) -> i64 {
+    fn t(s: &str) -> Timestamp {
         parse_time(s).unwrap()
     }
 
+    /// The encoding is the documented one: the expected hash comes from the same bytes
+    /// built by hand in Python (little-endian integers, u64-length-prefixed strings and
+    /// sequences). `limited_2038` doesn't affect it.
     #[test]
-    fn long_abbreviations_encode_their_full_length() {
-        let mut buf = Vec::new();
-        ltt(0, false, &"A".repeat(256)).encode_into(&mut buf);
-        assert_eq!(buf[5..9], 256u32.to_le_bytes());
-        assert_eq!(buf.len(), 4 + 1 + 4 + 256);
+    fn content_hash_encoding() {
+        let z = Zone {
+            window: Window::years(2020, 2030),
+            initial: ltt(-18000, false, "EST"),
+            transitions: vec![Transition { at: t("2024-03-10T07:00:00Z"), to: ltt(-14400, true, "EDT") }],
+            limited_2038: false,
+        };
+        assert_eq!(z.content_hash().to_string(), "bb1d6f22618bfb4e1ca978657638a000193fd899ab8c6e85dff8fd41485c389c");
+        let limited = Zone { limited_2038: true, ..z.clone() };
+        assert_eq!(limited.content_hash(), z.content_hash());
     }
 
     #[test]

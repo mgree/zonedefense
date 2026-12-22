@@ -12,6 +12,7 @@ mod hash;
 pub mod posix;
 mod zone;
 
+pub use civil::Timestamp;
 pub use dataset::Dataset;
 pub use hash::{ContentHash, ShortHash};
 pub use posix::PosixTz;

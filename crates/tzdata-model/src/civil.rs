@@ -1,10 +1,11 @@
-//! Proleptic Gregorian calendar arithmetic on Unix seconds, without external crates.
+//! Instants, and proleptic Gregorian calendar arithmetic on them, without external crates.
 //!
 //! Proleptic: the Gregorian rules apply to every year, including those before the
 //! calendar's adoption, and year 0 exists (1 BCE). TZif and POSIX TZ count time the same
 //! way. The tests check every day from year -9999 to 9999 against `jiff`.
 
 use std::fmt;
+use std::ops::{Add, Sub};
 
 use serde::{Serialize, Serializer};
 
@@ -56,14 +57,72 @@ pub fn weekday(days: i64) -> u32 {
     (days + 4).rem_euclid(7) as u32
 }
 
-/// Unix time of midnight UTC on January 1 of `y`.
-pub fn year_start(y: i64) -> i64 {
-    days_from_civil(y, 1, 1) * SECS_PER_DAY
+/// Midnight UTC on January 1 of `y`.
+pub fn year_start(y: i64) -> Timestamp {
+    Timestamp::from_days(days_from_civil(y, 1, 1))
 }
 
 /// The UTC calendar year containing `t`.
-pub fn year_of(t: i64) -> i64 {
-    civil_from_days(t.div_euclid(SECS_PER_DAY)).0
+pub fn year_of(t: Timestamp) -> i64 {
+    civil_from_days(t.days()).0
+}
+
+/// An instant, as Unix time: seconds since 1970-01-01T00:00:00Z, not counting leap
+/// seconds, which is how TZif and POSIX TZ count. Adding or subtracting an `i64` moves it
+/// by that many seconds. Displays and serializes as `YYYY-MM-DDTHH:MM:SSZ`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(i64);
+
+impl Timestamp {
+    pub const MIN: Timestamp = Timestamp(i64::MIN);
+    pub const MAX: Timestamp = Timestamp(i64::MAX);
+    /// 1970-01-01T00:00:00Z.
+    pub const UNIX_EPOCH: Timestamp = Timestamp(0);
+
+    pub const fn from_unix_secs(secs: i64) -> Timestamp {
+        Timestamp(secs)
+    }
+
+    pub const fn unix_secs(self) -> i64 {
+        self.0
+    }
+
+    /// Midnight UTC at the start of day `days`, counted from 1970-01-01.
+    pub const fn from_days(days: i64) -> Timestamp {
+        Timestamp(days * SECS_PER_DAY)
+    }
+
+    /// The UTC day containing this instant, counted from 1970-01-01.
+    pub const fn days(self) -> i64 {
+        self.0.div_euclid(SECS_PER_DAY)
+    }
+
+    /// The UTC date containing this instant, for display.
+    pub const fn date(self) -> UtcDate {
+        UtcDate(self)
+    }
+}
+
+impl Add<i64> for Timestamp {
+    type Output = Timestamp;
+    fn add(self, secs: i64) -> Timestamp {
+        Timestamp(self.0 + secs)
+    }
+}
+
+impl Sub<i64> for Timestamp {
+    type Output = Timestamp;
+    fn sub(self, secs: i64) -> Timestamp {
+        Timestamp(self.0 - secs)
+    }
+}
+
+/// Seconds from `other` to `self`.
+impl Sub for Timestamp {
+    type Output = i64;
+    fn sub(self, other: Timestamp) -> i64 {
+        self.0 - other.0
+    }
 }
 
 /// Format into a stack buffer, then hand the text to [`fmt::Formatter::pad`], so the
@@ -87,29 +146,33 @@ pub(crate) fn pad(f: &mut fmt::Formatter<'_>, args: fmt::Arguments<'_>) -> fmt::
     f.pad(std::str::from_utf8(&buf.bytes[..buf.len]).map_err(|_| fmt::Error)?)
 }
 
-/// Unix seconds, displayed as `YYYY-MM-DDTHH:MM:SSZ`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UtcTime(pub i64);
-
 /// Serializes as its display string.
-impl Serialize for UtcTime {
+impl Serialize for Timestamp {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
     }
 }
 
-impl fmt::Display for UtcTime {
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (y, m, d) = civil_from_days(self.0.div_euclid(SECS_PER_DAY));
+        let (y, m, d) = civil_from_days(self.days());
         let s = self.0.rem_euclid(SECS_PER_DAY);
         let (hh, mm, ss) = (s / 3600, s / 60 % 60, s % 60);
         pad(f, format_args!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
     }
 }
 
-/// Unix seconds, displayed as the UTC date that contains them: `YYYY-MM-DD`.
+/// `Timestamp(2024-03-10T07:00:00Z)`.
+impl fmt::Debug for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Timestamp({self})")
+    }
+}
+
+/// The UTC date containing a [`Timestamp`], displayed as `YYYY-MM-DD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UtcDate(pub i64);
+pub struct UtcDate(Timestamp);
 
 /// Serializes as its display string.
 impl Serialize for UtcDate {
@@ -120,7 +183,7 @@ impl Serialize for UtcDate {
 
 impl fmt::Display for UtcDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (y, m, d) = civil_from_days(self.0.div_euclid(SECS_PER_DAY));
+        let (y, m, d) = civil_from_days(self.0.days());
         pad(f, format_args!("{y:04}-{m:02}-{d:02}"))
     }
 }
@@ -157,13 +220,13 @@ impl fmt::Display for UtcOffset {
 /// - an optionally negative decimal integer: Unix seconds
 ///
 /// Years are four digits; every field is range-checked.
-pub fn parse_time(s: &str) -> Option<i64> {
+pub fn parse_time(s: &str) -> Option<Timestamp> {
     let s = s.trim();
     let digits = |s: &str, n: usize| -> Option<u32> {
         (s.len() == n && s.bytes().all(|c| c.is_ascii_digit())).then(|| s.parse().ok()).flatten()
     };
     if let Some(n) = s.strip_prefix('-').unwrap_or(s).bytes().all(|c| c.is_ascii_digit()).then(|| s.parse::<i64>()) {
-        return n.ok();
+        return n.ok().map(Timestamp);
     }
     let (date, time) = match s.split_once('T') {
         Some((d, t)) => (d, Some(t.strip_suffix('Z')?)),
@@ -190,7 +253,7 @@ pub fn parse_time(s: &str) -> Option<i64> {
             secs += v as i64 * mult;
         }
     }
-    Some(days_from_civil(y, m, d) * SECS_PER_DAY + secs)
+    Some(Timestamp::from_days(days_from_civil(y, m, d)) + secs)
 }
 
 #[cfg(test)]
@@ -209,34 +272,49 @@ mod tests {
 
     #[test]
     fn formatting() {
-        assert_eq!(UtcTime(0).to_string(), "1970-01-01T00:00:00Z");
-        assert_eq!(UtcTime(2_147_483_647).to_string(), "2038-01-19T03:14:07Z");
-        assert_eq!(UtcTime(-1).to_string(), "1969-12-31T23:59:59Z");
-        assert_eq!(UtcDate(-1).to_string(), "1969-12-31");
+        let ts = Timestamp::from_unix_secs;
+        assert_eq!(ts(0).to_string(), "1970-01-01T00:00:00Z");
+        assert_eq!(ts(2_147_483_647).to_string(), "2038-01-19T03:14:07Z");
+        assert_eq!(ts(-1).to_string(), "1969-12-31T23:59:59Z");
+        assert_eq!(format!("{:?}", ts(-1)), "Timestamp(1969-12-31T23:59:59Z)");
+        assert_eq!(ts(-1).date().to_string(), "1969-12-31");
         assert_eq!(UtcOffset(19_800).to_string(), "UTC+05:30");
         assert_eq!(UtcOffset(-10_800).to_string(), "UTC-03:00");
         assert_eq!(UtcOffset(-17_762).to_string(), "UTC-04:56:02");
         assert_eq!(UtcOffset(0).to_string(), "UTC+00:00");
-        assert_eq!(serde_json::to_string(&UtcTime(0)).unwrap(), "\"1970-01-01T00:00:00Z\"");
+        assert_eq!(serde_json::to_string(&ts(0)).unwrap(), "\"1970-01-01T00:00:00Z\"");
         // The caller's width and alignment apply.
         assert_eq!(format!("[{:<11}]", UtcOffset(3600)), "[UTC+01:00  ]");
-        assert_eq!(format!("[{:>12}]", UtcDate(0)), "[  1970-01-01]");
+        assert_eq!(format!("[{:>12}]", ts(0).date()), "[  1970-01-01]");
         // The most extreme values fit the buffer (`to_string` panics if formatting fails).
         // i64 seconds span about ±292,277,024,627 years around 1970.
-        assert_eq!(UtcTime(i64::MIN).to_string(), "-292277022657-01-27T08:29:52Z");
-        assert_eq!(UtcTime(i64::MAX).to_string(), "292277026596-12-04T15:30:07Z");
+        assert_eq!(Timestamp::MIN.to_string(), "-292277022657-01-27T08:29:52Z");
+        assert_eq!(Timestamp::MAX.to_string(), "292277026596-12-04T15:30:07Z");
         assert_eq!(UtcOffset(i32::MIN).to_string(), "UTC-596523:14:08");
         assert_eq!(weekday(0), 4);
     }
 
     #[test]
     fn parsing() {
-        assert_eq!(parse_time("1970-01-02"), Some(86_400));
-        assert_eq!(parse_time("2038-01-19T03:14:07Z"), Some(2_147_483_647));
+        let secs = |s| parse_time(s).map(Timestamp::unix_secs);
+        assert_eq!(secs("1970-01-02"), Some(86_400));
+        assert_eq!(secs("2038-01-19T03:14:07Z"), Some(2_147_483_647));
         assert_eq!(parse_time("2026-12-21T10:30Z"), Some(parse_time("2026-12-21").unwrap() + 37_800));
-        assert_eq!(parse_time("12345"), Some(12_345));
-        assert_eq!(parse_time("-86400"), Some(-86_400));
-        assert_eq!(parse_time(" 2024-02-29 "), Some(19_782 * 86_400));
+        assert_eq!(secs("12345"), Some(12_345));
+        assert_eq!(secs("-86400"), Some(-86_400));
+        assert_eq!(parse_time(" 2024-02-29 "), Some(Timestamp::from_days(19_782)));
+    }
+
+    #[test]
+    fn arithmetic() {
+        let t = parse_time("2024-02-28T23:00Z").unwrap();
+        assert_eq!(t + 7200, parse_time("2024-02-29T01:00Z").unwrap());
+        assert_eq!(t - 82_800, parse_time("2024-02-28").unwrap());
+        assert_eq!(parse_time("2024-03-01").unwrap() - t, 25 * 3600);
+        assert_eq!(t.days(), 19_781);
+        assert_eq!(Timestamp::from_unix_secs(-1).days(), -1);
+        assert_eq!(year_start(2024), parse_time("2024-01-01").unwrap());
+        assert_eq!(year_of(year_start(2024) - 1), 2023);
     }
 
     #[test]
@@ -345,8 +423,9 @@ mod tests {
                 dt.minute(),
                 dt.second()
             );
-            assert_eq!(UtcTime(t).to_string(), want, "{t}");
-            assert_eq!(year_of(t), dt.year() as i64, "{t}");
+            let t = Timestamp::from_unix_secs(t);
+            assert_eq!(t.to_string(), want, "{t:?}");
+            assert_eq!(year_of(t), dt.year() as i64, "{t:?}");
             if (0..=9999).contains(&dt.year()) {
                 assert_eq!(parse_time(&want), Some(t), "{want}");
             }

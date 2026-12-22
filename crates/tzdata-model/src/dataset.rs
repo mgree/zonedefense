@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::hash::ContentHash;
+use crate::hash::{Canonical, ContentHash, Encoder};
 use crate::zone::{Window, Zone};
 
 /// One copy of time zone data: named zones expanded over a common window.
@@ -21,16 +21,9 @@ impl Dataset {
         Dataset { window, zones: BTreeMap::new(), version: None, version_source: None, problems: Vec::new() }
     }
 
-    /// A hash over every zone name and zone content hash.
+    /// A hash over the window and every zone's name and content hash.
     pub fn fingerprint(&self) -> ContentHash {
-        let mut buf = Vec::with_capacity(self.zones.len() * 64);
-        buf.extend_from_slice(b"zonedefense-dataset-v1\0");
-        for (name, zone) in &self.zones {
-            buf.extend_from_slice(name.as_bytes());
-            buf.push(0);
-            buf.extend_from_slice(&zone.content_hash().0);
-        }
-        ContentHash::of(&buf)
+        ContentHash::of(self)
     }
 
     /// Zones whose content matches `hash`, sorted with area/location names first.
@@ -39,5 +32,17 @@ impl Dataset {
             self.zones.iter().filter(|(_, z)| z.content_hash() == hash).map(|(n, _)| n.as_str()).collect();
         names.sort_by_key(|n| (!n.contains('/'), n.starts_with("Etc/"), *n));
         names
+    }
+}
+
+impl Canonical for Dataset {
+    fn encode(&self, e: &mut Encoder) {
+        // The version label and load problems describe the source, not the zones' behavior.
+        self.window.encode(e);
+        e.u64(self.zones.len() as u64);
+        for (name, zone) in &self.zones {
+            e.str(name);
+            e.hash(&zone.content_hash());
+        }
     }
 }

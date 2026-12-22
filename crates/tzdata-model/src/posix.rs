@@ -8,7 +8,7 @@
 use thiserror::Error;
 
 use crate::LocalTimeType;
-use crate::civil::{SECS_PER_DAY, days_from_civil, days_in_month, is_leap, weekday, year_of};
+use crate::civil::{SECS_PER_DAY, Timestamp, days_from_civil, days_in_month, is_leap, weekday, year_of, year_start};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("invalid POSIX TZ string {input:?}: {reason}")]
@@ -79,8 +79,7 @@ pub struct PosixTz {
     pub dst: Option<(LocalTimeType, Rule)>,
 }
 
-/// Longest abbreviation accepted, as in jiff; it also fits the one-byte length that
-/// content hashes use.
+/// Longest abbreviation accepted, as in jiff.
 const MAX_NAME_LEN: usize = 255;
 
 impl PosixTz {
@@ -171,7 +170,7 @@ impl PosixTz {
     /// that fall at the same instant are all returned, in rule order; the last one wins.
     /// A zone in [`steady_state`](Self::steady_state) has none. A rule built by hand with
     /// out-of-range dates yields none either.
-    pub fn transitions(&self, after: i64, before: i64) -> Vec<(i64, LocalTimeType)> {
+    pub fn transitions(&self, after: Timestamp, before: Timestamp) -> Vec<(Timestamp, LocalTimeType)> {
         let Some((dst, rule)) = &self.dst else {
             return Vec::new();
         };
@@ -187,7 +186,7 @@ impl PosixTz {
             let (Some(start_day), Some(end_day)) = (rule.start.day_of_year(y), rule.end.day_of_year(y)) else {
                 return Vec::new();
             };
-            let jan1 = days_from_civil(y, 1, 1) * SECS_PER_DAY;
+            let jan1 = year_start(y);
             let instant = |date: RuleDate, day: i64, time: i32, utoff: i32| {
                 if date == RuleDate::Julian0(365) && !is_leap(y) {
                     // A day that doesn't exist: the end of the year, as glibc and jiff do.
@@ -320,14 +319,13 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::civil::{UtcTime, year_start};
 
     fn year(tz: &str, y: i64) -> Vec<(String, i32, String)> {
         PosixTz::parse(tz)
             .unwrap()
             .transitions(year_start(y) - 1, year_start(y + 1))
             .into_iter()
-            .map(|(t, l)| (UtcTime(t).to_string(), l.utoff, l.abbr))
+            .map(|(t, l)| (t.to_string(), l.utoff, l.abbr))
             .collect()
     }
 
@@ -490,7 +488,7 @@ mod tests {
         let changes = |y| -> Vec<(String, &'static str)> {
             tz.transitions(year_start(y), year_start(y + 1) + 1)
                 .into_iter()
-                .map(|(t, l)| (UtcTime(t).to_string(), if l.is_dst { "EDT" } else { "EST" }))
+                .map(|(t, l)| (t.to_string(), if l.is_dst { "EDT" } else { "EST" }))
                 .collect()
         };
         // 2022 is common: the start falls at the year's end.
@@ -556,8 +554,8 @@ mod tests {
         }
     }
 
-    fn jiff_ts(t: i64) -> jiff::Timestamp {
-        jiff::Timestamp::from_second(t).unwrap()
+    fn jiff_ts(t: Timestamp) -> jiff::Timestamp {
+        jiff::Timestamp::from_second(t.unix_secs()).unwrap()
     }
 
     /// Expansion over 1900-2100 agrees with jiff: the state at the start and every
@@ -568,7 +566,7 @@ mod tests {
         let window = crate::Window::years(1900, 2100);
         let zone = crate::RawZone { footer: Some(ours), ..Default::default() }.expand(window);
 
-        let state = |t: i64| {
+        let state = |t: Timestamp| {
             let info = theirs.to_offset_info(jiff_ts(t));
             (info.offset().seconds(), info.dst().is_dst(), info.abbreviation().to_string())
         };
@@ -581,7 +579,7 @@ mod tests {
             // jiff puts a transition on a day that doesn't exist (day 365 of a common
             // year) a nanosecond before the year ends; at whole seconds, the year's end.
             let ts = tr.timestamp();
-            let t = ts.as_second() + i64::from(ts.subsec_nanosecond() > 0);
+            let t = Timestamp::from_unix_secs(ts.as_second() + i64::from(ts.subsec_nanosecond() > 0));
             if t >= window.end {
                 break;
             }
@@ -598,8 +596,8 @@ mod tests {
                 "{s}: {} transitions vs jiff's {}; first difference at index {first}: ours {:?}, jiff {:?}",
                 got.len(),
                 expected.len(),
-                got.get(first).map(|(t, l)| (UtcTime(*t), l)),
-                expected.get(first).map(|(t, l)| (UtcTime(*t), l)),
+                got.get(first),
+                expected.get(first),
             );
         }
     }
