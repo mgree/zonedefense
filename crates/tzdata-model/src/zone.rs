@@ -29,6 +29,18 @@ impl fmt::Display for LocalTimeType {
     }
 }
 
+impl LocalTimeType {
+    /// Appends an unambiguous encoding, for hashing. The abbreviation's length is a u32:
+    /// TZif bounds abbreviations only by its u32 character count.
+    fn encode_into(&self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.utoff.to_le_bytes());
+        buf.push(self.is_dst as u8);
+        let len = u32::try_from(self.abbr.len()).expect("abbreviation longer than u32::MAX bytes");
+        buf.extend_from_slice(&len.to_le_bytes());
+        buf.extend_from_slice(self.abbr.as_bytes());
+    }
+}
+
 /// The range of time over which zones are expanded and compared: `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Window {
@@ -49,7 +61,7 @@ impl Window {
 
 impl Default for Window {
     fn default() -> Self {
-        Window::years(1970, 2050)
+        Window::years(1970, 2100)
     }
 }
 
@@ -141,20 +153,13 @@ impl Zone {
         buf.extend_from_slice(b"zonedefense-zone-v1\0");
         buf.extend_from_slice(&self.window.start.to_le_bytes());
         buf.extend_from_slice(&self.window.end.to_le_bytes());
-        push_ltt(&mut buf, &self.initial);
+        self.initial.encode_into(&mut buf);
         for tr in &self.transitions {
             buf.extend_from_slice(&tr.at.to_le_bytes());
-            push_ltt(&mut buf, &tr.to);
+            tr.to.encode_into(&mut buf);
         }
         ContentHash::of(&buf)
     }
-}
-
-fn push_ltt(buf: &mut Vec<u8>, l: &LocalTimeType) {
-    buf.extend_from_slice(&l.utoff.to_le_bytes());
-    buf.push(l.is_dst as u8);
-    buf.push(l.abbr.len() as u8);
-    buf.extend_from_slice(l.abbr.as_bytes());
 }
 
 #[cfg(test)]
@@ -168,6 +173,14 @@ mod tests {
 
     fn t(s: &str) -> i64 {
         parse_time(s).unwrap()
+    }
+
+    #[test]
+    fn long_abbreviations_encode_their_full_length() {
+        let mut buf = Vec::new();
+        ltt(0, false, &"A".repeat(256)).encode_into(&mut buf);
+        assert_eq!(buf[5..9], 256u32.to_le_bytes());
+        assert_eq!(buf.len(), 4 + 1 + 4 + 256);
     }
 
     #[test]
