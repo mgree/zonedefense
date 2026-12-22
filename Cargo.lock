@@ -527,6 +527,7 @@ name = "tzdata-formats"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "jiff",
  "tar",
  "tempfile",
  "thiserror",

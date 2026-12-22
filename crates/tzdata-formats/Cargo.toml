@@ -15,3 +15,4 @@ tar.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+jiff = "1.1"
