@@ -14,13 +14,13 @@ fn tzdiff(args: &[&str]) -> (i32, String) {
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
 }
 
-fn class_of(report: &Value, zone: &str) -> String {
+fn severity_of(report: &Value, zone: &str) -> String {
     report["result"]["diffs"]
         .as_array()
         .unwrap()
         .iter()
         .find(|d| d["name"] == zone)
-        .unwrap_or_else(|| panic!("{zone} not in diffs"))["class"]
+        .unwrap_or_else(|| panic!("{zone} not in diffs"))["severity"]
         .as_str()
         .unwrap()
         .to_string()
@@ -34,9 +34,9 @@ fn pytz_2023c_vs_debian_2026f() {
     assert_eq!(code, 1);
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["right"]["version"], "2026f");
-    assert_eq!(class_of(&report, "America/Winnipeg"), "current");
-    assert_eq!(class_of(&report, "Europe/Kiev"), "renamed");
-    assert_eq!(class_of(&report, "America/Nuuk"), "metadata");
+    assert_eq!(severity_of(&report, "America/Winnipeg"), "current");
+    assert_eq!(severity_of(&report, "Europe/Kiev"), "renamed");
+    assert_eq!(severity_of(&report, "America/Nuuk"), "metadata");
     assert_eq!(report["result"]["identical"], 7);
 }
 
@@ -113,13 +113,13 @@ fn limit_2038() {
         std::fs::create_dir_all(dir.path().join(sub).join("America")).unwrap();
         std::fs::write(dir.path().join(sub).join("America/New_York"), bytes).unwrap();
     }
-    let (code, out) = tzdiff(&[
-        "--now",
-        "2026-12-21",
-        dir.path().join("old").to_str().unwrap(),
-        dir.path().join("new").to_str().unwrap(),
-    ]);
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("limit-2038  America/New_York"), "{out}");
     assert!(out.contains("2038-03-14T07:00:00Z"), "{out}");
+    // The JSON names severities as the text does.
+    let (_, out) = tzdiff(&["--now", "2026-12-21", "--format", "json", old.to_str().unwrap(), new.to_str().unwrap()]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(severity_of(&report, "America/New_York"), "limit-2038");
 }
