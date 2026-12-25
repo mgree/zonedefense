@@ -514,7 +514,8 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             if !cli.all_zones {
                 let _ = writeln!(out, "  zones in use:");
             }
-            render::zone_diffs(&mut out, &shown, "this copy", "reference", through, cli.max_intervals);
+            let sides = render::Sides { left: "this copy", right: "reference" };
+            let _ = write!(out, "{}", render::zone_diffs(&shown, sides, through, cli.max_intervals));
         }
         if !cli.all_zones {
             let others: Vec<&ZoneDiff> = f.diff.diffs.iter().filter(|d| !is_in_use(d, in_use)).collect();
