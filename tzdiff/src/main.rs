@@ -227,16 +227,18 @@ fn text(r: &Report, cli: &Cli) -> String {
         "\n{} zones in both, {} identical; {}\n",
         d.compared,
         d.identical,
-        render::severity_counts(d)
+        render::SeverityCounts(d)
     ));
     if !d.diffs.is_empty() {
         out.push('\n');
         let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
-        out.push_str(&render::zone_diffs(d, SIDES, through, cli.max_intervals).to_string());
+        let zones =
+            render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals: cli.max_intervals };
+        out.push_str(&zones.to_string());
     }
     if !d.defaults.is_empty() {
         out.push('\n');
-        out.push_str(&render::default_diffs(d, SIDES, cli.max_intervals).to_string());
+        out.push_str(&render::DefaultDiffs { diff: d, sides: SIDES, max_intervals: cli.max_intervals }.to_string());
     }
     out
 }
