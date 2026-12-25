@@ -96,6 +96,27 @@ pub fn is_tzif(bytes: &[u8]) -> bool {
     bytes.starts_with(b"TZif")
 }
 
+/// How wide a data block's times are: 32 bits in the version 1 block, 64 in the block
+/// versions 2 and up add.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Width {
+    Bits32,
+    Bits64,
+}
+
+impl Width {
+    fn bytes(self) -> usize {
+        match self {
+            Width::Bits32 => 4,
+            Width::Bits64 => 8,
+        }
+    }
+
+    fn fits(self, t: i64) -> bool {
+        self == Width::Bits64 || i32::try_from(t).is_ok()
+    }
+}
+
 struct Header {
     isutcnt: usize,
     isstdcnt: usize,
@@ -123,12 +144,12 @@ impl Header {
         ))
     }
 
-    fn block_len(&self, time_size: usize) -> usize {
-        self.timecnt * time_size
+    fn block_len(&self, width: Width) -> usize {
+        self.timecnt * width.bytes()
             + self.timecnt
             + self.typecnt * 6
             + self.charcnt
-            + self.leapcnt * (time_size + 4)
+            + self.leapcnt * (width.bytes() + 4)
             + self.isstdcnt
             + self.isutcnt
     }
@@ -146,12 +167,11 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    fn time(&mut self, size: usize) -> Result<i64, TzifError> {
-        let s = self.take(size)?;
-        Ok(if size == 4 {
-            i32::from_be_bytes(s.try_into().unwrap()) as i64
-        } else {
-            i64::from_be_bytes(s.try_into().unwrap())
+    fn time(&mut self, width: Width) -> Result<i64, TzifError> {
+        let s = self.take(width.bytes())?;
+        Ok(match width {
+            Width::Bits32 => i32::from_be_bytes(s.try_into().unwrap()) as i64,
+            Width::Bits64 => i64::from_be_bytes(s.try_into().unwrap()),
         })
     }
 
@@ -161,7 +181,7 @@ impl<'a> Reader<'a> {
 }
 
 /// A data block's transitions, types and leap records.
-type Block = (Vec<(i64, u8)>, Vec<LocalTimeType>, Vec<(i64, i32)>);
+type BlockData = (Vec<(i64, u8)>, Vec<LocalTimeType>, Vec<(i64, i32)>);
 
 /// The abbreviation characters for `types`, each abbreviation NUL-terminated and stored
 /// once (one that ends another shares its bytes), and each type's index into them.
@@ -248,15 +268,15 @@ impl Tzif {
     pub fn parse(bytes: &[u8]) -> Result<Tzif, TzifError> {
         let (version, h1) = Header::read(bytes)?;
         if version == Version::V1 {
-            let ((transitions, types, leaps), _) = Self::parse_block(&h1, &bytes[HEADER_LEN..], 4)?;
+            let ((transitions, types, leaps), _) = Self::parse_block(&h1, &bytes[HEADER_LEN..], Width::Bits32)?;
             return Tzif::new(version, transitions, types, leaps, None);
         }
-        let rest = bytes.get(HEADER_LEN + h1.block_len(4)..).ok_or(TzifError::Truncated)?;
+        let rest = bytes.get(HEADER_LEN + h1.block_len(Width::Bits32)..).ok_or(TzifError::Truncated)?;
         let (version2, h2) = Header::read(rest)?;
         if version2 != version {
             return Err(TzifError::HeaderVersionsDisagree);
         }
-        let ((transitions, types, leaps), used) = Self::parse_block(&h2, &rest[HEADER_LEN..], 8)?;
+        let ((transitions, types, leaps), used) = Self::parse_block(&h2, &rest[HEADER_LEN..], Width::Bits64)?;
         let footer = rest[HEADER_LEN + used..]
             .strip_prefix(b"\n")
             .and_then(|f| f.iter().position(|&c| c == b'\n').map(|end| &f[..end]))
@@ -267,12 +287,12 @@ impl Tzif {
     }
 
     /// Read one data block, returning it and the bytes it took.
-    fn parse_block(h: &Header, b: &[u8], tsize: usize) -> Result<(Block, usize), TzifError> {
+    fn parse_block(h: &Header, b: &[u8], width: Width) -> Result<(BlockData, usize), TzifError> {
         if h.charcnt == 0 {
             return Err(TzifError::NoAbbreviationChars);
         }
         let mut r = Reader { b, i: 0 };
-        let times = (0..h.timecnt).map(|_| r.time(tsize)).collect::<Result<Vec<_>, _>>()?;
+        let times = (0..h.timecnt).map(|_| r.time(width)).collect::<Result<Vec<_>, _>>()?;
         let transitions = times.into_iter().zip(r.take(h.timecnt)?.iter().copied()).collect();
         let mut raw_types = Vec::with_capacity(h.typecnt);
         for _ in 0..h.typecnt {
@@ -295,7 +315,7 @@ impl Tzif {
         }
         let mut leaps = Vec::with_capacity(h.leapcnt);
         for _ in 0..h.leapcnt {
-            let occ = r.time(tsize)?;
+            let occ = r.time(width)?;
             leaps.push((occ, r.i32()?));
         }
         r.take(h.isstdcnt + h.isutcnt)?;
@@ -328,9 +348,9 @@ impl Tzif {
     /// holding the times that fit in 32 bits, as zic's "fat" output does.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        self.write_block(&mut out, 4);
+        self.write_block(&mut out, Width::Bits32);
         if self.version != Version::V1 {
-            self.write_block(&mut out, 8);
+            self.write_block(&mut out, Width::Bits64);
             out.push(b'\n');
             if let Some(footer) = &self.footer {
                 out.extend_from_slice(footer.to_string().as_bytes());
@@ -340,12 +360,11 @@ impl Tzif {
         out
     }
 
-    /// Write a header and data block whose times take `tsize` bytes: 4 for the version 1
-    /// block, 8 for the 64-bit one. The 4-byte block keeps only the times that fit, and
-    /// when it drops earlier transitions it starts with one at the earliest 32-bit time,
-    /// so the type in effect from then on is still right.
-    fn write_block(&self, out: &mut Vec<u8>, tsize: usize) {
-        let fits = |t: i64| tsize == 8 || i32::try_from(t).is_ok();
+    /// Write a header and a data block with times of the given width. The 32-bit block
+    /// keeps only the times that fit, and when it drops earlier transitions it starts with
+    /// one at the earliest 32-bit time, so the type in effect from then on is still right.
+    fn write_block(&self, out: &mut Vec<u8>, width: Width) {
+        let fits = |t: i64| width.fits(t);
         let mut transitions: Vec<(i64, u8)> = self.transitions.iter().copied().filter(|&(t, _)| fits(t)).collect();
         let earliest = i32::MIN as i64;
         let dropped = self.transitions.iter().rev().find(|&&(t, _)| !fits(t) && t < earliest);
@@ -356,12 +375,9 @@ impl Tzif {
         }
         let leaps: Vec<_> = self.leaps.iter().filter(|(t, _)| fits(*t)).collect();
         let (chars, abbr_idx) = abbr_table(&self.types);
-        let time = |out: &mut Vec<u8>, t: i64| {
-            if tsize == 4 {
-                out.extend_from_slice(&(t as i32).to_be_bytes());
-            } else {
-                out.extend_from_slice(&t.to_be_bytes());
-            }
+        let time = |out: &mut Vec<u8>, t: i64| match width {
+            Width::Bits32 => out.extend_from_slice(&(t as i32).to_be_bytes()),
+            Width::Bits64 => out.extend_from_slice(&t.to_be_bytes()),
         };
         out.extend_from_slice(b"TZif");
         out.push(self.version.byte());
@@ -442,7 +458,7 @@ mod tests {
     fn version_1_block_starts_with_the_type_in_effect() {
         let bytes = sample(Version::V2).to_bytes();
         let (_, h1) = Header::read(&bytes).unwrap();
-        let mut v1 = bytes[..HEADER_LEN + h1.block_len(4)].to_vec();
+        let mut v1 = bytes[..HEADER_LEN + h1.block_len(Width::Bits32)].to_vec();
         v1[4] = 0;
         let earliest = i32::MIN as i64;
         assert_eq!(Tzif::parse(&v1).unwrap().transitions(), [(earliest, 1), (1_710_054_000, 2), (1_730_613_600, 1)]);
@@ -460,7 +476,7 @@ mod tests {
         let other = Tzif::new(Version::V1, vec![(0, 0)], vec![ltt(3600, false, "AAA")], vec![], None).unwrap();
         let mut bytes = other.to_bytes();
         bytes[4] = b'2';
-        bytes.extend_from_slice(&fat_bytes[HEADER_LEN + h1.block_len(4)..]);
+        bytes.extend_from_slice(&fat_bytes[HEADER_LEN + h1.block_len(Width::Bits32)..]);
         assert_eq!(Tzif::parse(&bytes).unwrap(), fat);
     }
 
@@ -543,7 +559,7 @@ mod tests {
 
     fn layout(b: &[u8]) -> Layout {
         let (_, h1) = Header::read(b).unwrap();
-        let header = HEADER_LEN + h1.block_len(4);
+        let header = HEADER_LEN + h1.block_len(Width::Bits32);
         let (_, h) = Header::read(&b[header..]).unwrap();
         let times = header + HEADER_LEN;
         let idxs = times + 8 * h.timecnt;
