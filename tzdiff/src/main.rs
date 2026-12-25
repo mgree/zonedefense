@@ -206,6 +206,8 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
+const SIDES: render::Sides<'static> = render::Sides { left: "left", right: "right" };
+
 fn text(r: &Report, cli: &Cli) -> String {
     let mut out = String::new();
     out.push_str(&format!("left:  {}\n", r.left.line()));
@@ -230,11 +232,11 @@ fn text(r: &Report, cli: &Cli) -> String {
     if !d.diffs.is_empty() {
         out.push('\n');
         let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
-        render::zone_diffs(&mut out, d, "left", "right", through, cli.max_intervals);
+        out.push_str(&render::zone_diffs(d, SIDES, through, cli.max_intervals).to_string());
     }
     if !d.defaults.is_empty() {
         out.push('\n');
-        render::default_diffs(&mut out, d, "left", "right", cli.max_intervals);
+        out.push_str(&render::default_diffs(d, SIDES, cli.max_intervals).to_string());
     }
     out
 }
