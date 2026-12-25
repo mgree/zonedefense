@@ -5,10 +5,14 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use tzdata_formats::jdk;
-use tzdata_formats::source::{self, Group, MAX_TZIF_LEN, Problem, Release};
+use tzdata_formats::source::{self, ArchiveEntry, Group, Problem, Release};
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::icu;
+
+/// Files larger than this are not opened as candidate TZif files, nor extracted from
+/// images. Real TZif files are under 4 KB; this only skips files that can't be zones.
+pub const SMALL_FILE_LEN: u64 = 1 << 20;
 
 /// Archives larger than this are not opened.
 const MAX_ARCHIVE_LEN: u64 = 64 << 20;
@@ -76,7 +80,7 @@ pub const LIVE_EXCLUDES: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 
 pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
     let mut out = Scan::default();
-    let mut tzif: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
+    let mut tzif: Vec<ArchiveEntry> = Vec::new();
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .sort_by_file_name()
@@ -151,15 +155,17 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                 && name.contains("zoneinfo");
             if (is_zip || is_tar) && len <= MAX_ARCHIVE_LEN {
                 if let Ok(bytes) = fs::read(&real) {
-                    let entries = if is_zip { source::zip_entries(&bytes) } else { source::tar_entries(&bytes) };
+                    let entries =
+                        if is_zip { source::zip_entries(&bytes).ok() } else { source::tar_entries(&bytes).ok() };
                     let kind = if is_zip { CopyKind::Zip } else { CopyKind::Tar };
                     for group in source::group_entries(entries.unwrap_or_default()) {
-                        let Some(mut copy) = tree_copy(&group, kind, window) else { continue };
-                        copy.location = if group.root.is_empty() {
+                        let group_location = if group.root.is_empty() {
                             location.clone()
                         } else {
                             format!("{location}!/{}", group.root)
                         };
+                        let Some(mut copy) = tree_copy(group, kind, window) else { continue };
+                        copy.location = group_location;
                         if is_zip {
                             copy.release = source::detect_zip_version(&real);
                         }
@@ -169,20 +175,21 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                 continue;
             }
         }
-        if !(44..=MAX_TZIF_LEN).contains(&len) {
+        if len > SMALL_FILE_LEN {
             continue;
         }
-        match source::read_if_tzif(&real) {
-            Ok(Some(bytes)) => tzif.push((components, bytes)),
+        match source::try_read_tzif(&real) {
+            Ok(Some(bytes)) => tzif.push((components, Ok(bytes))),
             Ok(None) => {}
             Err(_) => out.unreadable += 1,
         }
     }
 
     for group in source::group_entries(tzif) {
-        let Some(mut copy) = tree_copy(&group, CopyKind::Zoneinfo, window) else { continue };
-        copy.location = format!("/{}", group.root);
-        copy.release = source::detect_dir_version(&root.join(&group.root));
+        let group_root = group.root.clone();
+        let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
+        copy.location = format!("/{group_root}");
+        copy.release = source::detect_dir_version(&root.join(&group_root));
         out.copies.push(copy);
     }
     out.copies.sort_by(|a, b| a.location.cmp(&b.location));
@@ -191,8 +198,8 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
 
 /// A copy for a group of TZif files, unless it holds no zones and nothing went wrong: a
 /// lone `/etc/localtime`, say, is a default, not a copy.
-fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
-    let (tzdb, problems) = source::tzdb_from_entries(&group.entries, window);
+fn tree_copy(group: Group, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
+    let (tzdb, problems) = source::tzdb_from_entries(group.entries, window);
     let zone_count = tzdb.zones().len();
     if zone_count == 0 && problems.is_empty() {
         return None;
