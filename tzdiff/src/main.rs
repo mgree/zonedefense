@@ -232,5 +232,9 @@ fn text(r: &Report, cli: &Cli) -> String {
         let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
         render::zone_diffs(&mut out, d, "left", "right", through, cli.max_intervals);
     }
+    if !d.defaults.is_empty() {
+        out.push('\n');
+        render::default_diffs(&mut out, d, "left", "right", cli.max_intervals);
+    }
     out
 }
