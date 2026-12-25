@@ -9,9 +9,9 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use thiserror::Error;
-use tzdata_formats::source::MAX_TZIF_LEN;
 
 use crate::icu;
+use crate::scan::SMALL_FILE_LEN;
 
 #[derive(Debug, Error)]
 pub enum ImageError {
@@ -55,7 +55,7 @@ pub fn extract_rootfs(reader: impl Read, dest: &Path) -> Result<()> {
             || (ty.is_file() && {
                 let path = entry.path().map(|p| p.into_owned()).unwrap_or_default();
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                entry.size() <= MAX_TZIF_LEN
+                entry.size() <= SMALL_FILE_LEN
                     || name == "tzdb.dat"
                     || name == "zoneinfo64.res"
                     || icu::is_data_file(&name)
