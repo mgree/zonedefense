@@ -4,6 +4,7 @@ description = "Parsers for time zone data formats (TZif, zoneinfo trees and arch
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 tzdata-model.workspace = true
