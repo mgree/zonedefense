@@ -15,7 +15,7 @@ use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{Class, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, known, render};
-use tzdata_formats::source::{LoadError, load_path};
+use tzdata_formats::source::{LoadError, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance, Window};
 
@@ -119,8 +119,13 @@ impl FailOn {
 struct CopyReport<'a> {
     location: &'a str,
     kind: CopyKind,
+    /// The most trusted release label, and where it was found.
     version: Option<&'a str>,
-    version_source: Option<&'a str>,
+    version_source: Option<String>,
+    /// Every release label found: label and where.
+    releases: Vec<(&'a str, String)>,
+    /// Whether the labels name different releases, as after a partial upgrade.
+    releases_disagree: bool,
     zones: usize,
     fingerprint: Option<ContentHash>,
     note: Option<&'a str>,
@@ -267,8 +272,8 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         None => reference_idx.and_then(|i| scan.copies[i].tzdb.as_ref()),
     };
     let reference_release: Option<&str> = match &external_reference {
-        Some(loaded) => loaded.release.as_ref(),
-        None => reference_idx.and_then(|i| scan.copies[i].release.as_ref()),
+        Some(loaded) => loaded.releases.first(),
+        None => reference_idx.and_then(|i| scan.copies[i].releases.first()),
     }
     .map(|r| r.label.as_str());
     let reference_name = match (&cli.reference, reference_idx) {
@@ -288,14 +293,16 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     for (i, copy) in scan.copies.iter().enumerate() {
         let fp = copy.tzdb.as_ref().map(|d| d.fingerprint());
         let is_reference = reference_idx == Some(i);
-        let label = copy.release.as_ref().map(|r| r.label.as_str());
+        let label = copy.releases.first().map(|r| r.label.as_str());
         let label_differs =
             copy.tzdb.is_none() && label.is_some() && reference_release.is_some_and(|rv| label != Some(rv));
         copies.push(CopyReport {
             location: &copy.location,
             kind: copy.kind,
             version: label,
-            version_source: copy.release.as_ref().map(|r| r.source.as_str()),
+            version_source: copy.releases.first().map(|r| r.source.to_string()),
+            releases: copy.releases.iter().map(|r| (r.label.as_str(), r.source.to_string())).collect(),
+            releases_disagree: releases_disagree(&copy.releases),
             zones: copy.zone_count,
             fingerprint: fp,
             note: copy.note.as_deref(),
@@ -393,7 +400,7 @@ fn pick_reference(scan: &Scan) -> Option<usize> {
     let readable = || scan.copies.iter().enumerate().filter(|(_, c)| c.tzdb.is_some());
     readable()
         .find(|(_, c)| c.location == "/usr/share/zoneinfo")
-        .or_else(|| readable().max_by_key(|(_, c)| (c.zone_count, c.release.as_ref().map(|r| r.label.clone()))))
+        .or_else(|| readable().max_by_key(|(_, c)| (c.zone_count, c.releases.first().map(|r| r.label.clone()))))
         .map(|(i, _)| i)
 }
 
@@ -446,6 +453,12 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 None if c.label_differs => format!("{}; release differs from reference", c.note.unwrap_or("")),
                 None => c.note.unwrap_or("").to_string(),
             }
+        };
+        let status = if c.releases_disagree {
+            let labels: Vec<String> = c.releases.iter().map(|(l, src)| format!("{l} ({src})")).collect();
+            format!("{status}; release labels disagree: {}", labels.join(", "))
+        } else {
+            status
         };
         let short = c.fingerprint.map(|f| f.short());
         let content: &dyn std::fmt::Display = match &short {
