@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use tzdata_formats::tzif::Tzif;
+use tzdata_formats::tzif::{Tzif, Version};
 use tzdata_model::Timestamp;
 
 fn testdata(p: &str) -> PathBuf {
@@ -66,17 +66,17 @@ fn identical_and_errors() {
 fn limit_2038() {
     let dir = tempfile::tempdir().unwrap();
     let full = std::fs::read(testdata("debian-2026f/America/New_York")).unwrap();
-    let mut v1 = Tzif::parse(&full).unwrap();
+    let full_tzif = Tzif::parse(&full).unwrap();
     // Write the fat 32-bit form zic used to emit: explicit transitions through 2037.
-    let footer = tzdata_model::PosixTz::parse(v1.footer.as_deref().unwrap()).unwrap();
-    let last = *v1.transitions.last().unwrap();
+    let mut transitions: Vec<(i64, u8)> =
+        full_tzif.transitions().iter().copied().filter(|&(t, _)| i32::try_from(t).is_ok()).collect();
+    let footer = full_tzif.footer().unwrap();
+    let last = full_tzif.transitions().last().unwrap().0;
     for (t, ltt) in footer.transitions(Timestamp::from_unix_secs(last), tzdata_model::Y2038) {
-        let idx = v1.types.iter().position(|ty| ty.utoff == ltt.utoff && ty.abbr == ltt.abbr).unwrap();
-        v1.transitions.push(t.unix_secs());
-        v1.transition_types.push(idx as u8);
+        let idx = full_tzif.types().iter().position(|ty| *ty == ltt).unwrap();
+        transitions.push((t.unix_secs(), idx as u8));
     }
-    v1.version = 1;
-    v1.footer = None;
+    let v1 = Tzif::new(Version::V1, transitions, full_tzif.types().to_vec(), vec![], None).unwrap();
     for (sub, bytes) in [("old", v1.to_bytes()), ("new", full)] {
         std::fs::create_dir_all(dir.path().join(sub).join("America")).unwrap();
         std::fs::write(dir.path().join(sub).join("America/New_York"), bytes).unwrap();
