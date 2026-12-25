@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{Class, Options, TzdbDiff, compare_tzdbs, render};
+use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, Loaded, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, Window};
@@ -76,15 +76,15 @@ enum FailOn {
 }
 
 impl FailOn {
-    fn threshold(self) -> Option<Class> {
+    fn threshold(self) -> Option<DifferenceSeverity> {
         match self {
             FailOn::Never => None,
-            FailOn::Current => Some(Class::Current),
-            FailOn::Future => Some(Class::Limit2038),
-            FailOn::Actionable => Some(Class::Renamed),
-            FailOn::Recent => Some(Class::Recent),
-            FailOn::Past => Some(Class::Past),
-            FailOn::Any => Some(Class::Metadata),
+            FailOn::Current => Some(DifferenceSeverity::Current),
+            FailOn::Future => Some(DifferenceSeverity::Limit2038),
+            FailOn::Actionable => Some(DifferenceSeverity::Renamed),
+            FailOn::Recent => Some(DifferenceSeverity::Recent),
+            FailOn::Past => Some(DifferenceSeverity::Past),
+            FailOn::Any => Some(DifferenceSeverity::Metadata),
         }
     }
 }
@@ -138,7 +138,7 @@ struct Report<'a> {
     window_start: UtcDate,
     window_end: UtcDate,
     now: Timestamp,
-    counts: Vec<(Class, usize)>,
+    counts: Vec<(DifferenceSeverity, usize)>,
     result: &'a TzdbDiff,
 }
 
@@ -182,7 +182,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             .map_err(|_| Error::ClockBeforeEpoch)
             .map(|d| Timestamp::from_unix_secs(d.as_secs() as i64))?,
     };
-    let opts = Options { now, recent_secs: cli.recent_years * 365 * 86_400 };
+    let opts = Options::new(now, cli.recent_years);
     let left = load_path(&cli.left, window).map_err(|source| Error::Load { side: "left", source })?;
     let right = load_path(&cli.right, window).map_err(|source| Error::Load { side: "right", source })?;
     let only = (!cli.zones.is_empty()).then_some(cli.zones.as_slice());
@@ -194,7 +194,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         window_start: window.start.date(),
         window_end: window.end.date(),
         now,
-        counts: Class::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
+        counts: DifferenceSeverity::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
         result: &diff,
     };
     match cli.format {
@@ -221,10 +221,15 @@ fn text(r: &Report, cli: &Cli) -> String {
         }
     }
     let d = r.result;
-    out.push_str(&format!("\n{} zones in both, {} identical; {}\n", d.compared, d.identical, render::class_counts(d)));
+    out.push_str(&format!(
+        "\n{} zones in both, {} identical; {}\n",
+        d.compared,
+        d.identical,
+        render::severity_counts(d)
+    ));
     if !d.diffs.is_empty() {
         out.push('\n');
-        let through = if cli.all { Class::Metadata } else { Class::Recent };
+        let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
         render::zone_diffs(&mut out, d, "left", "right", through, cli.max_intervals);
     }
     out
