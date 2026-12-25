@@ -1,14 +1,15 @@
-//! Plain-text rendering shared by tzdiff and tzscan. Each function returns something to
-//! `print!` or `write!`.
+//! Plain-text rendering shared by tzdiff and tzscan: values to `print!` or `write!`.
 
 use std::fmt::{self, Display};
 
 use crate::{Added, Alias, DifferenceSeverity, Presence, Side, TzdbDiff, Window, ZoneDiff};
 
 /// `2 future, 3 recent`, most severe first; `no differences` if empty.
-pub fn severity_counts(diff: &TzdbDiff) -> impl Display + '_ {
-    fmt::from_fn(move |f| {
-        let counts = || DifferenceSeverity::ALL.iter().map(|&s| (s, diff.count(s))).filter(|(_, n)| *n > 0);
+pub struct SeverityCounts<'a>(pub &'a TzdbDiff);
+
+impl Display for SeverityCounts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let counts = || DifferenceSeverity::ALL.iter().map(|&s| (s, self.0.count(s))).filter(|(_, n)| *n > 0);
         if counts().next().is_none() {
             return f.write_str("no differences");
         }
@@ -16,7 +17,7 @@ pub fn severity_counts(diff: &TzdbDiff) -> impl Display + '_ {
             write!(f, "{}{n} {s}", if i == 0 { "" } else { ", " })?;
         }
         Ok(())
-    })
+    }
 }
 
 /// The names the output gives the two copies.
@@ -38,8 +39,16 @@ impl<'a> Sides<'a> {
 
 /// One zone's difference: a header line, then up to `max_intervals` divergences, the
 /// most severe first.
-pub fn zone_diff<'a>(d: &'a ZoneDiff, window: Window, sides: Sides<'a>, max_intervals: usize) -> impl Display + 'a {
-    fmt::from_fn(move |f| {
+pub struct ZoneDiffDisplay<'a> {
+    pub diff: &'a ZoneDiff,
+    pub window: Window,
+    pub sides: Sides<'a>,
+    pub max_intervals: usize,
+}
+
+impl Display for ZoneDiffDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (d, sides) = (self.diff, self.sides);
         write!(f, "  {:<11} {}", d.severity, d.name)?;
         match &d.presence {
             Presence::Both { .. } => {}
@@ -66,14 +75,14 @@ pub fn zone_diff<'a>(d: &'a ZoneDiff, window: Window, sides: Sides<'a>, max_inte
         writeln!(f)?;
         let mut divs: Vec<_> = d.divergences().iter().collect();
         divs.sort_by_key(|v| (v.severity, v.start));
-        for v in divs.iter().take(max_intervals) {
-            writeln!(f, "      {}", v.display(window))?;
+        for v in divs.iter().take(self.max_intervals) {
+            writeln!(f, "      {}", v.display(self.window))?;
         }
-        if divs.len() > max_intervals {
-            writeln!(f, "      ... {} more intervals", divs.len() - max_intervals)?;
+        if divs.len() > self.max_intervals {
+            writeln!(f, "      ... {} more intervals", divs.len() - self.max_intervals)?;
         }
         Ok(())
-    })
+    }
 }
 
 /// Every zone difference with severity at most `detail_through`, then a line counting the
@@ -82,38 +91,47 @@ pub fn zone_diff<'a>(d: &'a ZoneDiff, window: Window, sides: Sides<'a>, max_inte
 /// Zones only one copy has, with nothing more to say about them, are listed compactly by
 /// side, after the other missing zones: a copy that lacks the backward-compatibility
 /// links would otherwise take a line per link.
-pub fn zone_diffs<'a>(
-    diff: &'a TzdbDiff,
-    sides: Sides<'a>,
-    detail_through: DifferenceSeverity,
-    max_intervals: usize,
-) -> impl Display + 'a {
-    fmt::from_fn(move |f| {
+pub struct ZoneDiffs<'a> {
+    pub diff: &'a TzdbDiff,
+    pub sides: Sides<'a>,
+    pub detail_through: DifferenceSeverity,
+    pub max_intervals: usize,
+}
+
+impl ZoneDiffs<'_> {
+    fn zone<'b>(&'b self, d: &'b ZoneDiff) -> ZoneDiffDisplay<'b> {
+        ZoneDiffDisplay { diff: d, window: self.diff.window, sides: self.sides, max_intervals: self.max_intervals }
+    }
+}
+
+impl Display for ZoneDiffs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let compact = |d: &ZoneDiff| matches!(d.presence, Presence::OnlyIn { added: None, .. });
-        let shown = || diff.diffs.iter().filter(|d| d.severity <= detail_through);
+        let shown = || self.diff.diffs.iter().filter(|d| d.severity <= self.detail_through);
         // Every compact diff is missing, so its list goes between the missing zones shown
         // in full and the less severe differences.
         for d in shown().filter(|d| d.severity <= DifferenceSeverity::Missing && !compact(d)) {
-            write!(f, "{}", zone_diff(d, diff.window, sides, max_intervals))?;
+            write!(f, "{}", self.zone(d))?;
         }
-        if detail_through >= DifferenceSeverity::Missing {
+        if self.detail_through >= DifferenceSeverity::Missing {
             for side in [Side::Left, Side::Right] {
-                let names: Vec<&str> = diff
+                let names: Vec<&str> = self
+                    .diff
                     .diffs
                     .iter()
                     .filter(|d| compact(d) && d.only_in() == Some(side))
                     .map(|d| d.name.as_str())
                     .collect();
-                write_list(f, sides.name(side), &names)?;
+                write_list(f, self.sides.name(side), &names)?;
             }
         }
         for d in shown().filter(|d| d.severity > DifferenceSeverity::Missing) {
-            write!(f, "{}", zone_diff(d, diff.window, sides, max_intervals))?;
+            write!(f, "{}", self.zone(d))?;
         }
         let hidden: Vec<String> = DifferenceSeverity::ALL
             .iter()
-            .filter(|&&s| s > detail_through)
-            .filter_map(|&s| match diff.count(s) {
+            .filter(|&&s| s > self.detail_through)
+            .filter_map(|&s| match self.diff.count(s) {
                 0 => None,
                 n => Some(format!("{n} {s}")),
             })
@@ -122,7 +140,7 @@ pub fn zone_diffs<'a>(
             writeln!(f, "  (not shown: {}; use --all)", hidden.join(", "))?;
         }
         Ok(())
-    })
+    }
 }
 
 /// A wrapped list of the zones only `side_name` has; nothing if there are none.
@@ -146,15 +164,27 @@ fn write_list(f: &mut fmt::Formatter<'_>, side_name: &str, names: &[&str]) -> fm
 
 /// The differences in the defaults (`localtime`, `posixrules`), under a heading; nothing
 /// if there are none.
-pub fn default_diffs<'a>(diff: &'a TzdbDiff, sides: Sides<'a>, max_intervals: usize) -> impl Display + 'a {
-    fmt::from_fn(move |f| {
-        if diff.defaults.is_empty() {
+pub struct DefaultDiffs<'a> {
+    pub diff: &'a TzdbDiff,
+    pub sides: Sides<'a>,
+    pub max_intervals: usize,
+}
+
+impl Display for DefaultDiffs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.diff.defaults.is_empty() {
             return Ok(());
         }
         writeln!(f, "Defaults:")?;
-        for d in &diff.defaults {
-            write!(f, "{}", zone_diff(d, diff.window, sides, max_intervals))?;
+        for d in &self.diff.defaults {
+            let zone = ZoneDiffDisplay {
+                diff: d,
+                window: self.diff.window,
+                sides: self.sides,
+                max_intervals: self.max_intervals,
+            };
+            write!(f, "{zone}")?;
         }
         Ok(())
-    })
+    }
 }
