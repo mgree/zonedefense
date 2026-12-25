@@ -31,6 +31,8 @@ fn make_rootfs(root: &Path) {
     let pytz = root.join("opt/app/lib/python3.12/site-packages/pytz");
     copy_tree(&testdata("pytz-2023c"), &pytz.join("zoneinfo"));
     fs::write(pytz.join("__init__.py"), "OLSON_VERSION = '2023c'\n").unwrap();
+    // A stray label from a newer release: the copy's labels disagree.
+    fs::write(pytz.join("zoneinfo/+VERSION"), "2024a\n").unwrap();
 
     let go = root.join("usr/local/go/lib/time");
     fs::create_dir_all(&go).unwrap();
@@ -84,7 +86,11 @@ fn check(code: i32, r: &Value) {
     let jdk = copy("/usr/lib/jvm/jdk-17/lib/tzdb.dat");
     assert_eq!(jdk["version"], "2024a");
     assert_eq!(jdk["label_differs"], true);
-    assert_eq!(copy("/opt/app/lib/python3.12/site-packages/pytz/zoneinfo")["version"], "2023c");
+    let pytz = copy("/opt/app/lib/python3.12/site-packages/pytz/zoneinfo");
+    assert_eq!(pytz["version"], "2024a");
+    assert_eq!(pytz["releases_disagree"], true);
+    assert_eq!(pytz["releases"][1], serde_json::json!(["2023c", "../__init__.py OLSON_VERSION"]));
+    assert_eq!(copy("/usr/share/zoneinfo")["releases_disagree"], false);
 
     let findings = r["findings"].as_array().unwrap();
     let reported = |f: &Value| -> Vec<(String, String)> {

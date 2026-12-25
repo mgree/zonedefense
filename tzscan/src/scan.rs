@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use tzdata_formats::jdk;
-use tzdata_formats::source::{self, ArchiveEntry, Group, Problem, Release};
+use tzdata_formats::source::{self, ArchiveEntry, Group, Problem, Release, ReleaseSource};
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::icu;
@@ -50,7 +50,8 @@ pub struct TzdataCopy {
     /// `archive!/tree`.
     pub location: String,
     pub kind: CopyKind,
-    pub release: Option<Release>,
+    /// Every release label found, most trusted first.
+    pub releases: Vec<Release>,
     /// Zones the copy declares, even when their contents cannot be read yet.
     pub zone_count: usize,
     /// Expanded contents, for the kinds that can be read.
@@ -133,7 +134,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                 out.copies.push(TzdataCopy {
                     location,
                     kind: CopyKind::Icu,
-                    release: None,
+                    releases: vec![],
                     zone_count: 0,
                     tzdb: None,
                     problems: Vec::new(),
@@ -167,7 +168,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                         let Some(mut copy) = tree_copy(group, kind, window) else { continue };
                         copy.location = group_location;
                         if is_zip {
-                            copy.release = source::detect_zip_version(&real);
+                            copy.releases = source::detect_zip_releases(&real);
                         }
                         out.copies.push(copy);
                     }
@@ -189,7 +190,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
         let group_root = group.root.clone();
         let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
         copy.location = format!("/{group_root}");
-        copy.release = source::detect_dir_version(&root.join(&group_root));
+        copy.releases = source::detect_dir_releases(&root.join(&group_root));
         out.copies.push(copy);
     }
     out.copies.sort_by(|a, b| a.location.cmp(&b.location));
@@ -207,7 +208,7 @@ fn tree_copy(group: Group, kind: CopyKind, window: Window) -> Option<TzdataCopy>
     Some(TzdataCopy {
         location: String::new(),
         kind,
-        release: None,
+        releases: vec![],
         zone_count,
         tzdb: (zone_count > 0).then_some(tzdb),
         problems,
@@ -220,7 +221,7 @@ fn jdk_copy(path: &Path, location: String) -> TzdataCopy {
     TzdataCopy {
         location,
         kind: CopyKind::Jdk,
-        release: header.as_ref().map(|h| Release { label: h.versions.join(","), source: "tzdb.dat header".into() }),
+        releases: header.iter().map(|h| Release::new(h.versions.join(","), ReleaseSource::JdkHeader)).collect(),
         zone_count: header.as_ref().map_or(0, |h| h.region_ids.len()),
         tzdb: None,
         problems: Vec::new(),
