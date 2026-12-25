@@ -68,7 +68,7 @@ enum FailOn {
     Current,
     /// Current and future differences, including the 2038 limit.
     Future,
-    /// Future differences plus missing and renamed zones.
+    /// Future differences plus missing zones and aliases.
     Actionable,
     Recent,
     Past,
@@ -81,7 +81,7 @@ impl FailOn {
             FailOn::Never => None,
             FailOn::Current => Some(DifferenceSeverity::Current),
             FailOn::Future => Some(DifferenceSeverity::Limit2038),
-            FailOn::Actionable => Some(DifferenceSeverity::Renamed),
+            FailOn::Actionable => Some(DifferenceSeverity::Alias),
             FailOn::Recent => Some(DifferenceSeverity::Recent),
             FailOn::Past => Some(DifferenceSeverity::Past),
             FailOn::Any => Some(DifferenceSeverity::Metadata),
