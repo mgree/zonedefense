@@ -154,7 +154,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
                     let entries = if is_zip { source::zip_entries(&bytes) } else { source::tar_entries(&bytes) };
                     let kind = if is_zip { CopyKind::Zip } else { CopyKind::Tar };
                     for group in source::group_entries(entries.unwrap_or_default()) {
-                        let mut copy = tree_copy(&group, kind, window);
+                        let Some(mut copy) = tree_copy(&group, kind, window) else { continue };
                         copy.location = if group.root.is_empty() {
                             location.clone()
                         } else {
@@ -180,7 +180,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
     }
 
     for group in source::group_entries(tzif) {
-        let mut copy = tree_copy(&group, CopyKind::Zoneinfo, window);
+        let Some(mut copy) = tree_copy(&group, CopyKind::Zoneinfo, window) else { continue };
         copy.location = format!("/{}", group.root);
         copy.release = source::detect_dir_version(&root.join(&group.root));
         out.copies.push(copy);
@@ -189,17 +189,23 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
     out
 }
 
-fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> TzdataCopy {
+/// A copy for a group of TZif files, unless it holds no zones and nothing went wrong: a
+/// lone `/etc/localtime`, say, is a default, not a copy.
+fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
     let (tzdb, problems) = source::tzdb_from_entries(&group.entries, window);
-    TzdataCopy {
+    let zone_count = tzdb.zones().len();
+    if zone_count == 0 && problems.is_empty() {
+        return None;
+    }
+    Some(TzdataCopy {
         location: String::new(),
         kind,
         release: None,
-        zone_count: tzdb.zones().len(),
-        tzdb: Some(tzdb),
+        zone_count,
+        tzdb: (zone_count > 0).then_some(tzdb),
         problems,
-        note: None,
-    }
+        note: (zone_count == 0).then(|| "no readable zones".into()),
+    })
 }
 
 fn jdk_copy(path: &Path, location: String) -> TzdataCopy {
