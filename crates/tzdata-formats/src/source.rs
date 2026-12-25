@@ -13,7 +13,7 @@ use crate::{jdk, tzif};
 
 /// Directory names that occur inside zone names. A TZif file's zoneinfo root is found by
 /// walking up from it past these.
-pub const AREAS: &[&str] = &[
+const AREAS: &[&str] = &[
     "Africa",
     "America",
     "Antarctica",
@@ -38,17 +38,12 @@ pub const AREAS: &[&str] = &[
     "North_Dakota",
 ];
 
-/// TZif files in zoneinfo trees that are not zones.
-pub const NOT_ZONES: &[&str] = &["localtime", "posixrules"];
+/// TZif files in zoneinfo trees that are defaults, not zones.
+const DEFAULTS: &[&str] = &["localtime", "posixrules"];
 
-/// Whether a file name can be the last component of a zone name. Zone names use only
-/// ASCII letters, digits, `_`, `-` and `+`, so this rules out files such as jiff's
-/// `concatenated-zoneinfo.dat` that merely start with a TZif header.
-pub fn is_zone_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && !NOT_ZONES.contains(&name)
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+'))
-}
+/// Files that start like TZif but are not one zone, and why.
+const NOT_ZONES: &[(&str, &str)] =
+    &[("concatenated-zoneinfo.dat", "jiff's bundle of every zone, which needs its tzname.rs to read")];
 
 /// Zone files are small; anything bigger is not one.
 pub const MAX_TZIF_LEN: u64 = 1 << 20;
@@ -65,16 +60,15 @@ pub enum LoadError {
     UnsupportedJdk { path: PathBuf, versions: String },
 }
 
-/// Split a TZif file's path into the length of its zoneinfo root and its zone name:
-/// `usr/share/zoneinfo/America/Argentina/Salta` gives 3 and `America/Argentina/Salta`.
-pub fn split_zone_path<S: AsRef<str>>(components: &[S]) -> (usize, String) {
-    assert!(!components.is_empty());
-    let mut i = components.len() - 1;
-    while i > 0 && AREAS.contains(&components[i - 1].as_ref()) {
+/// Split a TZif file's path into its zoneinfo root and its zone name:
+/// `usr/share/zoneinfo/America/Argentina/Salta` gives `usr/share/zoneinfo` and
+/// `America/Argentina/Salta`.
+fn split_zone_path(components: &[String]) -> (String, String) {
+    let mut i = components.len().checked_sub(1).expect("a path has a file name");
+    while i > 0 && AREAS.contains(&components[i - 1].as_str()) {
         i -= 1;
     }
-    let name = components[i..].iter().map(|c| c.as_ref()).collect::<Vec<_>>().join("/");
-    (i, name)
+    (components[..i].join("/"), components[i..].join("/"))
 }
 
 /// TZif entries that share a zoneinfo root.
@@ -90,11 +84,7 @@ pub struct Group {
 pub fn group_entries(entries: impl IntoIterator<Item = (Vec<String>, Vec<u8>)>) -> Vec<Group> {
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for (components, bytes) in entries {
-        if !components.last().is_some_and(|n| is_zone_file_name(n)) {
-            continue;
-        }
-        let (root_len, name) = split_zone_path(&components);
-        let root = components[..root_len].join("/");
+        let (root, name) = split_zone_path(&components);
         let g = groups.entry(root.clone()).or_insert_with(|| Group { root, entries: Vec::new() });
         g.entries.push((name, bytes));
     }
@@ -114,22 +104,38 @@ impl Release {
     }
 }
 
-/// An entry that could not be read as a zone.
+/// Why an entry that starts like TZif was not read as a zone or default.
+#[derive(Debug, Error)]
+pub enum EntryError {
+    #[error(transparent)]
+    Tzif(#[from] TzifError),
+    #[error("skipped: {0}")]
+    NotAZone(&'static str),
+}
+
+/// An entry that could not be read as a zone or default.
 #[derive(Debug)]
 pub struct Problem {
     pub name: String,
-    pub error: TzifError,
+    pub error: EntryError,
 }
 
-/// Parse TZif entries and expand them into an instance; the entries that can't be parsed
-/// are returned as problems.
+/// Parse the TZif entries of a zoneinfo tree, by zone name, and expand them into an
+/// instance: [`DEFAULTS`] as defaults, the rest as zones. Entries that can't be read are
+/// returned as problems.
 pub fn tzdb_from_entries(entries: &[(String, Vec<u8>)], window: Window) -> (TzdbInstance, Vec<Problem>) {
     let mut tzdb = TzdbInstance::new(window);
     let mut problems = Vec::new();
     for (name, bytes) in entries {
+        let file_name = name.rsplit('/').next().unwrap_or(name);
+        if let Some(&(_, why)) = NOT_ZONES.iter().find(|(n, _)| *n == file_name) {
+            problems.push(Problem { name: name.clone(), error: EntryError::NotAZone(why) });
+            continue;
+        }
         match tzif::parse_raw(bytes) {
+            Ok(raw) if DEFAULTS.contains(&name.as_str()) => tzdb.insert_default(name.clone(), &raw),
             Ok(raw) => tzdb.insert(name.clone(), &raw),
-            Err(error) => problems.push(Problem { name: name.clone(), error }),
+            Err(error) => problems.push(Problem { name: name.clone(), error: error.into() }),
         }
     }
     (tzdb, problems)
@@ -168,9 +174,6 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         let Ok(Some(bytes)) = read_if_tzif(entry.path()) else { continue };
         let rel = entry.path().strip_prefix(dir).unwrap();
         let name = rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/");
-        if !entry.file_name().to_str().is_some_and(is_zone_file_name) {
-            continue;
-        }
         entries.push((name, bytes));
     }
     if entries.is_empty() {
@@ -308,8 +311,14 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     }
     let bytes = fs::read(path).map_err(io_err)?;
     if tzif::is_tzif(&bytes) {
+        // A lone file is a zone, whatever its name.
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (tzdb, problems) = tzdb_from_entries(&[(name, bytes)], window);
+        let mut tzdb = TzdbInstance::new(window);
+        let mut problems = Vec::new();
+        match tzif::parse_raw(&bytes) {
+            Ok(raw) => tzdb.insert(name, &raw),
+            Err(error) => problems.push(Problem { name, error: error.into() }),
+        }
         return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), release: None, problems });
     }
     if jdk::read_header(&bytes).is_ok() {
@@ -415,13 +424,32 @@ mod tests {
 
     #[test]
     fn splits_zone_paths() {
+        let split = |p| split_zone_path(&comps(p));
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
-            split_zone_path(&comps("usr/share/zoneinfo/America/Argentina/Salta")),
-            (3, "America/Argentina/Salta".into())
+            split("usr/share/zoneinfo/America/Argentina/Salta"),
+            pair("usr/share/zoneinfo", "America/Argentina/Salta")
         );
-        assert_eq!(split_zone_path(&comps("usr/share/zoneinfo/posix/Europe/Kyiv")), (4, "Europe/Kyiv".into()));
-        assert_eq!(split_zone_path(&comps("zoneinfo/UTC")), (1, "UTC".into()));
-        assert_eq!(split_zone_path(&comps("UTC")), (0, "UTC".into()));
+        assert_eq!(split("usr/share/zoneinfo/posix/Europe/Kyiv"), pair("usr/share/zoneinfo/posix", "Europe/Kyiv"));
+        assert_eq!(split("zoneinfo/UTC"), pair("zoneinfo", "UTC"));
+        assert_eq!(split("UTC"), pair("", "UTC"));
+    }
+
+    /// Every directory in a zone or link name of the system's tz source is in [`AREAS`].
+    #[test]
+    fn areas_cover_the_tz_source() {
+        let Ok(source) = fs::read_to_string("/usr/share/zoneinfo/tzdata.zi") else { return };
+        let mut missing = std::collections::BTreeSet::new();
+        for line in source.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let name = match f.as_slice() {
+                ["Z", name, ..] | ["L", _, name, ..] => *name,
+                _ => continue,
+            };
+            let dirs = name.split('/').collect::<Vec<_>>();
+            missing.extend(dirs[..dirs.len() - 1].iter().filter(|d| !AREAS.contains(d)).map(|d| d.to_string()));
+        }
+        assert!(missing.is_empty(), "not in AREAS: {missing:?}");
     }
 
     #[test]
@@ -431,11 +459,12 @@ mod tests {
             (comps("a/zoneinfo/UTC"), t.clone()),
             (comps("a/zoneinfo/Etc/UTC"), t.clone()),
             (comps("a/zoneinfo/localtime"), t.clone()),
+            (comps("a/zoneinfo/New_York.dpkg-old"), t.clone()),
             (comps("b/tz/Europe/Paris"), t.clone()),
         ]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].root, "a/zoneinfo");
-        assert_eq!(groups[0].entries.len(), 2);
+        assert_eq!(groups[0].entries.len(), 4);
         assert_eq!(groups[1].entries[0].0, "Europe/Paris");
     }
 
@@ -495,11 +524,18 @@ mod tests {
     }
 
     #[test]
-    fn zone_file_names() {
-        assert!(is_zone_file_name("GMT+0"));
-        assert!(is_zone_file_name("Port-au-Prince"));
-        assert!(!is_zone_file_name("concatenated-zoneinfo.dat"));
-        assert!(!is_zone_file_name("localtime"));
+    fn defaults_and_skipped_files() {
+        let t = utc_tzif();
+        let entries: Vec<(String, Vec<u8>)> =
+            ["UTC", "localtime", "posixrules", "Etc/localtime", "New_York.dpkg-old", "concatenated-zoneinfo.dat"]
+                .into_iter()
+                .map(|n| (n.to_string(), t.clone()))
+                .collect();
+        let (tzdb, problems) = tzdb_from_entries(&entries, Window::default());
+        assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["Etc/localtime", "New_York.dpkg-old", "UTC"]);
+        assert_eq!(tzdb.defaults().keys().collect::<Vec<_>>(), ["localtime", "posixrules"]);
+        assert_eq!(problems.len(), 1);
+        assert!(matches!(problems[0].error, EntryError::NotAZone(_)), "{:?}", problems[0]);
     }
 
     #[test]
