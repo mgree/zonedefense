@@ -1,6 +1,7 @@
 //! Compare tz database instances zone by zone and classify each difference by what it can break.
 
 pub mod known;
+mod links;
 pub mod render;
 
 use std::collections::BTreeSet;
@@ -23,8 +24,9 @@ pub enum DifferenceSeverity {
     Limit2038,
     /// The zone exists in only one copy.
     Missing,
-    /// The zone exists in only one copy, and the other has it under another name.
-    Renamed,
+    /// The zone exists in only one copy under this name, and the other has it under a
+    /// name the tz database links to it.
+    Alias,
     /// The copies disagreed in the recent past: one lacks a correction.
     Recent,
     /// The copies disagree about older times since 1970.
@@ -41,7 +43,7 @@ impl DifferenceSeverity {
         DifferenceSeverity::Future,
         DifferenceSeverity::Limit2038,
         DifferenceSeverity::Missing,
-        DifferenceSeverity::Renamed,
+        DifferenceSeverity::Alias,
         DifferenceSeverity::Recent,
         DifferenceSeverity::Past,
         DifferenceSeverity::Historical,
@@ -58,7 +60,7 @@ impl fmt::Display for DifferenceSeverity {
             DifferenceSeverity::Future => "future",
             DifferenceSeverity::Limit2038 => "limit-2038",
             DifferenceSeverity::Missing => "missing",
-            DifferenceSeverity::Renamed => "renamed",
+            DifferenceSeverity::Alias => "alias",
             DifferenceSeverity::Recent => "recent",
             DifferenceSeverity::Past => "past",
             DifferenceSeverity::Historical => "historical",
@@ -147,7 +149,7 @@ pub enum Side {
 pub struct ZoneDiff {
     pub name: String,
     /// The most severe of the divergences; [`DifferenceSeverity::Missing`] or
-    /// [`DifferenceSeverity::Renamed`] for a zone one copy lacks.
+    /// [`DifferenceSeverity::Alias`] for a zone one copy lacks.
     pub severity: DifferenceSeverity,
     pub presence: Presence,
 }
@@ -158,20 +160,21 @@ pub struct ZoneDiff {
 pub enum Presence {
     /// Both copies have the zone under this name, and they disagree.
     Both { divergences: Vec<Divergence> },
-    /// Only `side` has the zone under this name; the other has it as `counterpart`.
-    Renamed { side: Side, counterpart: String, divergences: Vec<Divergence> },
+    /// Only `side` has the zone under this name; the other has it as `counterpart`, a
+    /// name the tz database links to it.
+    Aliased { side: Side, counterpart: String, divergences: Vec<Divergence> },
     /// Only `side` has the zone, and the other has no known name for it.
     OnlyIn { side: Side, added: Option<Added> },
     /// Neither copy has the zone under this name, though one may have an alias.
     Neither { alias: Option<Alias> },
 }
 
-/// A zone the tz database added by splitting it from an existing one: a copy older than
-/// `release` lacks it, and gave its locations `split_from`'s times.
+/// A zone the tz database added in `release`: an older copy lacks it, and gave its
+/// locations the times of another zone, `split_from` where known.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Added {
     pub release: &'static str,
-    pub split_from: &'static str,
+    pub split_from: Option<&'static str>,
 }
 
 /// Another name a copy has a zone under.
@@ -185,7 +188,7 @@ impl ZoneDiff {
     /// The intervals where the copies disagree; empty when only one copy has the zone.
     pub fn divergences(&self) -> &[Divergence] {
         match &self.presence {
-            Presence::Both { divergences } | Presence::Renamed { divergences, .. } => divergences,
+            Presence::Both { divergences } | Presence::Aliased { divergences, .. } => divergences,
             Presence::OnlyIn { .. } | Presence::Neither { .. } => &[],
         }
     }
@@ -193,7 +196,7 @@ impl ZoneDiff {
     /// The side that alone has the zone under this name, if one does.
     pub fn only_in(&self) -> Option<Side> {
         match self.presence {
-            Presence::Renamed { side, .. } | Presence::OnlyIn { side, .. } => Some(side),
+            Presence::Aliased { side, .. } | Presence::OnlyIn { side, .. } => Some(side),
             Presence::Both { .. } | Presence::Neither { .. } => None,
         }
     }
@@ -374,12 +377,12 @@ fn presence(name: &str, zone: &Zone, side: Side, other: &TzdbInstance, opts: &Op
     let oz = &other.zones()[alias];
     let (l, r) = if side == Side::Left { (zone, oz) } else { (oz, zone) };
     let divergences = divergences(l, r, opts);
-    // A renamed zone ranks as renamed unless its contents also disagree more severely.
-    let severity = divergences.iter().map(|d| d.severity).chain([DifferenceSeverity::Renamed]).min().unwrap();
+    // An aliased zone ranks as an alias unless its contents also disagree more severely.
+    let severity = divergences.iter().map(|d| d.severity).chain([DifferenceSeverity::Alias]).min().unwrap();
     ZoneDiff {
         name: name_string,
         severity,
-        presence: Presence::Renamed { side, counterpart: alias.to_string(), divergences },
+        presence: Presence::Aliased { side, counterpart: alias.to_string(), divergences },
     }
 }
 
@@ -480,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn renames_and_missing() {
+    fn aliases_and_missing() {
         let z = raw_zone(&[], "EET-2EEST,M3.5.0/3,M10.5.0/4", false);
         let mut a = TzdbInstance::new(Window::years(1960, 2050));
         let mut b = a.clone();
@@ -493,12 +496,12 @@ mod tests {
             severities,
             vec![
                 ("America/Ciudad_Juarez", DifferenceSeverity::Missing),
-                ("Europe/Kiev", DifferenceSeverity::Renamed),
-                ("Europe/Kyiv", DifferenceSeverity::Renamed)
+                ("Europe/Kiev", DifferenceSeverity::Alias),
+                ("Europe/Kyiv", DifferenceSeverity::Alias)
             ]
         );
         assert!(matches!(&d.diffs[1].presence,
-            Presence::Renamed { side: Side::Left, counterpart, .. } if counterpart == "Europe/Kyiv"));
+            Presence::Aliased { side: Side::Left, counterpart, .. } if counterpart == "Europe/Kyiv"));
         assert!(matches!(
             d.diffs[0].presence,
             Presence::OnlyIn { side: Side::Right, added: Some(Added { release: "2022g", .. }) }

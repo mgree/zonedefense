@@ -24,13 +24,19 @@ pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &TzdbDiff, left: &str, ri
     let other_name = |s: Side| if s == Side::Left { right } else { left };
     match &d.presence {
         Presence::Both { .. } => {}
-        Presence::Renamed { side, counterpart, .. } => {
+        Presence::Aliased { side, counterpart, .. } => {
             let _ = write!(out, ": only in {}; {} has it as {counterpart}", side_name(*side), other_name(*side));
         }
         Presence::OnlyIn { side, added } => {
             let _ = write!(out, ": only in {}", side_name(*side));
-            if let Some(Added { release, split_from }) = added {
-                let _ = write!(out, " (added in tzdata {release}, split from {split_from})");
+            match added {
+                Some(Added { release, split_from: Some(from) }) => {
+                    let _ = write!(out, " (added in tzdata {release}, split from {from})");
+                }
+                Some(Added { release, split_from: None }) => {
+                    let _ = write!(out, " (added in tzdata {release})");
+                }
+                None => {}
             }
         }
         Presence::Neither { alias } => {
