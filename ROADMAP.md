@@ -16,7 +16,7 @@ In priority order. Tick items off in the commit that does them.
   - [ ] JDK `tzdb.dat`
   - [ ] ICU `zoneinfo64.res`
 - [x] Edge-case tests: rule string inconsistent with the last explicit transition; several transitions at one instant; zones with no transitions; transitions exactly at the window's ends.
-- [ ] Check the rename table in `tzdata-compare/src/known.rs` against the tz database's `backward` file.
+- [x] Build the alias table in `tzdata-compare/src/links.rs` from every tz release's links (`gen-links.sh`), and check it against tzdata.zi.
 - [ ] Exercise `--image` with `crane`, and with `skopeo` plus `umoci` (both untested).
 - [ ] Revisit the heuristics:
   - [ ] partial copy = under half the reference's zones
@@ -46,7 +46,7 @@ In priority order. Tick items off in the commit that does them.
 - [ ] Identify each copy durably: its location plus a SHA-256 of its raw bytes (for a directory, of a manifest of sorted relative paths and file SHA-256s). Content hashes only group equivalent copies within a run.
 - [ ] Consider SARIF or another CI-native format.
 - [ ] Order release labels (`2024a` < `2026f`) so a JDK or ICU label can be called older or newer, not just different.
-- [ ] Recognize backward-compatibility names (`US/Eastern`) as aliases and name the current zone.
+- [x] Recognize backward-compatibility names (`US/Eastern`) as aliases and name the current zone.
 - [ ] Text report:
   - [ ] cap the width of the path column
   - [ ] group copies with identical contents

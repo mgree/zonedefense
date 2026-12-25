@@ -59,13 +59,13 @@ Difference severities, most severe first:
 | `future` | different offsets later: a rule change one copy lacks |
 | `limit-2038` | future differences from 32-bit data running out |
 | `missing` | zone in only one copy |
-| `renamed` | zone in only one copy; the other has it under another name |
+| `alias` | zone in only one copy under this name; the other has it under a name tz links to it |
 | `recent` | past differences ending within `--recent-years` (default 5) |
 | `past` | older differences since 1970 |
 | `historical` | differences only before 1970 |
 | `metadata` | same offsets; abbreviations or DST flags differ |
 
-`--fail-on actionable` (default) fails on everything through `renamed`.
+`--fail-on actionable` (default) fails on everything through `alias`.
 
 ## Layout
 
