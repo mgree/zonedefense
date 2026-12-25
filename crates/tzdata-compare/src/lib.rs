@@ -3,6 +3,7 @@
 pub mod known;
 pub mod render;
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Serialize;
@@ -141,16 +142,77 @@ pub enum Side {
     Right,
 }
 
+/// How one zone name differs between two copies.
 #[derive(Clone, Debug, Serialize)]
 pub struct ZoneDiff {
     pub name: String,
+    /// The most severe of the divergences; [`DifferenceSeverity::Missing`] or
+    /// [`DifferenceSeverity::Renamed`] for a zone one copy lacks.
     pub severity: DifferenceSeverity,
-    /// For a zone present in one copy only, which one.
-    pub only_in: Option<Side>,
-    /// For a renamed zone, the name the other copy uses.
-    pub counterpart: Option<String>,
-    pub note: Option<String>,
-    pub divergences: Vec<Divergence>,
+    pub presence: Presence,
+}
+
+/// Which copies have a zone, and under what names.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Presence {
+    /// Both copies have the zone under this name, and they disagree.
+    Both { divergences: Vec<Divergence> },
+    /// Only `side` has the zone under this name; the other has it as `counterpart`.
+    Renamed { side: Side, counterpart: String, divergences: Vec<Divergence> },
+    /// Only `side` has the zone, and the other has no known name for it.
+    OnlyIn { side: Side, added: Option<Added> },
+    /// Neither copy has the zone under this name, though one may have an alias.
+    Neither { alias: Option<Alias> },
+}
+
+/// A zone the tz database added by splitting it from an existing one: a copy older than
+/// `release` lacks it, and gave its locations `split_from`'s times.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Added {
+    pub release: &'static str,
+    pub split_from: &'static str,
+}
+
+/// Another name a copy has a zone under.
+#[derive(Clone, Debug, Serialize)]
+pub struct Alias {
+    pub side: Side,
+    pub name: String,
+}
+
+impl ZoneDiff {
+    /// The intervals where the copies disagree; empty when only one copy has the zone.
+    pub fn divergences(&self) -> &[Divergence] {
+        match &self.presence {
+            Presence::Both { divergences } | Presence::Renamed { divergences, .. } => divergences,
+            Presence::OnlyIn { .. } | Presence::Neither { .. } => &[],
+        }
+    }
+
+    /// The side that alone has the zone under this name, if one does.
+    pub fn only_in(&self) -> Option<Side> {
+        match self.presence {
+            Presence::Renamed { side, .. } | Presence::OnlyIn { side, .. } => Some(side),
+            Presence::Both { .. } | Presence::Neither { .. } => None,
+        }
+    }
+
+    /// For a zone named `name` that neither `a` (left) nor `b` (right) has, noting the
+    /// first known alias either has.
+    pub fn neither(name: &str, a: &TzdbInstance, b: &TzdbInstance) -> ZoneDiff {
+        let alias = known::aliases(name).into_iter().find_map(|n| {
+            [(Side::Left, a), (Side::Right, b)]
+                .into_iter()
+                .find(|(_, t)| t.zones().contains_key(n))
+                .map(|(side, _)| Alias { side, name: n.to_string() })
+        });
+        ZoneDiff {
+            name: name.to_string(),
+            severity: DifferenceSeverity::Missing,
+            presence: Presence::Neither { alias },
+        }
+    }
 }
 
 /// The intervals where two zones disagree, in time order, each with its severity.
@@ -212,9 +274,9 @@ fn limited_data_end() -> Timestamp {
 }
 
 pub fn compare_zones(name: &str, a: &Zone, b: &Zone, opts: &Options) -> Option<ZoneDiff> {
-    let divs = divergences(a, b, opts);
-    let severity = divs.iter().map(|d| d.severity).min()?;
-    Some(ZoneDiff { name: name.to_string(), severity, only_in: None, counterpart: None, note: None, divergences: divs })
+    let divergences = divergences(a, b, opts);
+    let severity = divergences.iter().map(|d| d.severity).min()?;
+    Some(ZoneDiff { name: name.to_string(), severity, presence: Presence::Both { divergences } })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -227,6 +289,9 @@ pub struct TzdbDiff {
     pub identical: usize,
     /// Every zone that differs, most severe first.
     pub diffs: Vec<ZoneDiff>,
+    /// Differences in the defaults (`localtime`, `posixrules`), by name. Many copies have
+    /// no defaults, so [`count`](Self::count) and [`worst`](Self::worst) leave these out.
+    pub defaults: Vec<ZoneDiff>,
 }
 
 impl TzdbDiff {
@@ -244,7 +309,8 @@ impl TzdbDiff {
 /// Panics if the instances were expanded over different windows.
 pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: Option<&[String]>) -> TzdbDiff {
     assert_eq!(a.window(), b.window(), "comparing instances expanded over different windows");
-    let wanted = |n: &str| only.is_none_or(|o| o.iter().any(|w| w == n));
+    let only: Option<BTreeSet<&str>> = only.map(|o| o.iter().map(String::as_str).collect());
+    let wanted = |n: &str| only.as_ref().is_none_or(|o| o.contains(n));
     let mut diffs = Vec::new();
     let (mut compared, mut identical) = (0, 0);
     for (name, za) in a.zones().iter().filter(|(n, _)| wanted(n)) {
@@ -264,49 +330,57 @@ pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: O
             diffs.push(presence(name, zb, Side::Right, a, opts));
         }
     }
-    if let Some(only) = only {
-        for name in only {
-            if !a.zones().contains_key(name) && !b.zones().contains_key(name) {
-                diffs.push(ZoneDiff {
-                    name: name.clone(),
-                    severity: DifferenceSeverity::Missing,
-                    only_in: None,
-                    counterpart: None,
-                    note: Some("in neither copy".into()),
-                    divergences: Vec::new(),
-                });
-            }
+    for name in only.iter().flatten() {
+        if !a.zones().contains_key(*name) && !b.zones().contains_key(*name) {
+            diffs.push(ZoneDiff::neither(name, a, b));
         }
     }
     diffs.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
-    TzdbDiff { window: a.window(), now: opts.now, compared, identical, diffs }
+    TzdbDiff { window: a.window(), now: opts.now, compared, identical, diffs, defaults: compare_defaults(a, b, opts) }
+}
+
+/// Differences in the defaults, by name. A default only one copy has is
+/// [`Presence::OnlyIn`].
+fn compare_defaults(a: &TzdbInstance, b: &TzdbInstance, opts: &Options) -> Vec<ZoneDiff> {
+    let names: BTreeSet<&String> = a.defaults().keys().chain(b.defaults().keys()).collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let side = match (a.defaults().get(name), b.defaults().get(name)) {
+                (Some(za), Some(zb)) => return compare_zones(name, za, zb, opts),
+                (Some(_), None) => Side::Left,
+                (None, _) => Side::Right,
+            };
+            Some(ZoneDiff {
+                name: name.clone(),
+                severity: DifferenceSeverity::Missing,
+                presence: Presence::OnlyIn { side, added: None },
+            })
+        })
+        .collect()
 }
 
 /// A zone present only on `side`; `other` is the instance that lacks it.
 fn presence(name: &str, zone: &Zone, side: Side, other: &TzdbInstance, opts: &Options) -> ZoneDiff {
-    let mut diff = ZoneDiff {
-        name: name.to_string(),
-        severity: DifferenceSeverity::Missing,
-        only_in: Some(side),
-        counterpart: None,
-        note: None,
-        divergences: Vec::new(),
+    let name_string = name.to_string();
+    let Some(alias) = known::aliases(name).into_iter().find(|n| other.zones().contains_key(*n)) else {
+        let added = known::added(name).map(|(release, split_from)| Added { release, split_from });
+        return ZoneDiff {
+            name: name_string,
+            severity: DifferenceSeverity::Missing,
+            presence: Presence::OnlyIn { side, added },
+        };
     };
-    if let Some(alias) = known::aliases(name).into_iter().find(|n| other.zones().contains_key(*n)) {
-        diff.severity = DifferenceSeverity::Renamed;
-        diff.counterpart = Some(alias.to_string());
-        let oz = &other.zones()[alias];
-        let (l, r) = if side == Side::Left { (zone, oz) } else { (oz, zone) };
-        diff.divergences = divergences(l, r, opts);
-        // A rename whose contents also disagree in an actionable way ranks by that.
-        if let Some(c) = diff.divergences.iter().map(|d| d.severity).filter(|c| *c < DifferenceSeverity::Renamed).min()
-        {
-            diff.severity = c;
-        }
-    } else if let Some((release, from)) = known::added(name) {
-        diff.note = Some(format!("added in tzdata {release}, split from {from}"));
+    let oz = &other.zones()[alias];
+    let (l, r) = if side == Side::Left { (zone, oz) } else { (oz, zone) };
+    let divergences = divergences(l, r, opts);
+    // A renamed zone ranks as renamed unless its contents also disagree more severely.
+    let severity = divergences.iter().map(|d| d.severity).chain([DifferenceSeverity::Renamed]).min().unwrap();
+    ZoneDiff {
+        name: name_string,
+        severity,
+        presence: Presence::Renamed { side, counterpart: alias.to_string(), divergences },
     }
-    diff
 }
 
 #[cfg(test)]
@@ -358,10 +432,10 @@ mod tests {
         let b = raw_b.expand(Window::years(1960, 2050));
         let d = compare_zones("X", &a, &b, &opts()).unwrap();
         assert_eq!(d.severity, DifferenceSeverity::Future);
-        assert_eq!(d.divergences[0].start.to_string(), "2027-03-14T05:00:00Z");
+        assert_eq!(d.divergences()[0].start.to_string(), "2027-03-14T05:00:00Z");
         // Both ends are full UTC timestamps; the last interval runs to the window's end.
         assert_eq!(
-            d.divergences[0].display(a.window()).to_string(),
+            d.divergences()[0].display(a.window()).to_string(),
             "2027-03-14T05:00:00Z to 2027-11-07T04:00:00Z: UTC-02:00 -02 (DST) vs UTC-03:00 -03"
         );
     }
@@ -373,7 +447,7 @@ mod tests {
         let d = compare_zones("X", &a, &b, &opts()).unwrap();
         assert_eq!(d.severity, DifferenceSeverity::Current);
         assert_eq!(
-            d.divergences[0].display(a.window()).to_string(),
+            d.divergences()[0].display(a.window()).to_string(),
             "1960-01-01T00:00:00Z to end of window (2050-01-01T00:00:00Z): UTC+03:00 +03 vs UTC+02:00 +02"
         );
 
@@ -402,7 +476,7 @@ mod tests {
             .expand(Window::years(1960, 2050));
         let d = compare_zones("X", &limited, &full, &opts()).unwrap();
         assert_eq!(d.severity, DifferenceSeverity::Limit2038);
-        assert_eq!(d.divergences[0].start.to_string(), "2038-03-14T07:00:00Z");
+        assert_eq!(d.divergences()[0].start.to_string(), "2038-03-14T07:00:00Z");
     }
 
     #[test]
@@ -423,8 +497,12 @@ mod tests {
                 ("Europe/Kyiv", DifferenceSeverity::Renamed)
             ]
         );
-        assert_eq!(d.diffs[1].counterpart.as_deref(), Some("Europe/Kyiv"));
-        assert!(d.diffs[0].note.as_deref().unwrap().contains("2022g"));
+        assert!(matches!(&d.diffs[1].presence,
+            Presence::Renamed { side: Side::Left, counterpart, .. } if counterpart == "Europe/Kyiv"));
+        assert!(matches!(
+            d.diffs[0].presence,
+            Presence::OnlyIn { side: Side::Right, added: Some(Added { release: "2022g", .. }) }
+        ));
     }
 
     #[test]
@@ -545,5 +623,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zones_in_neither_copy() {
+        let z = raw_zone(&[], "EET-2EEST,M3.5.0/3,M10.5.0/4", false);
+        let mut a = TzdbInstance::new(Window::years(1960, 2050));
+        let b = a.clone();
+        a.insert("Europe/Kyiv", &z);
+        let only = ["Europe/Kiev".to_string(), "Mars/Olympus_Mons".to_string()];
+        let d = compare_tzdbs(&a, &b, &opts(), Some(&only));
+        let presences: Vec<_> =
+            d.diffs.iter().map(|d| (d.name.as_str(), serde_json::to_string(&d.presence).unwrap())).collect();
+        assert_eq!(
+            presences,
+            [
+                ("Europe/Kiev", r#"{"kind":"neither","alias":{"side":"left","name":"Europe/Kyiv"}}"#.to_string()),
+                ("Mars/Olympus_Mons", r#"{"kind":"neither","alias":null}"#.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn defaults_compared_apart_from_zones() {
+        let mut a = TzdbInstance::new(Window::years(1960, 2050));
+        let mut b = a.clone();
+        a.insert_default("localtime", &raw_zone(&[], "EST5EDT,M3.2.0,M11.1.0", false));
+        b.insert_default("localtime", &raw_zone(&[], "CST6CDT,M3.2.0,M11.1.0", false));
+        b.insert_default("posixrules", &raw_zone(&[], "EST5EDT,M3.2.0,M11.1.0", false));
+        let d = compare_tzdbs(&a, &b, &opts(), None);
+        assert!(d.diffs.is_empty());
+        assert_eq!(d.worst(), None);
+        let defaults: Vec<_> = d.defaults.iter().map(|d| (d.name.as_str(), d.severity, d.only_in())).collect();
+        assert_eq!(
+            defaults,
+            [
+                ("localtime", DifferenceSeverity::Current, None),
+                ("posixrules", DifferenceSeverity::Missing, Some(Side::Right))
+            ]
+        );
     }
 }

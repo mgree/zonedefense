@@ -527,6 +527,7 @@ name = "tzdata-compare"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tzdata-model",
 ]
 
