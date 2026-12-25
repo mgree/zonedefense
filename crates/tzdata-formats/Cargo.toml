@@ -1,6 +1,6 @@
 [package]
 name = "tzdata-formats"
-description = "Parsers for time zone data formats (TZif, zoneinfo archives, JDK tzdb.dat headers)"
+description = "Parsers for time zone data formats (TZif, zoneinfo trees and archives, JDK tzdb.dat headers)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,4 +15,4 @@ tar.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-jiff = "1.1"
+jiff.workspace = true

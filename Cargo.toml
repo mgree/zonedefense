@@ -24,3 +24,4 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
 tempfile = "3"
+jiff = "1.1"

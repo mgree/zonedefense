@@ -1,4 +1,4 @@
-//! TZif (RFC 8536) reading and writing.
+//! TZif (RFC 9636) reading and writing.
 
 use thiserror::Error;
 use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
