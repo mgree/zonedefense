@@ -5,6 +5,8 @@
 //! (names under 3 characters, one-digit minutes, a daylight name without a rule) are not.
 //! The tests check parsing and expansion against jiff's independent implementation.
 
+use std::fmt;
+
 use thiserror::Error;
 
 use crate::LocalTimeType;
@@ -215,6 +217,51 @@ impl PosixTz {
         }
         out.sort_by_key(|(t, seq, _)| (*t, *seq));
         out.into_iter().filter(|(t, _, _)| *t > after && *t < before).map(|(t, _, ltt)| (t, ltt)).collect()
+    }
+}
+
+/// Prints a string that parses back to the same value, leaving out defaults: a daylight
+/// offset one hour ahead of standard time, and 02:00 rule times.
+impl fmt::Display for PosixTz {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fn name(f: &mut fmt::Formatter, s: &str) -> fmt::Result {
+            if s.bytes().all(|c| c.is_ascii_alphabetic()) { f.write_str(s) } else { write!(f, "<{s}>") }
+        }
+        fn hms(f: &mut fmt::Formatter, secs: i32) -> fmt::Result {
+            let sign = if secs < 0 { "-" } else { "" };
+            let a = secs.unsigned_abs();
+            write!(f, "{sign}{}", a / 3600)?;
+            match (a / 60 % 60, a % 60) {
+                (0, 0) => Ok(()),
+                (m, 0) => write!(f, ":{m:02}"),
+                (m, s) => write!(f, ":{m:02}:{s:02}"),
+            }
+        }
+        fn date(f: &mut fmt::Formatter, date: RuleDate, time: i32) -> fmt::Result {
+            match date {
+                RuleDate::Julian1(n) => write!(f, "J{n}")?,
+                RuleDate::Julian0(n) => write!(f, "{n}")?,
+                RuleDate::MonthWeekDay { month, week, day } => write!(f, "M{month}.{week}.{day}")?,
+            }
+            if time != 7200 {
+                f.write_str("/")?;
+                hms(f, time)?;
+            }
+            Ok(())
+        }
+        name(f, &self.std.abbr)?;
+        hms(f, -self.std.utoff)?;
+        if let Some((dst, rule)) = &self.dst {
+            name(f, &dst.abbr)?;
+            if dst.utoff != self.std.utoff + 3600 {
+                hms(f, -dst.utoff)?;
+            }
+            f.write_str(",")?;
+            date(f, rule.start, rule.start_time)?;
+            f.write_str(",")?;
+            date(f, rule.end, rule.end_time)?;
+        }
+        Ok(())
     }
 }
 
@@ -646,11 +693,30 @@ mod tests {
     fn expansion_matches_jiff_random() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         for _ in 0..3_000 {
-            check_against_jiff(&rng.tz());
+            let s = rng.tz();
+            check_against_jiff(&s);
+            let tz = PosixTz::parse(&s).unwrap();
+            assert_eq!(PosixTz::parse(&tz.to_string()), Ok(tz), "{s:?}");
         }
     }
 
-    /// Random edits of valid strings: both parsers accept exactly the same ones.
+    #[test]
+    fn display() {
+        for (s, shown) in [
+            ("EST5EDT,M3.2.0,M11.1.0", "EST5EDT,M3.2.0,M11.1.0"),
+            ("<+0530>-5:30", "<+0530>-5:30"),
+            ("<EST>+5<EDT>4,M3.2.0/2:00:00,M11.1.0/02", "EST5EDT,M3.2.0,M11.1.0"),
+            ("IST-1GMT0,M10.5.0,M3.5.0/1", "IST-1GMT0,M10.5.0,M3.5.0/1"),
+            ("<-02>2<-01>,M3.5.0/-1,M10.5.0/0", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"),
+            ("EST5EDT,0/0,J365/25", "EST5EDT,0/0,J365/25"),
+            ("XXX-1:02:03YYY,59/-167:00:01,300", "XXX-1:02:03YYY,59/-167:00:01,300"),
+        ] {
+            assert_eq!(PosixTz::parse(s).unwrap().to_string(), shown, "{s}");
+        }
+    }
+
+    /// Random edits of valid strings: both parsers accept exactly the same ones, and what
+    /// we accept prints back to the same value.
     #[test]
     fn parser_agrees_with_jiff() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
@@ -673,6 +739,9 @@ mod tests {
             let ours = PosixTz::parse(&s);
             let theirs = jiff::tz::TimeZone::posix(&s);
             assert_eq!(ours.is_ok(), theirs.is_ok(), "{s:?}: ours {ours:?}, jiff {theirs:?}");
+            if let Ok(tz) = ours {
+                assert_eq!(PosixTz::parse(&tz.to_string()), Ok(tz), "{s:?}");
+            }
         }
     }
 }

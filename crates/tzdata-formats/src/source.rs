@@ -401,18 +401,12 @@ pub fn detect_zip_version(zip: &Path) -> Option<Release> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tzif::{Tzif, TzifType};
+    use crate::tzif::{Tzif, Version};
+    use tzdata_model::{LocalTimeType, PosixTz};
 
     pub(crate) fn utc_tzif() -> Vec<u8> {
-        Tzif {
-            version: 2,
-            transitions: vec![],
-            transition_types: vec![],
-            types: vec![TzifType { utoff: 0, is_dst: false, abbr: "UTC".into() }],
-            leaps: vec![],
-            footer: Some("UTC0".into()),
-        }
-        .to_bytes()
+        let utc = LocalTimeType { utoff: 0, is_dst: false, abbr: "UTC".into() };
+        Tzif::new(Version::V2, vec![], vec![utc], vec![], Some(PosixTz::parse("UTC0").unwrap())).unwrap().to_bytes()
     }
 
     fn comps(p: &str) -> Vec<String> {

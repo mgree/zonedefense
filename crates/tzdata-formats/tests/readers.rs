@@ -14,9 +14,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use tzdata_formats::tzif::{Tzif, TzifType, is_tzif, parse_raw};
+use tzdata_formats::tzif::{Tzif, Version, is_tzif, parse_raw};
 use tzdata_model::civil::{days_from_civil, parse_time};
-use tzdata_model::{PosixTz, Timestamp, Window, Zone};
+use tzdata_model::{LocalTimeType, PosixTz, Timestamp, Window, Zone};
 
 /// UTC offset in seconds, DST flag, abbreviation.
 type State = (i32, bool, String);
@@ -267,16 +267,16 @@ const EST: (i32, bool, &str) = (-18000, false, "EST");
 const EDT: (i32, bool, &str) = (-14400, true, "EDT");
 
 /// A file with types EST (0) and EDT (1), the given transitions and footer.
-fn est_edt(version: u8, transitions: &[(Timestamp, u8)], footer: Option<&str>) -> Tzif {
-    let ty = |(utoff, is_dst, abbr): (i32, bool, &str)| TzifType { utoff, is_dst, abbr: abbr.into() };
-    Tzif {
+fn est_edt(version: Version, transitions: &[(Timestamp, u8)], footer: Option<&str>) -> Tzif {
+    let ty = |(utoff, is_dst, abbr): (i32, bool, &str)| LocalTimeType { utoff, is_dst, abbr: abbr.into() };
+    Tzif::new(
         version,
-        transitions: transitions.iter().map(|(t, _)| t.unix_secs()).collect(),
-        transition_types: transitions.iter().map(|(_, ty)| *ty).collect(),
-        types: vec![ty(EST), ty(EDT)],
-        leaps: vec![],
-        footer: footer.map(str::to_string),
-    }
+        transitions.iter().map(|(t, ty)| (t.unix_secs(), *ty)).collect(),
+        vec![ty(EST), ty(EDT)],
+        vec![],
+        footer.map(|f| PosixTz::parse(f).unwrap()),
+    )
+    .unwrap()
 }
 
 /// US Eastern rule transitions in `[from, to)`, as type indexes.
@@ -291,32 +291,32 @@ fn cases() -> Vec<Case> {
     vec![
         Case {
             name: "slim: transitions until the rule takes over",
-            tzif: est_edt(2, &us_rule("2005-01-01", t("2008-01-01")), rule),
+            tzif: est_edt(Version::V2, &us_rule("2005-01-01", t("2008-01-01")), rule),
             agree: &[Jiff, Glibc, Zoneinfo],
             window: Window::years(2000, 2040),
         },
         Case {
             name: "fat: transitions through 2037 as well as the rule",
-            tzif: est_edt(2, &us_rule("2005-01-01", t("2038-01-01")), rule),
+            tzif: est_edt(Version::V2, &us_rule("2005-01-01", t("2038-01-01")), rule),
             agree: &[Jiff, Glibc, Zoneinfo],
             window: Window::years(2000, 2045),
         },
         Case {
             name: "version 1: no rule after 2037",
-            tzif: est_edt(1, &us_rule("2005-01-01", tzdata_model::Y2038), None),
+            tzif: est_edt(Version::V1, &us_rule("2005-01-01", tzdata_model::Y2038), None),
             agree: &[Jiff, Glibc, Zoneinfo],
             window: Window::years(2000, 2045),
         },
         Case {
             name: "zero-based day numbers",
-            tzif: est_edt(2, &[(t("2000-01-01"), 0)], Some("EST5EDT,59,300")),
+            tzif: est_edt(Version::V2, &[(t("2000-01-01"), 0)], Some("EST5EDT,59,300")),
             // zoneinfo counts `n` from one: day 59 is February 28, not March 1.
             agree: &[Jiff, Glibc],
             window: Window::years(2000, 2030),
         },
         Case {
             name: "day 365 of a common year: the year's end",
-            tzif: est_edt(2, &[(t("2000-06-01"), 0)], Some("EST5EDT,365,0")),
+            tzif: est_edt(Version::V2, &[(t("2000-06-01"), 0)], Some("EST5EDT,365,0")),
             // jiff reads the rule as we do, but refuses the file: with its default
             // `tz-fat` feature it adds the rule's transitions in whole seconds, and the
             // one a nanosecond before a common year's end lands a second early and fails
@@ -326,7 +326,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "last transition disagrees with the rule",
-            tzif: est_edt(2, &[(t("2020-06-01"), 0)], rule),
+            tzif: est_edt(Version::V2, &[(t("2020-06-01"), 0)], rule),
             // glibc follows the rule from the transition's own second; zoneinfo from the
             // next second; jiff only from the rule's next transition.
             agree: &[Glibc],
@@ -334,7 +334,7 @@ fn cases() -> Vec<Case> {
         },
         Case {
             name: "rule without transitions",
-            tzif: est_edt(2, &[], rule),
+            tzif: est_edt(Version::V2, &[], rule),
             // glibc ignores the rule and uses the first type throughout.
             agree: &[Jiff, Zoneinfo],
             window: Window::years(2019, 2023),
@@ -367,7 +367,7 @@ fn edge_cases_match_the_readers_we_follow() {
         // seconds either side, and midway between.
         let mut changes: Vec<Timestamp> = ours.transitions.iter().map(|(t, _)| *t).collect();
         changes.extend(jiff.iter().flat_map(|j| j.transitions.iter().map(|(t, _)| *t)));
-        changes.extend(case.tzif.transitions.iter().map(|&t| Timestamp::from_unix_secs(t)));
+        changes.extend(case.tzif.transitions().iter().map(|&(t, _)| Timestamp::from_unix_secs(t)));
         let mut instants = vec![case.window.start];
         instants.extend(changes.iter().flat_map(|&t| [t - 1, t, t + 1]));
         instants.retain(|i| *i >= case.window.start && *i < case.window.end);

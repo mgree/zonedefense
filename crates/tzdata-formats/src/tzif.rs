@@ -1,6 +1,7 @@
 //! TZif (RFC 9636) reading and writing.
 
 use thiserror::Error;
+use tzdata_model::posix::ParseError;
 use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -11,34 +12,84 @@ pub enum TzifError {
     BadVersion(u8),
     #[error("truncated TZif data")]
     Truncated,
-    #[error("invalid TZif data: {0}")]
-    Invalid(&'static str),
+    #[error("the two headers give different versions")]
+    HeaderVersionsDisagree,
+    #[error("no local time types")]
+    NoTypes,
+    #[error("no abbreviation characters")]
+    NoAbbreviationChars,
+    #[error("transition times not ascending")]
+    TransitionsNotAscending,
+    #[error("transition to type {0}, past the last type")]
+    TypeOutOfRange(u8),
+    #[error("isdst flag {0}, not 0 or 1")]
+    BadIsDst(u8),
+    #[error("abbreviation index {0} past the abbreviation characters")]
+    AbbrOutOfRange(usize),
+    #[error("abbreviation at index {0} not NUL-terminated")]
+    AbbrUnterminated(usize),
+    #[error("abbreviation not UTF-8")]
+    AbbrNotUtf8,
+    #[error("abbreviation {0:?} contains NUL")]
+    AbbrContainsNul(String),
+    #[error("abbreviations too long to index with a byte")]
+    TooManyAbbrChars,
+    #[error("leap-second records not ascending")]
+    LeapsNotAscending,
+    #[error("time {0} does not fit in version 1's 32 bits")]
+    TimeOutOfRange32(i64),
+    #[error("version 1 data cannot have a footer")]
+    FooterInVersion1,
+    #[error("missing footer")]
+    MissingFooter,
+    #[error("footer not UTF-8")]
+    FooterNotUtf8,
     #[error(transparent)]
-    Footer(#[from] tzdata_model::posix::ParseError),
+    Footer(#[from] ParseError),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TzifType {
-    pub utoff: i32,
-    pub is_dst: bool,
-    pub abbr: String,
+/// A TZif version. Version 2 adds 64-bit times and the footer; 3 widens the footer's rule
+/// times; 4 relaxes the leap-second table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Version {
+    V1,
+    V2,
+    V3,
+    V4,
 }
 
-/// The data of one TZif file. When the file has a 64-bit (version 2+) block, that block
-/// is the one read; the version 1 block is ignored.
+impl Version {
+    fn from_byte(b: u8) -> Result<Version, TzifError> {
+        match b {
+            0 => Ok(Version::V1),
+            b'2' => Ok(Version::V2),
+            b'3' => Ok(Version::V3),
+            b'4' => Ok(Version::V4),
+            _ => Err(TzifError::BadVersion(b)),
+        }
+    }
+
+    fn byte(self) -> u8 {
+        match self {
+            Version::V1 => 0,
+            Version::V2 => b'2',
+            Version::V3 => b'3',
+            Version::V4 => b'4',
+        }
+    }
+}
+
+/// The data of one TZif file. Only [`Tzif::parse`] and [`Tzif::new`] make one, so it is
+/// always consistent. When a file has a 64-bit (version 2+) block, that block is the one
+/// read and the version 1 block is ignored. The isstd and isut indicators are skipped:
+/// reading a file as a zone never uses them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tzif {
-    /// 1 to 4.
-    pub version: u8,
-    /// Transition times as stored: seconds since 1970, but counting leap seconds in a
-    /// file with leap records, so not Unix time until [`Tzif::to_raw_zone`] converts them.
-    pub transitions: Vec<i64>,
-    pub transition_types: Vec<u8>,
-    pub types: Vec<TzifType>,
-    /// Leap-second records: (occurrence, cumulative correction).
-    pub leaps: Vec<(i64, i32)>,
-    /// The POSIX TZ footer; `None` for version 1 data, `Some("")` for an empty footer.
-    pub footer: Option<String>,
+    version: Version,
+    transitions: Vec<(i64, u8)>,
+    types: Vec<LocalTimeType>,
+    leaps: Vec<(i64, i32)>,
+    footer: Option<PosixTz>,
 }
 
 pub fn is_tzif(bytes: &[u8]) -> bool {
@@ -57,18 +108,14 @@ struct Header {
 const HEADER_LEN: usize = 44;
 
 impl Header {
-    fn read(b: &[u8]) -> Result<(u8, Header), TzifError> {
+    fn read(b: &[u8]) -> Result<(Version, Header), TzifError> {
         if !is_tzif(b) {
             return Err(TzifError::BadMagic);
         }
         if b.len() < HEADER_LEN {
             return Err(TzifError::Truncated);
         }
-        let version = match b[4] {
-            0 => 1,
-            v @ b'2'..=b'4' => v - b'0',
-            v => return Err(TzifError::BadVersion(v)),
-        };
+        let version = Version::from_byte(b[4])?;
         let n = |i: usize| u32::from_be_bytes(b[20 + 4 * i..24 + 4 * i].try_into().unwrap()) as usize;
         Ok((
             version,
@@ -113,45 +160,120 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A data block's transitions, types and leap records.
+type Block = (Vec<(i64, u8)>, Vec<LocalTimeType>, Vec<(i64, i32)>);
+
+/// The abbreviation characters for `types`, each abbreviation NUL-terminated and stored
+/// once (one that ends another shares its bytes), and each type's index into them.
+fn abbr_table(types: &[LocalTimeType]) -> (Vec<u8>, Vec<usize>) {
+    let mut chars: Vec<u8> = Vec::new();
+    let mut idx = Vec::with_capacity(types.len());
+    for t in types {
+        let needle: Vec<u8> = t.abbr.bytes().chain([0]).collect();
+        let at = match chars.windows(needle.len()).position(|w| w == needle) {
+            Some(at) => at,
+            None => {
+                chars.extend_from_slice(&needle);
+                chars.len() - needle.len()
+            }
+        };
+        idx.push(at);
+    }
+    (chars, idx)
+}
+
 impl Tzif {
-    pub fn parse(bytes: &[u8]) -> Result<Tzif, TzifError> {
-        let (version, h1) = Header::read(bytes)?;
-        let v1_end = HEADER_LEN + h1.block_len(4);
-        if version == 1 {
-            return Self::parse_block(1, &h1, &bytes[HEADER_LEN..], 4).map(|(t, _)| t);
+    /// Check and assemble TZif data. Transition times are as stored: seconds since 1970,
+    /// but counting leap seconds when there are leap records (`(occurrence, cumulative
+    /// correction)`), so not Unix time until [`Tzif::to_raw_zone`] converts them. Each
+    /// transition names an index into `types`; the first type is in effect before the
+    /// first transition.
+    pub fn new(
+        version: Version,
+        transitions: Vec<(i64, u8)>,
+        types: Vec<LocalTimeType>,
+        leaps: Vec<(i64, i32)>,
+        footer: Option<PosixTz>,
+    ) -> Result<Tzif, TzifError> {
+        if types.is_empty() {
+            return Err(TzifError::NoTypes);
         }
-        let rest = bytes.get(v1_end..).ok_or(TzifError::Truncated)?;
-        let (version2, h2) = Header::read(rest)?;
-        if version2 != version {
-            return Err(TzifError::Invalid("header versions disagree"));
+        if transitions.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(TzifError::TransitionsNotAscending);
         }
-        let (mut tzif, used) = Self::parse_block(version, &h2, &rest[HEADER_LEN..], 8)?;
-        let footer = &rest[HEADER_LEN + used..];
-        let footer = footer
-            .strip_prefix(b"\n")
-            .and_then(|f| f.iter().position(|&c| c == b'\n').map(|end| &f[..end]))
-            .ok_or(TzifError::Invalid("missing footer"))?;
-        let footer = std::str::from_utf8(footer).map_err(|_| TzifError::Invalid("footer is not UTF-8"))?;
-        tzif.footer = Some(footer.to_string());
-        Ok(tzif)
+        if let Some(&(_, ty)) = transitions.iter().find(|(_, ty)| *ty as usize >= types.len()) {
+            return Err(TzifError::TypeOutOfRange(ty));
+        }
+        if leaps.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(TzifError::LeapsNotAscending);
+        }
+        if let Some(t) = types.iter().find(|t| t.abbr.contains('\0')) {
+            return Err(TzifError::AbbrContainsNul(t.abbr.clone()));
+        }
+        if abbr_table(&types).1.iter().any(|&i| i > u8::MAX as usize) {
+            return Err(TzifError::TooManyAbbrChars);
+        }
+        if version == Version::V1 {
+            if footer.is_some() {
+                return Err(TzifError::FooterInVersion1);
+            }
+            let mut times = transitions.iter().map(|&(t, _)| t).chain(leaps.iter().map(|&(t, _)| t));
+            if let Some(t) = times.find(|&t| i32::try_from(t).is_err()) {
+                return Err(TzifError::TimeOutOfRange32(t));
+            }
+        }
+        Ok(Tzif { version, transitions, types, leaps, footer })
     }
 
-    fn parse_block(version: u8, h: &Header, b: &[u8], tsize: usize) -> Result<(Tzif, usize), TzifError> {
-        if h.typecnt == 0 {
-            return Err(TzifError::Invalid("no local time types"));
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    pub fn transitions(&self) -> &[(i64, u8)] {
+        &self.transitions
+    }
+
+    pub fn types(&self) -> &[LocalTimeType] {
+        &self.types
+    }
+
+    pub fn leaps(&self) -> &[(i64, i32)] {
+        &self.leaps
+    }
+
+    pub fn footer(&self) -> Option<&PosixTz> {
+        self.footer.as_ref()
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Tzif, TzifError> {
+        let (version, h1) = Header::read(bytes)?;
+        if version == Version::V1 {
+            let ((transitions, types, leaps), _) = Self::parse_block(&h1, &bytes[HEADER_LEN..], 4)?;
+            return Tzif::new(version, transitions, types, leaps, None);
         }
+        let rest = bytes.get(HEADER_LEN + h1.block_len(4)..).ok_or(TzifError::Truncated)?;
+        let (version2, h2) = Header::read(rest)?;
+        if version2 != version {
+            return Err(TzifError::HeaderVersionsDisagree);
+        }
+        let ((transitions, types, leaps), used) = Self::parse_block(&h2, &rest[HEADER_LEN..], 8)?;
+        let footer = rest[HEADER_LEN + used..]
+            .strip_prefix(b"\n")
+            .and_then(|f| f.iter().position(|&c| c == b'\n').map(|end| &f[..end]))
+            .ok_or(TzifError::MissingFooter)?;
+        let footer = std::str::from_utf8(footer).map_err(|_| TzifError::FooterNotUtf8)?;
+        let footer = if footer.is_empty() { None } else { Some(PosixTz::parse(footer)?) };
+        Tzif::new(version, transitions, types, leaps, footer)
+    }
+
+    /// Read one data block, returning it and the bytes it took.
+    fn parse_block(h: &Header, b: &[u8], tsize: usize) -> Result<(Block, usize), TzifError> {
         if h.charcnt == 0 {
-            return Err(TzifError::Invalid("no abbreviation characters"));
+            return Err(TzifError::NoAbbreviationChars);
         }
         let mut r = Reader { b, i: 0 };
-        let transitions = (0..h.timecnt).map(|_| r.time(tsize)).collect::<Result<Vec<_>, _>>()?;
-        if transitions.windows(2).any(|w| w[0] >= w[1]) {
-            return Err(TzifError::Invalid("transition times not ascending"));
-        }
-        let transition_types = r.take(h.timecnt)?.to_vec();
-        if transition_types.iter().any(|&t| t as usize >= h.typecnt) {
-            return Err(TzifError::Invalid("transition type out of range"));
-        }
+        let times = (0..h.timecnt).map(|_| r.time(tsize)).collect::<Result<Vec<_>, _>>()?;
+        let transitions = times.into_iter().zip(r.take(h.timecnt)?.iter().copied()).collect();
         let mut raw_types = Vec::with_capacity(h.typecnt);
         for _ in 0..h.typecnt {
             let utoff = r.i32()?;
@@ -161,16 +283,15 @@ impl Tzif {
         let chars = r.take(h.charcnt)?;
         let mut types = Vec::with_capacity(h.typecnt);
         for (utoff, is_dst, idx) in raw_types {
-            if is_dst > 1 {
-                return Err(TzifError::Invalid("bad isdst flag"));
-            }
-            let tail = chars.get(idx..).ok_or(TzifError::Invalid("abbreviation index out of range"))?;
-            let end = tail.iter().position(|&c| c == 0).ok_or(TzifError::Invalid("unterminated abbreviation"))?;
-            types.push(TzifType {
-                utoff,
-                is_dst: is_dst == 1,
-                abbr: String::from_utf8_lossy(&tail[..end]).into_owned(),
-            });
+            let is_dst = match is_dst {
+                0 => false,
+                1 => true,
+                b => return Err(TzifError::BadIsDst(b)),
+            };
+            let tail = chars.get(idx..).filter(|t| !t.is_empty()).ok_or(TzifError::AbbrOutOfRange(idx))?;
+            let end = tail.iter().position(|&c| c == 0).ok_or(TzifError::AbbrUnterminated(idx))?;
+            let abbr = std::str::from_utf8(&tail[..end]).map_err(|_| TzifError::AbbrNotUtf8)?;
+            types.push(LocalTimeType { utoff, is_dst, abbr: abbr.to_string() });
         }
         let mut leaps = Vec::with_capacity(h.leapcnt);
         for _ in 0..h.leapcnt {
@@ -178,17 +299,12 @@ impl Tzif {
             leaps.push((occ, r.i32()?));
         }
         r.take(h.isstdcnt + h.isutcnt)?;
-        Ok((Tzif { version, transitions, transition_types, types, leaps, footer: None }, r.i))
-    }
-
-    fn ltt(&self, idx: u8) -> LocalTimeType {
-        let t = &self.types[idx as usize];
-        LocalTimeType { utoff: t.utoff, is_dst: t.is_dst, abbr: t.abbr.clone() }
+        Ok(((transitions, types, leaps), r.i))
     }
 
     /// Convert to the canonical raw form. Times in leap-second ("right") files are
     /// converted to POSIX time, so they compare equal to their POSIX counterparts.
-    pub fn to_raw_zone(&self) -> Result<RawZone, TzifError> {
+    pub fn to_raw_zone(&self) -> RawZone {
         let correction = |t: i64| -> i64 {
             match self.leaps.partition_point(|(occ, _)| *occ <= t) {
                 0 => 0,
@@ -198,73 +314,70 @@ impl Tzif {
         let transitions = self
             .transitions
             .iter()
-            .zip(&self.transition_types)
-            .map(|(&t, &ty)| (Timestamp::from_unix_secs(t - correction(t)), self.ltt(ty)))
+            .map(|&(t, ty)| (Timestamp::from_unix_secs(t - correction(t)), self.types[ty as usize].clone()))
             .collect();
-        let footer = match self.footer.as_deref() {
-            None | Some("") => None,
-            Some(f) => Some(PosixTz::parse(f)?),
-        };
-        Ok(RawZone { initial: self.ltt(0), transitions, footer, limited_2038: self.version == 1 })
+        RawZone {
+            initial: self.types[0].clone(),
+            transitions,
+            footer: self.footer.clone(),
+            limited_2038: self.version == Version::V1,
+        }
     }
 
-    /// Serialize. Version 2+ output carries a version 1 block holding the transitions
-    /// that fit in 32 bits, as zic's "fat" output does; leap records are not supported.
+    /// Serialize, for building test files. Version 2+ output carries a version 1 block
+    /// holding the times that fit in 32 bits, as zic's "fat" output does.
     pub fn to_bytes(&self) -> Vec<u8> {
-        assert!(self.leaps.is_empty(), "writing leap-second records is not supported");
-        let mut chars: Vec<u8> = Vec::new();
-        let mut abbr_idx = Vec::new();
-        for t in &self.types {
-            let needle: Vec<u8> = t.abbr.bytes().chain([0]).collect();
-            let at = chars.windows(needle.len()).position(|w| w == needle).unwrap_or_else(|| {
-                chars.extend_from_slice(&needle);
-                chars.len() - needle.len()
-            });
-            abbr_idx.push(at as u8);
-        }
         let mut out = Vec::new();
-        let block = |out: &mut Vec<u8>, version: u8, tsize: usize| {
-            let keep: Vec<usize> = (0..self.transitions.len())
-                .filter(|&i| tsize == 8 || i32::try_from(self.transitions[i]).is_ok())
-                .collect();
-            out.extend_from_slice(b"TZif");
-            out.push(if version == 1 { 0 } else { b'0' + version });
-            out.extend_from_slice(&[0; 15]);
-            for n in [0, 0, 0, keep.len(), self.types.len(), chars.len()] {
-                out.extend_from_slice(&(n as u32).to_be_bytes());
-            }
-            for &i in &keep {
-                let t = self.transitions[i];
-                if tsize == 4 {
-                    out.extend_from_slice(&(t as i32).to_be_bytes());
-                } else {
-                    out.extend_from_slice(&t.to_be_bytes());
-                }
-            }
-            for &i in &keep {
-                out.push(self.transition_types[i]);
-            }
-            for (t, &idx) in self.types.iter().zip(&abbr_idx) {
-                out.extend_from_slice(&t.utoff.to_be_bytes());
-                out.push(t.is_dst as u8);
-                out.push(idx);
-            }
-            out.extend_from_slice(&chars);
-        };
-        block(&mut out, self.version, 4);
-        if self.version >= 2 {
-            block(&mut out, self.version, 8);
+        self.write_block(&mut out, 4);
+        if self.version != Version::V1 {
+            self.write_block(&mut out, 8);
             out.push(b'\n');
-            out.extend_from_slice(self.footer.as_deref().unwrap_or("").as_bytes());
+            if let Some(footer) = &self.footer {
+                out.extend_from_slice(footer.to_string().as_bytes());
+            }
             out.push(b'\n');
         }
         out
+    }
+
+    fn write_block(&self, out: &mut Vec<u8>, tsize: usize) {
+        let fits = |t: i64| tsize == 8 || i32::try_from(t).is_ok();
+        let transitions: Vec<_> = self.transitions.iter().filter(|(t, _)| fits(*t)).collect();
+        let leaps: Vec<_> = self.leaps.iter().filter(|(t, _)| fits(*t)).collect();
+        let (chars, abbr_idx) = abbr_table(&self.types);
+        let time = |out: &mut Vec<u8>, t: i64| {
+            if tsize == 4 {
+                out.extend_from_slice(&(t as i32).to_be_bytes());
+            } else {
+                out.extend_from_slice(&t.to_be_bytes());
+            }
+        };
+        out.extend_from_slice(b"TZif");
+        out.push(self.version.byte());
+        out.extend_from_slice(&[0; 15]);
+        for n in [0, 0, leaps.len(), transitions.len(), self.types.len(), chars.len()] {
+            out.extend_from_slice(&(n as u32).to_be_bytes());
+        }
+        for &&(t, _) in &transitions {
+            time(out, t);
+        }
+        out.extend(transitions.iter().map(|&&(_, ty)| ty));
+        for (t, &idx) in self.types.iter().zip(&abbr_idx) {
+            out.extend_from_slice(&t.utoff.to_be_bytes());
+            out.push(t.is_dst as u8);
+            out.push(u8::try_from(idx).expect("Tzif::new checks abbreviation indices"));
+        }
+        out.extend_from_slice(&chars);
+        for &&(t, corr) in &leaps {
+            time(out, t);
+            out.extend_from_slice(&corr.to_be_bytes());
+        }
     }
 }
 
 /// Parse TZif bytes straight to a raw zone.
 pub fn parse_raw(bytes: &[u8]) -> Result<RawZone, TzifError> {
-    Tzif::parse(bytes)?.to_raw_zone()
+    Ok(Tzif::parse(bytes)?.to_raw_zone())
 }
 
 #[cfg(test)]
@@ -273,64 +386,240 @@ mod tests {
     use tzdata_model::Window;
     use tzdata_model::civil::parse_time;
 
-    fn sample(version: u8) -> Tzif {
-        Tzif {
-            version,
-            transitions: vec![-2_717_650_800, 1_710_054_000, 1_730_613_600, 3_000_000_000],
-            transition_types: vec![1, 2, 1, 2],
-            types: vec![
-                TzifType { utoff: -17_762, is_dst: false, abbr: "LMT".into() },
-                TzifType { utoff: -18_000, is_dst: false, abbr: "EST".into() },
-                TzifType { utoff: -14_400, is_dst: true, abbr: "EDT".into() },
-            ],
-            leaps: vec![],
-            footer: (version >= 2).then(|| "EST5EDT,M3.2.0,M11.1.0".into()),
+    fn ltt(utoff: i32, is_dst: bool, abbr: &str) -> LocalTimeType {
+        LocalTimeType { utoff, is_dst, abbr: abbr.into() }
+    }
+
+    fn eastern() -> Vec<LocalTimeType> {
+        vec![ltt(-17_762, false, "LMT"), ltt(-18_000, false, "EST"), ltt(-14_400, true, "EDT")]
+    }
+
+    fn footer(s: &str) -> Option<PosixTz> {
+        Some(PosixTz::parse(s).unwrap())
+    }
+
+    /// US Eastern-like data; before 1901 and after 2038 only from version 2 on.
+    fn sample(version: Version) -> Tzif {
+        let mut transitions = vec![(-2_717_650_800, 1), (1_710_054_000, 2), (1_730_613_600, 1), (3_000_000_000, 2)];
+        let mut tail = footer("EST5EDT,M3.2.0,M11.1.0");
+        if version == Version::V1 {
+            transitions.retain(|&(t, _)| i32::try_from(t).is_ok());
+            tail = None;
+        }
+        Tzif::new(version, transitions, eastern(), vec![], tail).unwrap()
+    }
+
+    #[test]
+    fn round_trips() {
+        for v in [Version::V1, Version::V2, Version::V3, Version::V4] {
+            let t = sample(v);
+            assert_eq!(Tzif::parse(&t.to_bytes()).unwrap(), t, "{v:?}");
         }
     }
 
     #[test]
-    fn round_trip_v2() {
-        let t = sample(2);
+    fn version_1_has_one_block() {
+        let bytes = sample(Version::V1).to_bytes();
+        assert_eq!(bytes.windows(4).filter(|w| w == b"TZif").count(), 1);
+        assert!(parse_raw(&bytes).unwrap().limited_2038);
+        assert!(!parse_raw(&sample(Version::V2).to_bytes()).unwrap().limited_2038);
+    }
+
+    /// The 64-bit block is the one read, even when the version 1 block says otherwise.
+    #[test]
+    fn reads_the_64_bit_block() {
+        let fat = sample(Version::V2);
+        let fat_bytes = fat.to_bytes();
+        let (_, h1) = Header::read(&fat_bytes).unwrap();
+        let other = Tzif::new(Version::V1, vec![(0, 0)], vec![ltt(3600, false, "AAA")], vec![], None).unwrap();
+        let mut bytes = other.to_bytes();
+        bytes[4] = b'2';
+        bytes.extend_from_slice(&fat_bytes[HEADER_LEN + h1.block_len(4)..]);
+        assert_eq!(Tzif::parse(&bytes).unwrap(), fat);
+    }
+
+    #[test]
+    fn shares_abbreviation_suffixes() {
+        let t = Tzif::new(Version::V2, vec![], vec![ltt(7200, true, "CEST"), ltt(-18_000, false, "EST")], vec![], None)
+            .unwrap();
+        let bytes = t.to_bytes();
+        assert_eq!(Header::read(&bytes).unwrap().1.charcnt, 5);
+        assert_eq!(Tzif::parse(&bytes).unwrap(), t);
+    }
+
+    #[test]
+    fn empty_abbreviation() {
+        let t =
+            Tzif::new(Version::V2, vec![(0, 1)], vec![ltt(0, false, ""), ltt(3600, false, "X")], vec![], None).unwrap();
         assert_eq!(Tzif::parse(&t.to_bytes()).unwrap(), t);
-        let t4 = sample(4);
-        assert_eq!(Tzif::parse(&t4.to_bytes()).unwrap(), t4);
     }
 
     #[test]
-    fn v1_drops_64_bit_times() {
-        let t = sample(1);
+    fn version_3_footer_hours_past_24() {
+        let t = Tzif::new(Version::V3, vec![], eastern(), vec![], footer("EST5EDT,0/0,J365/25")).unwrap();
         let parsed = Tzif::parse(&t.to_bytes()).unwrap();
-        // Both 1883 and 2065 fall outside the 32-bit range.
-        assert_eq!(parsed.transitions.len(), 2);
-        assert_eq!(parsed.footer, None);
-        assert!(parsed.to_raw_zone().unwrap().limited_2038);
+        assert_eq!(parsed, t);
+        assert!(parsed.footer().unwrap().is_permanent_dst());
     }
 
     #[test]
-    fn rejects_bad_input() {
-        assert_eq!(Tzif::parse(b"nope"), Err(TzifError::BadMagic));
-        let mut b = sample(2).to_bytes();
-        b.truncate(b.len() - 10);
-        assert!(Tzif::parse(&b).is_err());
-        let mut b = sample(2).to_bytes();
-        b[4] = b'9';
-        assert_eq!(Tzif::parse(&b), Err(TzifError::BadVersion(b'9')));
+    fn leap_records_round_trip() {
+        let leaps = vec![(78_796_800, 1), (94_694_401, 2), (1_483_228_826, 27)];
+        let t = Tzif::new(Version::V4, sample(Version::V4).transitions, eastern(), leaps, None).unwrap();
+        assert_eq!(Tzif::parse(&t.to_bytes()).unwrap(), t);
     }
 
     #[test]
     fn leap_second_times_are_converted() {
-        let mut posix = sample(2);
-        posix.transitions.pop();
-        posix.transition_types.pop();
-        let mut right = posix.clone();
-        right.leaps = vec![(78_796_800, 1), (1_483_228_826, 27)];
-        for t in right.transitions.iter_mut() {
+        let mut transitions = sample(Version::V2).transitions;
+        transitions.pop();
+        let posix = Tzif::new(Version::V2, transitions.clone(), eastern(), vec![], None).unwrap();
+        for (t, _) in transitions.iter_mut() {
             if *t > 1_483_228_826 {
                 *t += 27;
             }
         }
+        let right =
+            Tzif::new(Version::V2, transitions, eastern(), vec![(78_796_800, 1), (1_483_228_826, 27)], None).unwrap();
         let w = Window::years(1970, 2040);
-        assert_eq!(posix.to_raw_zone().unwrap().expand(w), right.to_raw_zone().unwrap().expand(w));
+        assert_eq!(posix.to_raw_zone().expand(w), right.to_raw_zone().expand(w));
+    }
+
+    #[test]
+    fn new_rejects_inconsistent_data() {
+        use TzifError::*;
+        let new = Tzif::new;
+        assert_eq!(new(Version::V2, vec![], vec![], vec![], None), Err(NoTypes));
+        assert_eq!(new(Version::V2, vec![(5, 0), (5, 1)], eastern(), vec![], None), Err(TransitionsNotAscending));
+        assert_eq!(new(Version::V2, vec![(6, 0), (5, 1)], eastern(), vec![], None), Err(TransitionsNotAscending));
+        assert_eq!(new(Version::V2, vec![(5, 3)], eastern(), vec![], None), Err(TypeOutOfRange(3)));
+        assert_eq!(new(Version::V2, vec![], eastern(), vec![(9, 2), (8, 1)], None), Err(LeapsNotAscending));
+        assert_eq!(
+            new(Version::V2, vec![], vec![ltt(0, false, "A\0B")], vec![], None),
+            Err(AbbrContainsNul("A\0B".into()))
+        );
+        let many = (0..100).map(|i| ltt(i, false, &format!("A{i:02}"))).collect();
+        assert_eq!(new(Version::V2, vec![], many, vec![], None), Err(TooManyAbbrChars));
+        assert_eq!(new(Version::V1, vec![], eastern(), vec![], footer("UTC0")), Err(FooterInVersion1));
+        assert_eq!(new(Version::V1, vec![(1 << 31, 1)], eastern(), vec![], None), Err(TimeOutOfRange32(1 << 31)));
+        assert_eq!(new(Version::V1, vec![], eastern(), vec![(-(1 << 32), 1)], None), Err(TimeOutOfRange32(-(1 << 32))));
+    }
+
+    /// Offsets of the parts of a version 2+ file's 64-bit block.
+    struct Layout {
+        header: usize,
+        times: usize,
+        idxs: usize,
+        types: usize,
+        chars: usize,
+        footer: usize,
+    }
+
+    fn layout(b: &[u8]) -> Layout {
+        let (_, h1) = Header::read(b).unwrap();
+        let header = HEADER_LEN + h1.block_len(4);
+        let (_, h) = Header::read(&b[header..]).unwrap();
+        let times = header + HEADER_LEN;
+        let idxs = times + 8 * h.timecnt;
+        let types = idxs + h.timecnt;
+        let chars = types + 6 * h.typecnt;
+        let footer = chars + h.charcnt + 12 * h.leapcnt + h.isstdcnt + h.isutcnt;
+        Layout { header, times, idxs, types, chars, footer }
+    }
+
+    #[test]
+    fn parse_rejects_each_kind_of_corruption() {
+        use TzifError::*;
+        let good = sample(Version::V2).to_bytes();
+        let l = layout(&good);
+        let corrupt = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = good.clone();
+            f(&mut b);
+            Tzif::parse(&b)
+        };
+        assert_eq!(Tzif::parse(b"nope"), Err(BadMagic));
+        assert_eq!(corrupt(&|b| b[4] = b'9'), Err(BadVersion(b'9')));
+        assert_eq!(corrupt(&|b| b[l.header + 4] = b'3'), Err(HeaderVersionsDisagree));
+        assert_eq!(corrupt(&|b| b[l.header + 40..l.header + 44].fill(0)), Err(NoAbbreviationChars));
+        assert_eq!(corrupt(&|b| b.copy_within(l.times..l.times + 8, l.times + 8)), Err(TransitionsNotAscending));
+        assert_eq!(corrupt(&|b| b[l.idxs] = 7), Err(TypeOutOfRange(7)));
+        assert_eq!(corrupt(&|b| b[l.types + 4] = 2), Err(BadIsDst(2)));
+        assert_eq!(corrupt(&|b| b[l.types + 5] = 200), Err(AbbrOutOfRange(200)));
+        assert_eq!(corrupt(&|b| b[l.footer - 1] = b'X'), Err(AbbrUnterminated(8)));
+        assert_eq!(corrupt(&|b| b[l.chars] = 0xff), Err(AbbrNotUtf8));
+        assert_eq!(corrupt(&|b| b[l.footer] = b' '), Err(MissingFooter));
+        assert_eq!(corrupt(&|b| b[l.footer + 1] = 0xff), Err(FooterNotUtf8));
+        let bad_rule = corrupt(&|b| {
+            b.truncate(l.footer);
+            b.extend_from_slice(b"\nEST5EDT\n");
+        });
+        assert!(matches!(bad_rule, Err(Footer(_))), "{bad_rule:?}");
+    }
+
+    #[test]
+    fn every_truncation_is_an_error() {
+        let leaps = Tzif::new(Version::V2, vec![(1_000, 1)], eastern(), vec![(500, 1)], footer("EST5")).unwrap();
+        for t in [sample(Version::V1), sample(Version::V2), leaps] {
+            let bytes = t.to_bytes();
+            for n in 0..bytes.len() {
+                assert!(Tzif::parse(&bytes[..n]).is_err(), "{:?} cut to {n} bytes", t.version());
+            }
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
+        }
+
+        fn pick<T: Clone>(&mut self, xs: &[T]) -> T {
+            xs[self.below(xs.len() as u64) as usize].clone()
+        }
+    }
+
+    #[test]
+    fn generated_files_round_trip() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let abbrs = ["LMT", "EST", "EDT", "CEST", "", "+0530", "-00"];
+        let footers = [
+            "UTC0",
+            "EST5EDT,M3.2.0,M11.1.0",
+            "<+0530>-5:30",
+            "IST-1GMT0,M10.5.0,M3.5.0/1",
+            "<-02>2<-01>,M3.5.0/-1,M10.5.0/0",
+            "EST5EDT,0/0,J365/25",
+            "EST5EDT,59,300",
+        ];
+        for _ in 0..2_000 {
+            let version = rng.pick(&[Version::V1, Version::V2, Version::V3, Version::V4]);
+            let types: Vec<_> = (0..1 + rng.below(4))
+                .map(|_| ltt(rng.below(100_000) as i32 - 50_000, rng.below(2) == 1, rng.pick(&abbrs)))
+                .collect();
+            let mut t = rng.below(6_000_000_000) as i64 - 3_000_000_000;
+            let mut transitions = Vec::new();
+            for _ in 0..rng.below(20) {
+                t += 1 + rng.below(300_000_000) as i64;
+                transitions.push((t, rng.below(types.len() as u64) as u8));
+            }
+            let mut leaps = Vec::new();
+            let mut at = 0;
+            for corr in 1..=rng.below(3) as i32 {
+                at += 1 + rng.below(100_000_000) as i64;
+                leaps.push((at, corr));
+            }
+            let mut tail = (rng.below(4) != 0).then(|| footer(rng.pick(&footers)).unwrap());
+            if version == Version::V1 {
+                transitions.retain(|&(t, _)| i32::try_from(t).is_ok());
+                tail = None;
+            }
+            let tzif = Tzif::new(version, transitions, types, leaps, tail).unwrap();
+            assert_eq!(Tzif::parse(&tzif.to_bytes()).as_ref(), Ok(&tzif));
+        }
     }
 
     #[test]
