@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use tzdata_formats::tzif::{Tzif, Version};
+use tzdata_model::Timestamp;
+
+fn testdata(p: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
+}
+
+fn tzdiff(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+fn severity_of(report: &Value, zone: &str) -> String {
+    report["result"]["diffs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == zone)
+        .unwrap_or_else(|| panic!("{zone} not in diffs"))["severity"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn pytz_2023c_vs_debian_2026f() {
+    let (left, right) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    let (code, out) =
+        tzdiff(&["--now", "2026-12-21", "--format", "json", left.to_str().unwrap(), right.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["right"]["version"], "2026f");
+    assert_eq!(severity_of(&report, "America/Winnipeg"), "current");
+    assert_eq!(severity_of(&report, "Europe/Kiev"), "alias");
+    assert_eq!(severity_of(&report, "America/Nuuk"), "metadata");
+    assert_eq!(report["result"]["identical"], 7);
+}
+
+#[test]
+fn fail_on_and_zone_filter() {
+    let (left, right) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    let (l, r) = (left.to_str().unwrap(), right.to_str().unwrap());
+    assert_eq!(tzdiff(&["--now", "2026-12-21", "--fail-on", "never", l, r]).0, 0);
+    assert_eq!(tzdiff(&["--now", "2026-12-21", "--zone", "America/New_York", l, r]).0, 0);
+    // Before the Winnipeg change, the difference is in the future.
+    let (code, out) = tzdiff(&["--now", "2026-01-01", "--zone", "America/Winnipeg", "--fail-on", "current", l, r]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("future      America/Winnipeg"), "{out}");
+}
+
+#[test]
+fn identical_and_errors() {
+    let d = testdata("debian-2026f");
+    let (code, out) = tzdiff(&[d.to_str().unwrap(), d.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert!(out.contains("9 zones in both, 9 identical; no differences"), "{out}");
+    assert_eq!(tzdiff(&["/nonexistent", d.to_str().unwrap()]).0, 2);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A copy whose `+VERSION` and `tzdata.zi` name different releases, as after a partial
+/// upgrade, gets a warning.
+#[test]
+fn release_labels_disagree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = dir.path().join("zoneinfo");
+    copy_dir(&testdata("debian-2026f"), &mixed);
+    std::fs::write(mixed.join("+VERSION"), "2024a\n").unwrap();
+    let (mixed, clean) = (mixed.to_str().unwrap(), testdata("debian-2026f"));
+    let (_, out) = tzdiff(&[mixed, clean.to_str().unwrap()]);
+    assert!(out.contains("warning: left release labels disagree: 2024a (+VERSION), 2026f (tzdata.zi)"), "{out}");
+    assert!(!out.contains("warning: right"), "{out}");
+    let (_, out) = tzdiff(&["--format", "json", mixed, clean.to_str().unwrap()]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["left"]["version"], "2024a");
+    assert_eq!(report["left"]["releases_disagree"], true);
+    assert_eq!(report["right"]["releases_disagree"], false);
+}
+
+/// A 32-bit-only copy of a DST zone diverges from a full one in 2038.
+#[test]
+fn limit_2038() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = std::fs::read(testdata("debian-2026f/America/New_York")).unwrap();
+    let full_tzif = Tzif::parse(&full).unwrap();
+    // Write the fat 32-bit form zic used to emit: explicit transitions through 2037.
+    let mut transitions: Vec<(i64, u8)> =
+        full_tzif.transitions().iter().copied().filter(|&(t, _)| i32::try_from(t).is_ok()).collect();
+    let footer = full_tzif.footer().unwrap();
+    let last = full_tzif.transitions().last().unwrap().0;
+    for (t, ltt) in footer.transitions(Timestamp::from_unix_secs(last), tzdata_model::Y2038) {
+        let idx = full_tzif.types().iter().position(|ty| *ty == ltt).unwrap();
+        transitions.push((t.unix_secs(), idx as u8));
+    }
+    let v1 = Tzif::new(Version::V1, transitions, full_tzif.types().to_vec(), vec![], None).unwrap();
+    for (sub, bytes) in [("old", v1.to_bytes()), ("new", full)] {
+        std::fs::create_dir_all(dir.path().join(sub).join("America")).unwrap();
+        std::fs::write(dir.path().join(sub).join("America/New_York"), bytes).unwrap();
+    }
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("limit-2038  America/New_York"), "{out}");
+    assert!(out.contains("2038-03-14T07:00:00Z"), "{out}");
+    // The JSON names severities as the text does.
+    let (_, out) = tzdiff(&["--now", "2026-12-21", "--format", "json", old.to_str().unwrap(), new.to_str().unwrap()]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(severity_of(&report, "America/New_York"), "limit-2038");
+}
+
+/// Defaults are compared and shown apart from zones, and don't fail the run.
+#[test]
+fn defaults_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, zone) in [("old", "America/New_York"), ("new", "America/Nuuk")] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        std::fs::copy(testdata("debian-2026f").join(zone), dir.path().join(sub).join("localtime")).unwrap();
+    }
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Defaults:\n  current     localtime\n"), "{out}");
+}
