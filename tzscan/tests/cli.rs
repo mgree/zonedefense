@@ -119,7 +119,10 @@ fn check(code: i32, r: &Value) {
     let system = finding("/usr/share/zoneinfo");
     assert_eq!(system["is_reference"], true);
     assert_eq!(reported(system), pairs(&[("Europe/Kiev", "missing")]));
-    assert!(system["reported"][0]["note"].as_str().unwrap().contains("has it as Europe/Kyiv"));
+    assert_eq!(
+        system["reported"][0]["presence"],
+        serde_json::json!({"kind": "neither", "alias": {"side": "left", "name": "Europe/Kyiv"}})
+    );
 }
 
 #[test]
