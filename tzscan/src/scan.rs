@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+use tzdata_formats::jdk;
 use tzdata_formats::source::{self, Group, MAX_TZIF_LEN, Problem, Release};
-use tzdata_formats::{icu, jdk};
 use tzdata_model::{TzdbInstance, Window};
+
+use crate::icu;
 
 /// Archives larger than this are not opened.
 const MAX_ARCHIVE_LEN: u64 = 64 << 20;
@@ -39,7 +41,7 @@ impl CopyKind {
 }
 
 #[derive(Debug)]
-pub struct Copy {
+pub struct TzdataCopy {
     /// Path within the scanned root, starting with `/`; for a tree inside an archive,
     /// `archive!/tree`.
     pub location: String,
@@ -63,7 +65,7 @@ pub struct ConfiguredZone {
 
 #[derive(Debug, Default)]
 pub struct Scan {
-    pub copies: Vec<Copy>,
+    pub copies: Vec<TzdataCopy>,
     pub configured: Vec<ConfiguredZone>,
     pub files_seen: u64,
     pub unreadable: u64,
@@ -124,7 +126,7 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
             }
             if icu::is_data_file(&name) || name == "zoneinfo64.res" {
                 let version = icu::data_file_major_version(&name).map(|v| format!("ICU {v}"));
-                out.copies.push(Copy {
+                out.copies.push(TzdataCopy {
                     location,
                     kind: CopyKind::Icu,
                     release: None,
@@ -187,9 +189,9 @@ pub fn scan(root: &Path, excludes: &[PathBuf], window: Window) -> Scan {
     out
 }
 
-fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> Copy {
+fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> TzdataCopy {
     let (tzdb, problems) = source::tzdb_from_entries(&group.entries, window);
-    Copy {
+    TzdataCopy {
         location: String::new(),
         kind,
         release: None,
@@ -200,9 +202,9 @@ fn tree_copy(group: &Group, kind: CopyKind, window: Window) -> Copy {
     }
 }
 
-fn jdk_copy(path: &Path, location: String) -> Copy {
+fn jdk_copy(path: &Path, location: String) -> TzdataCopy {
     let header = fs::read(path).ok().and_then(|b| jdk::read_header(&b).ok());
-    Copy {
+    TzdataCopy {
         location,
         kind: CopyKind::Jdk,
         release: header.as_ref().map(|h| Release { label: h.versions.join(","), source: "tzdb.dat header".into() }),

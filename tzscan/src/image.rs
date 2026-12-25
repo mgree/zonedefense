@@ -9,8 +9,9 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use thiserror::Error;
-use tzdata_formats::icu;
 use tzdata_formats::source::MAX_TZIF_LEN;
+
+use crate::icu;
 
 #[derive(Debug, Error)]
 pub enum ImageError {
