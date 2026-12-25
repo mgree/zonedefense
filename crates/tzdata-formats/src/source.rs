@@ -1,6 +1,7 @@
 //! Loading zoneinfo trees from directories, zip files and tar archives.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -98,17 +99,56 @@ pub fn group_entries(entries: impl IntoIterator<Item = ArchiveEntry>) -> Vec<Gro
     groups.into_values().collect()
 }
 
-/// A tz release label, such as `2024a`, and where it was found, such as `+VERSION`.
+/// Where a release label was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseSource {
+    /// A `+VERSION` file in the tree.
+    VersionFile,
+    /// The first line of the tree's `tzdata.zi`.
+    TzdataZi,
+    /// An assignment to the named variable in the `__init__.py` above the tree: Python's
+    /// `tzdata` (`IANA_VERSION`) and `pytz` (`OLSON_VERSION`) packages.
+    PythonInit(&'static str),
+    /// `DATA=` in the `update.bash` beside Go's `zoneinfo.zip`.
+    GoUpdateBash,
+    /// The header of a JDK `tzdb.dat`.
+    JdkHeader,
+}
+
+impl fmt::Display for ReleaseSource {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            ReleaseSource::VersionFile => f.write_str("+VERSION"),
+            ReleaseSource::TzdataZi => f.write_str("tzdata.zi"),
+            ReleaseSource::PythonInit(name) => write!(f, "../__init__.py {name}"),
+            ReleaseSource::GoUpdateBash => f.write_str("update.bash DATA"),
+            ReleaseSource::JdkHeader => f.write_str("tzdb.dat header"),
+        }
+    }
+}
+
+/// A tz release label, such as `2024a`, and where it was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub label: String,
-    pub source: String,
+    pub source: ReleaseSource,
 }
 
 impl Release {
-    fn new(label: impl Into<String>, source: impl Into<String>) -> Release {
-        Release { label: label.into(), source: source.into() }
+    pub fn new(label: impl Into<String>, source: ReleaseSource) -> Release {
+        Release { label: label.into(), source }
     }
+
+    /// Builds from a git checkout label their data `unknown` or `unknown-dirty`.
+    pub fn is_unknown(&self) -> bool {
+        self.label.starts_with("unknown")
+    }
+}
+
+/// Whether a copy's release labels name different releases. `unknown` labels name none.
+pub fn releases_disagree(releases: &[Release]) -> bool {
+    let mut known = releases.iter().filter(|r| !r.is_unknown());
+    known.next().is_some_and(|first| known.any(|r| r.label != first.label))
 }
 
 /// Why an entry was not read as a zone or default.
@@ -210,7 +250,7 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
     Ok(Loaded {
         tzdb,
         description: format!("zoneinfo directory {}", dir.display()),
-        release: detect_dir_version(dir),
+        releases: detect_dir_releases(dir),
         problems,
     })
 }
@@ -321,7 +361,8 @@ pub struct Loaded {
     pub tzdb: TzdbInstance,
     /// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
     pub description: String,
-    pub release: Option<Release>,
+    /// Every release label found, most trusted first; see [`detect_dir_releases`].
+    pub releases: Vec<Release>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
 }
@@ -351,7 +392,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
             Ok(raw) => tzdb.insert(name, &raw),
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
-        return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), release: None, problems });
+        return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), releases: vec![], problems });
     }
     if jdk::read_header(&bytes).is_ok() {
         return Err(jdk_error(path));
@@ -368,7 +409,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
     let root = group.root;
     let (tzdb, problems) = tzdb_from_entries(group.entries, window);
-    let release = if kind == "zip" { detect_zip_version(path) } else { None };
+    let releases = if kind == "zip" { detect_zip_releases(path) } else { vec![] };
     let mut description = format!("{kind} archive {}", path.display());
     if !root.is_empty() {
         description.push_str(&format!(", tree {root}/"));
@@ -376,7 +417,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     if n_groups > 1 {
         description.push_str(&format!(" (largest of {n_groups} trees)"));
     }
-    Ok(Loaded { tzdb, description, release, problems })
+    Ok(Loaded { tzdb, description, releases, problems })
 }
 
 fn jdk_error(path: &Path) -> LoadError {
@@ -404,39 +445,40 @@ fn assignment(text: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The release label of a zoneinfo directory and where it was found: `+VERSION` and
-/// `tzdata.zi` (tzcode installs), or the `__init__.py` of Python's `tzdata`
-/// (`IANA_VERSION`) and `pytz` (`OLSON_VERSION`) packages.
-pub fn detect_dir_version(dir: &Path) -> Option<Release> {
+/// Every release label of a zoneinfo directory, most trusted first: `+VERSION` and
+/// `tzdata.zi` (tzcode installs), then the `__init__.py` of Python's `tzdata`
+/// (`IANA_VERSION`) and `pytz` (`OLSON_VERSION`) packages. `unknown` labels come last.
+/// More than one label means the sources can be checked against each other; see
+/// [`releases_disagree`].
+pub fn detect_dir_releases(dir: &Path) -> Vec<Release> {
     let read = |p: PathBuf| fs::read_to_string(p).ok();
-    if let Some(v) = read(dir.join("+VERSION")) {
-        let v = v.trim();
-        if !v.is_empty() {
-            return Some(Release::new(v, "+VERSION"));
-        }
-    }
-    // Builds from a git checkout label tzdata.zi "unknown" or "unknown-dirty"; a
-    // package's own declaration is better then.
-    let zi = read(dir.join("tzdata.zi")).and_then(|t| version_from_tzdata_zi(&t));
-    if let Some(v) = &zi
-        && !v.starts_with("unknown")
+    let mut found = Vec::new();
+    if let Some(v) = read(dir.join("+VERSION")).map(|v| v.trim().to_string())
+        && !v.is_empty()
     {
-        return Some(Release::new(v, "tzdata.zi"));
+        found.push(Release::new(v, ReleaseSource::VersionFile));
+    }
+    if let Some(v) = read(dir.join("tzdata.zi")).and_then(|t| version_from_tzdata_zi(&t)) {
+        found.push(Release::new(v, ReleaseSource::TzdataZi));
     }
     if let Some(init) = dir.parent().and_then(|p| read(p.join("__init__.py"))) {
         for name in ["IANA_VERSION", "OLSON_VERSION"] {
             if let Some(v) = assignment(&init, name) {
-                return Some(Release::new(v, format!("../__init__.py {name}")));
+                found.push(Release::new(v, ReleaseSource::PythonInit(name)));
             }
         }
     }
-    zi.map(|v| Release::new(v, "tzdata.zi"))
+    found.sort_by_key(Release::is_unknown);
+    found
 }
 
 /// Go ships `lib/time/zoneinfo.zip` next to `update.bash`, which records `DATA=2024a`.
-pub fn detect_zip_version(zip: &Path) -> Option<Release> {
-    let text = fs::read_to_string(zip.parent()?.join("update.bash")).ok()?;
-    assignment(&text, "DATA").map(|v| Release::new(v, "update.bash DATA"))
+pub fn detect_zip_releases(zip: &Path) -> Vec<Release> {
+    let text = zip.parent().and_then(|d| fs::read_to_string(d.join("update.bash")).ok());
+    text.and_then(|t| assignment(&t, "DATA"))
+        .map(|v| Release::new(v, ReleaseSource::GoUpdateBash))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]
@@ -515,7 +557,7 @@ mod tests {
         fs::write(dir.path().join("tzdata/__init__.py"), "IANA_VERSION = \"2024a\"\n").unwrap();
         let loaded = load_path(&root, Window::default()).unwrap();
         assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), vec!["Etc/UTC", "UTC"]);
-        assert_eq!(loaded.release, Some(Release::new("2024a", "../__init__.py IANA_VERSION")));
+        assert_eq!(loaded.releases, [Release::new("2024a", ReleaseSource::PythonInit("IANA_VERSION"))]);
         assert_eq!(loaded.problems.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Etc/Broken"]);
 
         let zip_path = dir.path().join("zoneinfo.zip");
@@ -528,7 +570,7 @@ mod tests {
         fs::write(dir.path().join("update.bash"), "CODE=2024a\nDATA=2024b\n").unwrap();
         let loaded = load_path(&zip_path, Window::default()).unwrap();
         assert_eq!(loaded.tzdb.zones().len(), 2);
-        assert_eq!(loaded.release, Some(Release::new("2024b", "update.bash DATA")));
+        assert_eq!(loaded.releases, [Release::new("2024b", ReleaseSource::GoUpdateBash)]);
         assert!(loaded.problems.is_empty());
     }
 
@@ -634,5 +676,35 @@ mod tests {
     fn versions() {
         assert_eq!(version_from_tzdata_zi("# version 2026f\n# This zic input"), Some("2026f".into()));
         assert_eq!(assignment("OLSON_VERSION = '2024a'", "OLSON_VERSION"), Some("2024a".into()));
+    }
+
+    #[test]
+    fn dir_releases_in_order() {
+        use ReleaseSource::*;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("zoneinfo");
+        fs::create_dir(&tree).unwrap();
+        let write = |path: &Path, text: &str| fs::write(path, text).unwrap();
+        let labels = || detect_dir_releases(&tree).into_iter().map(|r| (r.label, r.source)).collect::<Vec<_>>();
+        let pair = |l: &str, s| (l.to_string(), s);
+        assert_eq!(labels(), []);
+
+        write(&tree.join("tzdata.zi"), "# version unknown-dirty\n");
+        write(&dir.path().join("__init__.py"), "IANA_VERSION = \"2024b\"\n");
+        assert_eq!(labels(), [pair("2024b", PythonInit("IANA_VERSION")), pair("unknown-dirty", TzdataZi)]);
+        assert!(!releases_disagree(&detect_dir_releases(&tree)), "unknown names no release");
+
+        write(&tree.join("+VERSION"), "2024b\n");
+        write(&tree.join("tzdata.zi"), "# version 2024b\n");
+        let releases = detect_dir_releases(&tree);
+        assert_eq!(releases[0], Release::new("2024b", VersionFile));
+        assert!(!releases_disagree(&releases));
+
+        // A partial upgrade: the tree's data is newer than its package says.
+        write(&tree.join("tzdata.zi"), "# version 2026f\n");
+        assert!(releases_disagree(&detect_dir_releases(&tree)));
+
+        write(&tree.join("+VERSION"), "unknown\n");
+        assert_eq!(labels()[0], pair("2026f", TzdataZi));
     }
 }
