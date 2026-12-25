@@ -45,15 +45,16 @@ const DEFAULTS: &[&str] = &["localtime", "posixrules"];
 const NOT_ZONES: &[(&str, &str)] =
     &[("concatenated-zoneinfo.dat", "jiff's bundle of every zone, which needs its tzname.rs to read")];
 
-/// Zone files are small; anything bigger is not one.
-pub const MAX_TZIF_LEN: u64 = 1 << 20;
-
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("{0}: {1}")]
     Io(PathBuf, #[source] io::Error),
-    #[error("{0}: {1}")]
-    Format(PathBuf, String),
+    #[error("{0}: zip archive: {1}")]
+    Zip(PathBuf, #[source] zip::result::ZipError),
+    #[error("{0}: tar archive: {1}")]
+    Tar(PathBuf, #[source] io::Error),
+    #[error("{0}: not a directory, TZif file, zip or tar archive")]
+    UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
     Empty(PathBuf),
     #[error("{path}: JDK tzdb.dat (tzdb {versions}) is not supported yet")]
@@ -71,17 +72,23 @@ fn split_zone_path(components: &[String]) -> (String, String) {
     (components[..i].join("/"), components[i..].join("/"))
 }
 
+/// A file's TZif bytes, or why it could not be read.
+pub type Contents = Result<Vec<u8>, EntryError>;
+
+/// A file's path components and contents.
+pub type ArchiveEntry = (Vec<String>, Contents);
+
 /// TZif entries that share a zoneinfo root.
 #[derive(Debug, Default)]
 pub struct Group {
     /// The root's path components joined with `/`; empty for an archive's top level.
     pub root: String,
-    /// Zone name and TZif bytes.
-    pub entries: Vec<(String, Vec<u8>)>,
+    /// Zone name and contents.
+    pub entries: Vec<(String, Contents)>,
 }
 
-/// Group TZif entries, given by path components, by zoneinfo root.
-pub fn group_entries(entries: impl IntoIterator<Item = (Vec<String>, Vec<u8>)>) -> Vec<Group> {
+/// Group entries, given by path components, by zoneinfo root.
+pub fn group_entries(entries: impl IntoIterator<Item = ArchiveEntry>) -> Vec<Group> {
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for (components, bytes) in entries {
         let (root, name) = split_zone_path(&components);
@@ -104,13 +111,17 @@ impl Release {
     }
 }
 
-/// Why an entry that starts like TZif was not read as a zone or default.
+/// Why an entry was not read as a zone or default.
 #[derive(Debug, Error)]
 pub enum EntryError {
     #[error(transparent)]
     Tzif(#[from] TzifError),
     #[error("skipped: {0}")]
     NotAZone(&'static str),
+    #[error("unreadable: {0}")]
+    Io(#[from] io::Error),
+    #[error("unreadable: {0}")]
+    Zip(#[from] zip::result::ZipError),
 }
 
 /// An entry that could not be read as a zone or default.
@@ -120,32 +131,34 @@ pub struct Problem {
     pub error: EntryError,
 }
 
-/// Parse the TZif entries of a zoneinfo tree, by zone name, and expand them into an
-/// instance: [`DEFAULTS`] as defaults, the rest as zones. Entries that can't be read are
-/// returned as problems.
-pub fn tzdb_from_entries(entries: &[(String, Vec<u8>)], window: Window) -> (TzdbInstance, Vec<Problem>) {
+/// Parse the entries of a zoneinfo tree, by zone name, and expand them into an instance:
+/// [`DEFAULTS`] as defaults, the rest as zones. Entries that can't be read are returned
+/// as problems.
+pub fn tzdb_from_entries(
+    entries: impl IntoIterator<Item = (String, Contents)>,
+    window: Window,
+) -> (TzdbInstance, Vec<Problem>) {
     let mut tzdb = TzdbInstance::new(window);
     let mut problems = Vec::new();
-    for (name, bytes) in entries {
-        let file_name = name.rsplit('/').next().unwrap_or(name);
+    for (name, contents) in entries {
+        let file_name = name.rsplit('/').next().unwrap_or(&name);
         if let Some(&(_, why)) = NOT_ZONES.iter().find(|(n, _)| *n == file_name) {
-            problems.push(Problem { name: name.clone(), error: EntryError::NotAZone(why) });
+            problems.push(Problem { name, error: EntryError::NotAZone(why) });
             continue;
         }
-        match tzif::parse_raw(bytes) {
-            Ok(raw) if DEFAULTS.contains(&name.as_str()) => tzdb.insert_default(name.clone(), &raw),
-            Ok(raw) => tzdb.insert(name.clone(), &raw),
-            Err(error) => problems.push(Problem { name: name.clone(), error: error.into() }),
+        match contents.and_then(|bytes| Ok(tzif::parse_raw(&bytes)?)) {
+            Ok(raw) if DEFAULTS.contains(&name.as_str()) => tzdb.insert_default(name, &raw),
+            Ok(raw) => tzdb.insert(name, &raw),
+            Err(error) => problems.push(Problem { name, error }),
         }
     }
     (tzdb, problems)
 }
 
-/// Read a file if it starts with the TZif magic and is small enough to be one.
-pub fn read_if_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// Read a file if it starts with the TZif magic.
+pub fn try_read_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut f = File::open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_TZIF_LEN || meta.len() < 44 {
+    if !f.metadata()?.is_file() {
         return Ok(None);
     }
     let mut magic = [0u8; 4];
@@ -159,27 +172,41 @@ pub fn read_if_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Load a zoneinfo tree rooted at `dir`. Zone names are paths relative to `dir`. The
 /// `posix/` and `right/` subtrees some distributions ship are separate copies and are
-/// skipped.
+/// skipped. Files and directories that can't be read are problems, not errors: only an
+/// unreadable `dir` is.
 pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
+    let name_of = |path: &Path| {
+        let rel = path.strip_prefix(dir).unwrap_or(path);
+        rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
+    };
     let mut entries = Vec::new();
     let walker = walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name();
     let walker = walker.into_iter().filter_entry(|e| {
         !(e.depth() == 1 && e.file_type().is_dir() && matches!(e.file_name().to_str(), Some("posix" | "right")))
     });
     for entry in walker {
-        let entry = entry.map_err(|e| LoadError::Io(dir.to_path_buf(), e.into()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.depth() == 0 => return Err(LoadError::Io(dir.to_path_buf(), e.into())),
+            Err(e) => {
+                let name = e.path().map(name_of).unwrap_or_default();
+                entries.push((name, Err(io::Error::from(e).into())));
+                continue;
+            }
+        };
         if entry.file_type().is_dir() {
             continue;
         }
-        let Ok(Some(bytes)) = read_if_tzif(entry.path()) else { continue };
-        let rel = entry.path().strip_prefix(dir).unwrap();
-        let name = rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/");
-        entries.push((name, bytes));
+        match try_read_tzif(entry.path()) {
+            Ok(Some(bytes)) => entries.push((name_of(entry.path()), Ok(bytes))),
+            Ok(None) => {}
+            Err(e) => entries.push((name_of(entry.path()), Err(e.into()))),
+        }
     }
     if entries.is_empty() {
         return Err(LoadError::Empty(dir.to_path_buf()));
     }
-    let (tzdb, problems) = tzdb_from_entries(&entries, window);
+    let (tzdb, problems) = tzdb_from_entries(entries, window);
     Ok(Loaded {
         tzdb,
         description: format!("zoneinfo directory {}", dir.display()),
@@ -188,24 +215,29 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
     })
 }
 
-/// A TZif file's path components and bytes.
-pub type ArchiveEntry = (Vec<String>, Vec<u8>);
-
-/// TZif entries of a zip archive, as path components.
-pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
-    let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+/// TZif entries of a zip archive, as path components. Entries that can't be read are
+/// returned with their errors.
+pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes))?;
     let mut out = Vec::new();
     for i in 0..zip.len() {
-        let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-        if !f.is_file() || f.size() > MAX_TZIF_LEN {
-            continue;
+        let name = match zip.name_for_index(i) {
+            Some(Ok(name)) => name.into_owned(),
+            _ => format!("entry {i}"),
+        };
+        let mut data = Vec::new();
+        let read = zip.by_index(i).and_then(|mut f| {
+            if !f.is_file() {
+                return Ok(false);
+            }
+            f.read_to_end(&mut data)?;
+            Ok(true)
+        });
+        match read {
+            Ok(true) if tzif::is_tzif(&data) => out.push((split_archive_path(&name), Ok(data))),
+            Ok(_) => {}
+            Err(e) => out.push((split_archive_path(&name), Err(e.into()))),
         }
-        let mut data = Vec::with_capacity(f.size() as usize);
-        if f.read_to_end(&mut data).is_err() || !tzif::is_tzif(&data) {
-            continue;
-        }
-        let Ok(name) = f.name() else { continue };
-        out.push((split_archive_path(&name), data));
     }
     Ok(out)
 }
@@ -213,15 +245,15 @@ pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
 /// TZif entries of a tar archive, gzipped or not, as path components. Hard and symbolic
 /// links to TZif entries (zoneinfo tarballs use them for aliases) are followed within the
 /// archive.
-pub fn tar_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
+pub fn tar_entries(bytes: &[u8]) -> io::Result<Vec<ArchiveEntry>> {
     let reader: Box<dyn Read + '_> =
         if bytes.starts_with(&[0x1f, 0x8b]) { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(bytes) };
     let mut archive = tar::Archive::new(reader);
     let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
     let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        let path = split_archive_path(&entry.path().map_err(|e| e.to_string())?.to_string_lossy());
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = split_archive_path(&entry.path()?.to_string_lossy());
         let ty = entry.header().entry_type();
         if ty.is_hard_link() || ty.is_symlink() {
             let Ok(Some(target)) = entry.link_name() else { continue };
@@ -244,11 +276,11 @@ pub fn tar_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
             links.push((path, target));
             continue;
         }
-        if !ty.is_file() || entry.size() > MAX_TZIF_LEN {
+        if !ty.is_file() {
             continue;
         }
         let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        entry.read_to_end(&mut data)?;
         if tzif::is_tzif(&data) {
             files.insert(path, data);
         }
@@ -268,7 +300,7 @@ pub fn tar_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
             break;
         }
     }
-    Ok(files.into_iter().collect())
+    Ok(files.into_iter().map(|(path, data)| (path, Ok(data))).collect())
 }
 
 fn split_archive_path(p: &str) -> Vec<String> {
@@ -325,21 +357,21 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         return Err(jdk_error(path));
     }
     let (kind, entries) = if is_zip(&bytes) {
-        ("zip", zip_entries(&bytes))
+        ("zip", zip_entries(&bytes).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
     } else if is_tar(&bytes) {
-        ("tar", tar_entries(&bytes))
+        ("tar", tar_entries(&bytes).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
     } else {
-        return Err(LoadError::Format(path.to_path_buf(), "not a directory, TZif file, zip or tar archive".into()));
+        return Err(LoadError::UnknownFormat(path.to_path_buf()));
     };
-    let entries = entries.map_err(|e| LoadError::Format(path.to_path_buf(), e))?;
     let groups = group_entries(entries);
     let n_groups = groups.len();
     let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
-    let (tzdb, problems) = tzdb_from_entries(&group.entries, window);
+    let root = group.root;
+    let (tzdb, problems) = tzdb_from_entries(group.entries, window);
     let release = if kind == "zip" { detect_zip_version(path) } else { None };
     let mut description = format!("{kind} archive {}", path.display());
-    if !group.root.is_empty() {
-        description.push_str(&format!(", tree {}/", group.root));
+    if !root.is_empty() {
+        description.push_str(&format!(", tree {root}/"));
     }
     if n_groups > 1 {
         description.push_str(&format!(" (largest of {n_groups} trees)"));
@@ -456,11 +488,11 @@ mod tests {
     fn groups_by_root() {
         let t = utc_tzif();
         let groups = group_entries(vec![
-            (comps("a/zoneinfo/UTC"), t.clone()),
-            (comps("a/zoneinfo/Etc/UTC"), t.clone()),
-            (comps("a/zoneinfo/localtime"), t.clone()),
-            (comps("a/zoneinfo/New_York.dpkg-old"), t.clone()),
-            (comps("b/tz/Europe/Paris"), t.clone()),
+            (comps("a/zoneinfo/UTC"), Ok(t.clone())),
+            (comps("a/zoneinfo/Etc/UTC"), Ok(t.clone())),
+            (comps("a/zoneinfo/localtime"), Ok(t.clone())),
+            (comps("a/zoneinfo/New_York.dpkg-old"), Ok(t.clone())),
+            (comps("b/tz/Europe/Paris"), Ok(t.clone())),
         ]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].root, "a/zoneinfo");
@@ -500,6 +532,66 @@ mod tests {
         assert!(loaded.problems.is_empty());
     }
 
+    /// What can't be read is reported, not skipped.
+    #[test]
+    fn load_dir_reports_what_it_cannot_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("UTC"), utc_tzif()).unwrap();
+        fs::write(root.join("Short"), b"TZif").unwrap();
+        symlink(root.join("Nowhere"), root.join("Gone")).unwrap();
+        fs::create_dir(root.join("Locked")).unwrap();
+        fs::write(root.join("Locked/Zone"), utc_tzif()).unwrap();
+        fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_out = fs::read_dir(root.join("Locked")).is_err(); // not when running as root
+        let loaded = load_dir(root, Window::default());
+        fs::set_permissions(root.join("Locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let loaded = loaded.unwrap();
+        assert_eq!(
+            loaded.tzdb.zones().keys().collect::<Vec<_>>(),
+            ["UTC"].into_iter().chain((!locked_out).then_some("Locked/Zone")).collect::<Vec<_>>()
+        );
+        let problems: Vec<_> = loaded.problems.iter().map(|p| (p.name.as_str(), &p.error)).collect();
+        assert!(matches!(problems[0], ("Gone", EntryError::Io(_))), "{problems:?}");
+        if locked_out {
+            assert!(matches!(problems[1], ("Locked", EntryError::Io(_))), "{problems:?}");
+        }
+        assert!(matches!(problems.last().unwrap(), ("Short", EntryError::Tzif(TzifError::Truncated))), "{problems:?}");
+        assert_eq!(problems.len(), 2 + locked_out as usize);
+    }
+
+    #[test]
+    fn zip_entry_that_cannot_be_read() {
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in ["UTC", "Etc/UTC"] {
+            w.start_file(name, stored).unwrap();
+            io::Write::write_all(&mut w, &utc_tzif()).unwrap();
+        }
+        let mut bytes = w.finish().unwrap().into_inner();
+        // Corrupt the second entry's data, so its checksum fails.
+        let second = bytes.windows(4).enumerate().filter(|(_, w)| w == b"TZif").nth(2).unwrap().0;
+        bytes[second + 30] ^= 1;
+        let entries = zip_entries(&bytes).unwrap();
+        assert!(entries[0].1.is_ok());
+        assert_eq!(entries[1].0, ["Etc", "UTC"]);
+        assert!(matches!(entries[1].1, Err(EntryError::Zip(_))), "{:?}", entries[1].1);
+    }
+
+    #[test]
+    fn load_path_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            load_path(&path, Window::default())
+        };
+        assert!(matches!(load("text", b"hello"), Err(LoadError::UnknownFormat(_))));
+        assert!(matches!(load("a.zip", b"PK\x03\x04garbage"), Err(LoadError::Zip(..))));
+        assert!(matches!(load("a.tgz", &[0x1f, 0x8b, 0, 0, 0]), Err(LoadError::Tar(..))));
+    }
+
     #[test]
     fn tar_links() {
         let mut b = tar::Builder::new(Vec::new());
@@ -526,12 +618,12 @@ mod tests {
     #[test]
     fn defaults_and_skipped_files() {
         let t = utc_tzif();
-        let entries: Vec<(String, Vec<u8>)> =
+        let entries: Vec<(String, Contents)> =
             ["UTC", "localtime", "posixrules", "Etc/localtime", "New_York.dpkg-old", "concatenated-zoneinfo.dat"]
                 .into_iter()
-                .map(|n| (n.to_string(), t.clone()))
+                .map(|n| (n.to_string(), Ok(t.clone())))
                 .collect();
-        let (tzdb, problems) = tzdb_from_entries(&entries, Window::default());
+        let (tzdb, problems) = tzdb_from_entries(entries, Window::default());
         assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["Etc/localtime", "New_York.dpkg-old", "UTC"]);
         assert_eq!(tzdb.defaults().keys().collect::<Vec<_>>(), ["localtime", "posixrules"]);
         assert_eq!(problems.len(), 1);
