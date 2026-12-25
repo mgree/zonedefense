@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{Class, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, known, render};
+use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, known, render};
 use tzdata_formats::source::{LoadError, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance, Window};
@@ -102,15 +102,15 @@ enum FailOn {
 }
 
 impl FailOn {
-    fn threshold(self) -> Option<Class> {
+    fn threshold(self) -> Option<DifferenceSeverity> {
         match self {
             FailOn::Never => None,
-            FailOn::Current => Some(Class::Current),
-            FailOn::Future => Some(Class::Limit2038),
-            FailOn::Actionable => Some(Class::Renamed),
-            FailOn::Recent => Some(Class::Recent),
-            FailOn::Past => Some(Class::Past),
-            FailOn::Any => Some(Class::Metadata),
+            FailOn::Current => Some(DifferenceSeverity::Current),
+            FailOn::Future => Some(DifferenceSeverity::Limit2038),
+            FailOn::Actionable => Some(DifferenceSeverity::Renamed),
+            FailOn::Recent => Some(DifferenceSeverity::Recent),
+            FailOn::Past => Some(DifferenceSeverity::Past),
+            FailOn::Any => Some(DifferenceSeverity::Metadata),
         }
     }
 }
@@ -162,7 +162,7 @@ struct Finding<'a> {
     copy: &'a str,
     is_reference: bool,
     partial: Option<Coverage>,
-    counts: Vec<(Class, usize)>,
+    counts: Vec<(DifferenceSeverity, usize)>,
     /// Differences in zones in use (every zone with --all-zones).
     reported: Vec<ZoneDiff>,
     #[serde(skip)]
@@ -231,7 +231,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             .map_err(|_| Error::ClockBeforeEpoch)
             .map(|d| Timestamp::from_unix_secs(d.as_secs() as i64))?,
     };
-    let opts = Options { now, recent_secs: cli.recent_years * 365 * 86_400 };
+    let opts = Options::new(now, cli.recent_years);
 
     // Keep the extraction directory alive until the scan is done.
     let mut _tmp = None;
@@ -321,7 +321,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             compare_tzdbs(ds, r, &opts, None)
         };
         if partial {
-            diff.diffs.retain(|d| !(d.class == Class::Missing && d.only_in == Some(Side::Right)));
+            diff.diffs.retain(|d| !(d.severity == DifferenceSeverity::Missing && d.only_in == Some(Side::Right)));
         }
         let mut reported: Vec<ZoneDiff> =
             diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
@@ -334,7 +334,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
                 let alias = known::aliases(zone).into_iter().find(|a| ds.zones().contains_key(*a));
                 let missing = ZoneDiff {
                     name: zone.clone(),
-                    class: Class::Missing,
+                    severity: DifferenceSeverity::Missing,
                     only_in: None,
                     counterpart: None,
                     note: Some(match alias {
@@ -359,10 +359,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         if cli.strict_partial && coverage.as_ref().is_some_and(|c| !c.lacks_in_use.is_empty()) {
             failed = true;
         }
-        diff.diffs.sort_by(|x, y| (x.class, &x.name).cmp(&(y.class, &y.name)));
-        reported.sort_by(|x, y| (x.class, &x.name).cmp(&(y.class, &y.name)));
-        let counts = Class::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect();
-        if threshold.is_some_and(|t| reported.iter().any(|d| d.class <= t)) {
+        diff.diffs.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
+        reported.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
+        let counts = DifferenceSeverity::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect();
+        if threshold.is_some_and(|t| reported.iter().any(|d| d.severity <= t)) {
             failed = true;
         }
         findings.push(Finding { copy: &copy.location, is_reference, partial: coverage, counts, reported, diff });
@@ -482,12 +482,12 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         return out;
     }
     out.push_str("\nFindings:\n");
-    let through = if cli.all { Class::Metadata } else { Class::Recent };
+    let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
     for f in &r.findings {
         if f.is_reference {
-            let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::class_counts(&f.diff));
+            let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::severity_counts(&f.diff));
         } else {
-            let _ = writeln!(out, "\n{} vs reference: {}", f.copy, render::class_counts(&f.diff));
+            let _ = writeln!(out, "\n{} vs reference: {}", f.copy, render::severity_counts(&f.diff));
         }
         if let Some(c) = &f.partial {
             let _ = write!(out, "  partial copy: {} of the reference's {} zones", c.zones, c.reference_zones);
@@ -518,15 +518,23 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         }
         if !cli.all_zones {
             let others: Vec<&ZoneDiff> = f.diff.diffs.iter().filter(|d| !is_in_use(d, in_use)).collect();
-            let mut parts: Vec<String> = [Class::Current, Class::Future, Class::Limit2038, Class::Renamed]
-                .iter()
-                .filter_map(|&c| match others.iter().filter(|d| d.class == c).count() {
-                    0 => None,
-                    n => Some(format!("{n} {}", c.label())),
-                })
-                .collect();
+            let mut parts: Vec<String> = [
+                DifferenceSeverity::Current,
+                DifferenceSeverity::Future,
+                DifferenceSeverity::Limit2038,
+                DifferenceSeverity::Renamed,
+            ]
+            .iter()
+            .filter_map(|&c| match others.iter().filter(|d| d.severity == c).count() {
+                0 => None,
+                n => Some(format!("{n} {c}")),
+            })
+            .collect();
             for (side, label) in [(Side::Left, "only in this copy"), (Side::Right, "only in reference")] {
-                let n = others.iter().filter(|d| d.class == Class::Missing && d.only_in == Some(side)).count();
+                let n = others
+                    .iter()
+                    .filter(|d| d.severity == DifferenceSeverity::Missing && d.only_in == Some(side))
+                    .count();
                 if n > 0 {
                     parts.push(format!("{n} {label}"));
                 }

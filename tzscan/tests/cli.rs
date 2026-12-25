@@ -98,7 +98,7 @@ fn check(code: i32, r: &Value) {
             .as_array()
             .unwrap()
             .iter()
-            .map(|d| (d["name"].as_str().unwrap().to_string(), d["class"].as_str().unwrap().to_string()))
+            .map(|d| (d["name"].as_str().unwrap().to_string(), d["severity"].as_str().unwrap().to_string()))
             .collect()
     };
     let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
