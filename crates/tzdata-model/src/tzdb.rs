@@ -5,16 +5,17 @@ use crate::zone::{RawZone, Window, Zone};
 
 /// One instance of the tz database, as found in one place (a zoneinfo directory, Go's
 /// `zoneinfo.zip`, a Python package): every zone it holds, by name, expanded over one
-/// window.
+/// window, and its defaults.
 #[derive(Clone, Debug)]
 pub struct TzdbInstance {
     window: Window,
     zones: BTreeMap<String, Zone>,
+    defaults: BTreeMap<String, Zone>,
 }
 
 impl TzdbInstance {
     pub fn new(window: Window) -> TzdbInstance {
-        TzdbInstance { window, zones: BTreeMap::new() }
+        TzdbInstance { window, zones: BTreeMap::new(), defaults: BTreeMap::new() }
     }
 
     /// The window every zone is expanded over.
@@ -33,7 +34,18 @@ impl TzdbInstance {
         self.zones.insert(name.into(), raw.expand(self.window));
     }
 
-    /// A hash over the window and every zone's name and content hash.
+    /// Files that hold zone data but are not zones, by name: `localtime` (the default
+    /// zone) and `posixrules` (the rules for a TZ string that gives none).
+    pub fn defaults(&self) -> &BTreeMap<String, Zone> {
+        &self.defaults
+    }
+
+    /// Like [`insert`](Self::insert), for a default.
+    pub fn insert_default(&mut self, name: impl Into<String>, raw: &RawZone) {
+        self.defaults.insert(name.into(), raw.expand(self.window));
+    }
+
+    /// A hash over the window and every zone's and default's name and content hash.
     pub fn fingerprint(&self) -> ContentHash {
         ContentHash::of(self)
     }
@@ -54,10 +66,12 @@ impl TzdbInstance {
 impl Canonical for TzdbInstance {
     fn encode(&self, e: &mut Encoder) {
         self.window.encode(e);
-        e.u64(self.zones.len() as u64);
-        for (name, zone) in &self.zones {
-            e.str(name);
-            e.hash(&zone.content_hash());
+        for map in [&self.zones, &self.defaults] {
+            e.u64(map.len() as u64);
+            for (name, zone) in map {
+                e.str(name);
+                e.hash(&zone.content_hash());
+            }
         }
     }
 }
@@ -98,6 +112,18 @@ mod tests {
         assert_ne!(base, tzdb(&[("A", fixed(0, "AAA")), ("C", fixed(3600, "BBB"))]), "a name");
         assert_ne!(base, tzdb(&[("A", fixed(0, "AAA")), ("B", fixed(7200, "BBB"))]), "a zone's content");
         assert_ne!(base, tzdb(&[("A", fixed(0, "AAA"))]), "a zone dropped");
+        let with_default = |name: &str| {
+            let mut t = TzdbInstance::new(w);
+            t.insert("A", &fixed(0, "AAA"));
+            t.insert_default(name, &fixed(0, "AAA"));
+            t.fingerprint()
+        };
+        assert_ne!(with_default("localtime"), tzdb(&[("A", fixed(0, "AAA"))]), "a default");
+        assert_ne!(
+            with_default("localtime"),
+            tzdb(&[("A", fixed(0, "AAA")), ("localtime", fixed(0, "AAA"))]),
+            "zone or default"
+        );
         assert_ne!(base, TzdbInstance::new(Window::years(2000, 2011)).fingerprint(), "the window");
     }
 
@@ -108,6 +134,7 @@ mod tests {
             tzdb.insert(name, &fixed(-18000, "EST"));
         }
         tzdb.insert("Europe/London", &fixed(0, "GMT"));
+        tzdb.insert_default("localtime", &fixed(-18000, "EST"));
         let hash = tzdb.zones()["EST5EDT"].content_hash();
         let expected = ["America/New_York", "US/Eastern", "Etc/Another", "Etc/Example", "EST5EDT", "Zulu"];
         assert_eq!(tzdb.zones_matching(hash), expected);
