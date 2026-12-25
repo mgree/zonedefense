@@ -4,6 +4,7 @@ description = "Compare two copies of time zone data and classify the differences
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 tzdata-model.workspace = true
