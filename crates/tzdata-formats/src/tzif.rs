@@ -665,10 +665,9 @@ mod tests {
     }
 
     #[test]
-    fn system_new_york_if_present() {
-        let Ok(bytes) = std::fs::read("/usr/share/zoneinfo/America/New_York") else {
-            return;
-        };
+    fn real_new_york() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/debian-2026f/America/New_York");
+        let bytes = std::fs::read(path).unwrap();
         let z = parse_raw(&bytes).unwrap().expand(Window::default());
         let at = |s| z.at(parse_time(s).unwrap()).abbr.clone();
         assert_eq!(at("2024-03-10T06:59:59Z"), "EST");

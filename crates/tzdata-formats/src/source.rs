@@ -509,10 +509,11 @@ mod tests {
         assert_eq!(split("UTC"), pair("", "UTC"));
     }
 
-    /// Every directory in a zone or link name of the system's tz source is in [`AREAS`].
+    /// Every directory in a zone or link name of the tz source is in [`AREAS`].
     #[test]
     fn areas_cover_the_tz_source() {
-        let Ok(source) = fs::read_to_string("/usr/share/zoneinfo/tzdata.zi") else { return };
+        let zi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/debian-2026f/tzdata.zi");
+        let source = fs::read_to_string(zi).unwrap();
         let mut missing = std::collections::BTreeSet::new();
         for line in source.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();

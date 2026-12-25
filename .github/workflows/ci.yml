@@ -16,3 +16,13 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # The checks against other readers, run live: glibc (zdump, zic), CPython's zoneinfo
+  # and the JDK. They fail rather than skip when a reader is missing.
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y tzdata libc-bin python3 openjdk-21-jdk-headless
+      - run: cargo test -- --ignored

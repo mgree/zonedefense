@@ -6,9 +6,14 @@
 //! 12 hours, so it can miss a state that lasts less; real data has none in our window.
 //!
 //! Hand-built files probe cases where readers disagree. There glibc and `zoneinfo` are
-//! asked directly, through Python, at every instant where any reading changes. For each
-//! case the test states which readers we follow and checks that the others still
-//! disagree, so a change in any reader shows up here.
+//! asked, through Python, at every instant where any reading changes. For each case the
+//! test states which readers we follow and checks that the others still disagree, so a
+//! change in any reader shows up here.
+//!
+//! jiff is a library, so it is always asked directly. glibc's and `zoneinfo`'s answers
+//! are recorded in `testdata/answers/`, so the tests need neither installed. The live
+//! checks, ignored by default, ask the installed readers and fail if one is missing;
+//! with `UPDATE_ANSWERS=1` they record the answers again. See `testdata/README.md`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -92,12 +97,12 @@ fn jiff(bytes: &[u8], window: Window) -> Result<Reading, String> {
     Ok(Reading::new(initial, raw))
 }
 
-/// glibc's reading, from `zdump -i`; `None` if `zdump` isn't installed.
-fn zdump(path: &Path, window: Window) -> Option<Reading> {
+/// glibc's reading, from `zdump -i`.
+fn zdump(path: &Path, window: Window) -> Reading {
     // `-t lo,hi` lists transitions in `[lo, hi)` after the state just before `lo`; ours
     // fold a transition at the window's start into the initial state.
     let range = format!("{},{}", window.start.unix_secs() + 1, window.end.unix_secs());
-    let out = Command::new("zdump").args(["-i", "-t", &range]).arg(path).output().ok()?;
+    let out = Command::new("zdump").args(["-i", "-t", &range]).arg(path).output().expect("zdump is not installed");
     assert!(out.status.success(), "zdump {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8(out.stdout).unwrap();
     let mut lines = text.lines().filter(|l| !l.is_empty() && !l.starts_with("TZ="));
@@ -120,9 +125,9 @@ fn zdump(path: &Path, window: Window) -> Option<Reading> {
             + hms.get(2).unwrap_or(&0);
         (Some(Timestamp::from_unix_secs(local - utoff as i64)), state)
     };
-    let (none, initial) = parse(lines.next()?);
+    let (none, initial) = parse(lines.next().expect("zdump printed nothing"));
     assert!(none.is_none(), "zdump's first line should be the initial state");
-    Some(Reading::new(initial, lines.map(parse).map(|(t, s)| (t.unwrap(), s))))
+    Reading::new(initial, lines.map(parse).map(|(t, s)| (t.unwrap(), s)))
 }
 
 /// `-05`, `+0530` or `+055328` in seconds.
@@ -133,9 +138,8 @@ fn zdump_offset(s: &str) -> i32 {
     sign * (n(0..2) * 3600 + n(2..4) * 60 + n(4..6))
 }
 
-/// glibc's and CPython `zoneinfo`'s readings at the given instants, through Python;
-/// `None` if `python3` (3.9+) isn't installed.
-fn python_readers(path: &Path, instants: &[Timestamp]) -> Option<(Vec<State>, Vec<State>)> {
+/// glibc's and CPython `zoneinfo`'s states at the given instants, through Python 3.9+.
+fn python_readers(path: &Path, instants: &[Timestamp]) -> (Vec<State>, Vec<State>) {
     const SCRIPT: &str = "
 import datetime as dt, os, sys, time, zoneinfo
 z = zoneinfo.ZoneInfo.from_file(open(sys.argv[1], 'rb'))
@@ -153,7 +157,7 @@ for line in sys.stdin:
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .ok()?;
+        .expect("python3 is not installed");
     let input: String = instants.iter().map(|t| format!("{}\n", t.unix_secs())).collect();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
@@ -164,14 +168,14 @@ for line in sys.stdin:
         glibc.push((f[0].parse().unwrap(), f[1] == "1", f[2].to_string()));
         zoneinfo.push((f[3].parse().unwrap(), f[4] == "1", f[5].to_string()));
     }
-    Some((glibc, zoneinfo))
+    (glibc, zoneinfo)
 }
 
-/// Every TZif file under `root`, skipping leap-second (`right/`) files: how other
-/// readers treat leap seconds is untested.
+/// Every TZif file under `root`, skipping leap-second (`right/`) files, which only we
+/// and glibc read as leap-second data; see [`right_files_match_posix_files`].
 fn tzif_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(root).follow_links(true) {
+    for entry in walkdir::WalkDir::new(root).follow_links(true).sort_by_file_name() {
         let entry = entry.unwrap();
         let path = entry.path();
         if entry.file_type().is_file()
@@ -184,97 +188,177 @@ fn tzif_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The window real files are compared over.
+fn real_files() -> Window {
+    Window::years(1800, 2100)
+}
+
 /// Compares our reading of every file with `reader`'s, on several threads; returns how
 /// many were compared.
-fn check_files(
-    files: &[PathBuf],
-    reader: &str,
-    read: impl Fn(&Path, &[u8], Window) -> Option<Reading> + Sync,
-) -> usize {
-    let window = Window::years(1800, 2100);
+fn check_files(files: &[PathBuf], reader: &str, read: impl Fn(&Path, &[u8]) -> Reading + Sync) -> usize {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let results: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
+    let failures: Vec<String> = std::thread::scope(|scope| {
         let handles: Vec<_> = files
             .chunks(files.len().div_ceil(threads).max(1))
             .map(|chunk| {
                 let read = &read;
                 scope.spawn(move || {
-                    let (mut compared, mut failures) = (0, Vec::new());
+                    let mut failures = Vec::new();
                     for path in chunk {
                         let bytes = std::fs::read(path).unwrap();
-                        let Some(theirs) = read(path, &bytes, window) else { continue };
-                        compared += 1;
-                        if let Some(d) = ours(&bytes, window).difference(&theirs) {
+                        if let Some(d) = ours(&bytes, real_files()).difference(&read(path, &bytes)) {
                             failures.push(format!("{}: ours vs {reader}: {d}", path.display()));
                         }
                     }
-                    (compared, failures)
+                    failures
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
     });
-    let compared = results.iter().map(|(n, _)| n).sum::<usize>();
-    let failures: Vec<String> = results.into_iter().flat_map(|(_, f)| f).collect();
-    assert!(failures.is_empty(), "{} of {compared} files disagree:\n{}", failures.len(), failures.join("\n"));
-    compared
+    assert!(failures.is_empty(), "{} of {} files disagree:\n{}", failures.len(), files.len(), failures.join("\n"));
+    files.len()
 }
 
 fn testdata() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
 }
 
-/// The system's zoneinfo, if there is one: hundreds more real files.
-fn system_files() -> Vec<PathBuf> {
-    let root = Path::new("/usr/share/zoneinfo");
-    if root.is_dir() { tzif_files(root) } else { Vec::new() }
+/// Whether the live checks should record their answers instead of comparing.
+fn updating() -> bool {
+    std::env::var_os("UPDATE_ANSWERS").is_some()
+}
+
+/// One line of a recorded answer: an instant (`-` for a reading's initial state) and a
+/// state, tab-separated.
+fn answer_line(t: Option<Timestamp>, (utoff, is_dst, abbr): &State) -> String {
+    let t = t.map_or("-".to_string(), |t| t.unix_secs().to_string());
+    format!("{t}\t{utoff}\t{}\t{abbr}\n", *is_dst as u8)
+}
+
+fn parse_answer(text: &str) -> Vec<(Option<Timestamp>, State)> {
+    text.lines()
+        .map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            let t = (f[0] != "-").then(|| Timestamp::from_unix_secs(f[0].parse().unwrap()));
+            (t, (f[1].parse().unwrap(), f[2] == "1", f[3].to_string()))
+        })
+        .collect()
+}
+
+fn read_answer(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}; record it with UPDATE_ANSWERS=1 cargo test -- --ignored", path.display()))
+}
+
+fn write_answer(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// Where glibc's recorded reading of a test data file is kept.
+fn zdump_answer(file: &Path) -> PathBuf {
+    let rel = file.strip_prefix(testdata()).unwrap();
+    testdata().join("answers/zdump").join(rel).with_extension("txt")
+}
+
+fn reading_to_answer(r: &Reading) -> String {
+    let mut text = answer_line(None, &r.initial);
+    r.transitions.iter().for_each(|(t, s)| text += &answer_line(Some(*t), s));
+    text
+}
+
+fn reading_from_answer(text: &str) -> Reading {
+    let mut lines = parse_answer(text).into_iter();
+    let (none, initial) = lines.next().expect("an empty answer");
+    assert!(none.is_none(), "an answer starts with the initial state");
+    Reading { initial, transitions: lines.map(|(t, s)| (t.unwrap(), s)).collect() }
 }
 
 #[test]
-fn real_files_match_jiff() {
-    assert_eq!(check_files(&tzif_files(&testdata()), "jiff", |_, b, w| Some(jiff(b, w).unwrap())), 19);
-    let n = check_files(&system_files(), "jiff", |_, b, w| Some(jiff(b, w).unwrap()));
-    eprintln!("compared {n} system files with jiff");
+fn test_data_matches_jiff() {
+    assert_eq!(check_files(&tzif_files(&testdata()), "jiff", |_, b| jiff(b, real_files()).unwrap()), 24);
 }
 
 #[test]
-fn real_files_match_glibc() {
-    let n = check_files(&tzif_files(&testdata()), "zdump", |p, _, w| zdump(p, w));
-    let m = check_files(&system_files(), "zdump", |p, _, w| zdump(p, w));
-    eprintln!("compared {n} test data files and {m} system files with zdump");
+fn test_data_matches_recorded_glibc() {
+    let n = check_files(&tzif_files(&testdata()), "glibc (recorded)", |p, _| {
+        reading_from_answer(&read_answer(&zdump_answer(p)))
+    });
+    assert_eq!(n, 24);
 }
 
-/// zic's leap-second ("right") files, built from the system's tz source, expand exactly
-/// like its POSIX ones: we undo the leap-second corrections. Skipped without zic or the
-/// source files.
-#[test]
-fn right_files_match_posix_files() {
-    let zoneinfo = Path::new("/usr/share/zoneinfo");
-    let (source, leapseconds) = (zoneinfo.join("tzdata.zi"), zoneinfo.join("leapseconds"));
-    let Some(zic) = ["/usr/sbin/zic", "/usr/bin/zic"].into_iter().map(Path::new).find(|p| p.exists()) else {
-        return;
-    };
-    if !source.exists() || !leapseconds.exists() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (posix, leaps) = (dir.path().join("posix"), dir.path().join("leaps"));
-    let zic_ok = |args: &[&Path]| Command::new(zic).args(args).status().unwrap().success();
-    assert!(zic_ok(&[Path::new("-d"), &posix, &source]));
-    assert!(zic_ok(&[Path::new("-L"), &leapseconds, Path::new("-d"), &leaps, &source]));
-    let window = Window::years(1800, 2100);
-    let files = tzif_files(&leaps);
+/// zic's leap-second ("right") files expand exactly like its POSIX ones: we undo the
+/// leap-second corrections. jiff ignores leap seconds, so only glibc reads them as we do.
+fn check_right_files(posix: &Path, right: &Path) -> usize {
+    let files = tzif_files(posix);
     let differ: Vec<_> = files
         .iter()
         .filter(|f| {
-            let with_leaps = std::fs::read(f).unwrap();
-            let without = std::fs::read(posix.join(f.strip_prefix(&leaps).unwrap())).unwrap();
+            let without = std::fs::read(f).unwrap();
+            let with_leaps = std::fs::read(right.join(f.strip_prefix(posix).unwrap())).unwrap();
             assert!(!Tzif::parse(&with_leaps).unwrap().leaps().is_empty(), "{}", f.display());
-            parse_raw(&with_leaps).unwrap().expand(window) != parse_raw(&without).unwrap().expand(window)
+            parse_raw(&with_leaps).unwrap().expand(real_files()) != parse_raw(&without).unwrap().expand(real_files())
         })
         .collect();
     assert!(differ.is_empty(), "{} of {} files differ: {differ:?}", differ.len(), files.len());
-    eprintln!("compared {} leap-second files with their POSIX counterparts", files.len());
+    files.len()
+}
+
+#[test]
+fn right_files_match_posix_files() {
+    let zic = testdata().join("zic-2026f");
+    assert_eq!(check_right_files(&zic.join("posix"), &zic.join("right")), 5);
+}
+
+/// The system's zoneinfo: hundreds more real files.
+fn system_files() -> Vec<PathBuf> {
+    let files = tzif_files(Path::new("/usr/share/zoneinfo"));
+    assert!(!files.is_empty(), "no TZif files in /usr/share/zoneinfo");
+    files
+}
+
+#[test]
+#[ignore = "live: needs /usr/share/zoneinfo"]
+fn live_system_files_match_jiff() {
+    let n = check_files(&system_files(), "jiff", |_, b| jiff(b, real_files()).unwrap());
+    eprintln!("compared {n} system files with jiff");
+}
+
+/// Test data and system files against the installed glibc; with `UPDATE_ANSWERS`, also
+/// records glibc's answers for the test data. (A recorded answer that passes
+/// [`test_data_matches_recorded_glibc`] equals the live one whenever this passes.)
+#[test]
+#[ignore = "live: needs zdump and /usr/share/zoneinfo"]
+fn live_files_match_glibc() {
+    if updating() {
+        for file in tzif_files(&testdata()) {
+            write_answer(&zdump_answer(&file), &reading_to_answer(&zdump(&file, real_files())));
+        }
+    }
+    let n = check_files(&tzif_files(&testdata()), "zdump", |p, _| zdump(p, real_files()));
+    let m = check_files(&system_files(), "zdump", |p, _| zdump(p, real_files()));
+    eprintln!("compared {n} test data files and {m} system files with zdump");
+}
+
+/// Every leap-second file the installed zic builds from the system's tz source.
+#[test]
+#[ignore = "live: needs zic, /usr/share/zoneinfo/tzdata.zi and leapseconds"]
+fn live_zic_right_files_match_posix_files() {
+    let zoneinfo = Path::new("/usr/share/zoneinfo");
+    let (source, leapseconds) = (zoneinfo.join("tzdata.zi"), zoneinfo.join("leapseconds"));
+    let zic = ["/usr/sbin/zic", "/usr/bin/zic"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.exists())
+        .expect("zic is not installed");
+    let dir = tempfile::tempdir().unwrap();
+    let (posix, right) = (dir.path().join("posix"), dir.path().join("right"));
+    let zic_ok = |args: &[&Path]| Command::new(zic).args(args).status().unwrap().success();
+    assert!(zic_ok(&[Path::new("-d"), &posix, &source]));
+    assert!(zic_ok(&[Path::new("-L"), &leapseconds, Path::new("-d"), &right, &source]));
+    let n = check_right_files(&posix, &right);
+    eprintln!("compared {n} leap-second files with their POSIX counterparts");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -375,55 +459,98 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-#[test]
-fn edge_cases_match_the_readers_we_follow() {
+/// A file name for a case.
+fn slug(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    s.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// Where a case's recorded answer from `reader` is kept.
+fn case_answer(case: &Case, reader: &str) -> PathBuf {
+    testdata().join("answers/edge-cases").join(format!("{}.{reader}.txt", slug(case.name)))
+}
+
+/// The instants to ask glibc and `zoneinfo` about: the window's start, every instant
+/// where our or jiff's reading changes or the file has a transition, the seconds either
+/// side, and midway between.
+fn instants(case: &Case, ours: &Reading, jiff: &Result<Reading, String>) -> Vec<Timestamp> {
+    let mut changes: Vec<Timestamp> = ours.transitions.iter().map(|(t, _)| *t).collect();
+    changes.extend(jiff.iter().flat_map(|j| j.transitions.iter().map(|(t, _)| *t)));
+    changes.extend(case.tzif.transitions().iter().map(|&(t, _)| Timestamp::from_unix_secs(t)));
+    let mut instants = vec![case.window.start];
+    instants.extend(changes.iter().flat_map(|&t| [t - 1, t, t + 1]));
+    instants.retain(|i| *i >= case.window.start && *i < case.window.end);
+    instants.sort();
+    instants.dedup();
+    let mids: Vec<Timestamp> = instants.windows(2).map(|w| w[0] + (w[1] - w[0]) / 2).collect();
+    instants.extend(mids);
+    instants.sort();
+    instants.dedup();
+    instants
+}
+
+/// States at instants.
+type Samples = Vec<(Timestamp, State)>;
+
+/// Checks every case against jiff and against the glibc and `zoneinfo` states `ask`
+/// gives for the case's file, written to the given path, at the given instants.
+fn check_edge_cases(mut ask: impl FnMut(&Case, &Path, &[Timestamp]) -> (Samples, Samples)) {
     let dir = tempfile::tempdir().unwrap();
     let mut report = Vec::new();
     for case in cases() {
-        let path = dir.path().join(case.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+        let path = dir.path().join(slug(case.name));
         let bytes = case.tzif.to_bytes();
         std::fs::write(&path, &bytes).unwrap();
         let ours = ours(&bytes, case.window);
-        let mut check = |reader: Reader, difference: Option<String>| {
-            let agrees = case.agree.contains(&reader);
-            match (agrees, difference) {
+        let jiff = jiff(&bytes, case.window);
+        let (glibc, zoneinfo) = ask(&case, &path, &instants(&case, &ours, &jiff));
+        let first_difference = |samples: &Samples| {
+            samples
+                .iter()
+                .find(|(t, s)| ours.at(*t) != s)
+                .map(|(t, s)| format!("at {t}: ours {:?}, theirs {s:?}", ours.at(*t)))
+        };
+        for (reader, difference) in [
+            (Reader::Jiff, jiff.as_ref().map_or_else(|e| Some(e.clone()), |j| ours.difference(j))),
+            (Reader::Glibc, first_difference(&glibc)),
+            (Reader::Zoneinfo, first_difference(&zoneinfo)),
+        ] {
+            match (case.agree.contains(&reader), difference) {
                 (true, Some(d)) => report.push(format!("{}: we should match {reader:?}: {d}", case.name)),
                 (false, None) => report.push(format!("{}: {reader:?} now agrees with us; update the case", case.name)),
                 _ => {}
             }
-        };
-
-        let jiff = jiff(&bytes, case.window);
-        check(Reader::Jiff, jiff.as_ref().map_or_else(|e| Some(e.clone()), |j| ours.difference(j)));
-
-        // Every instant where any reading changes or the file has a transition, the
-        // seconds either side, and midway between.
-        let mut changes: Vec<Timestamp> = ours.transitions.iter().map(|(t, _)| *t).collect();
-        changes.extend(jiff.iter().flat_map(|j| j.transitions.iter().map(|(t, _)| *t)));
-        changes.extend(case.tzif.transitions().iter().map(|&(t, _)| Timestamp::from_unix_secs(t)));
-        let mut instants = vec![case.window.start];
-        instants.extend(changes.iter().flat_map(|&t| [t - 1, t, t + 1]));
-        instants.retain(|i| *i >= case.window.start && *i < case.window.end);
-        instants.sort();
-        instants.dedup();
-        let mids: Vec<Timestamp> = instants.windows(2).map(|w| w[0] + (w[1] - w[0]) / 2).collect();
-        instants.extend(mids);
-        instants.sort();
-        instants.dedup();
-        let first_difference = |states: &[State]| {
-            instants
-                .iter()
-                .zip(states)
-                .find(|(i, s)| ours.at(**i) != *s)
-                .map(|(i, s)| format!("at {i}: ours {:?}, theirs {s:?}", ours.at(*i)))
-        };
-        match python_readers(&path, &instants) {
-            Some((glibc, zoneinfo)) => {
-                check(Reader::Glibc, first_difference(&glibc));
-                check(Reader::Zoneinfo, first_difference(&zoneinfo));
-            }
-            None => eprintln!("python3 not found; skipping glibc and zoneinfo"),
         }
     }
     assert!(report.is_empty(), "\n{}", report.join("\n"));
+}
+
+#[test]
+fn edge_cases_match_the_readers_we_follow() {
+    check_edge_cases(|case, _, _| {
+        let recorded = |reader| {
+            let answer = parse_answer(&read_answer(&case_answer(case, reader)));
+            answer.into_iter().map(|(t, s)| (t.expect("an instant"), s)).collect()
+        };
+        (recorded("glibc"), recorded("zoneinfo"))
+    });
+}
+
+/// The edge cases against the installed glibc and `zoneinfo`, through Python; with
+/// `UPDATE_ANSWERS`, records their answers.
+#[test]
+#[ignore = "live: needs python3"]
+fn live_edge_cases_match_python() {
+    check_edge_cases(|case, path, instants| {
+        let (glibc, zoneinfo) = python_readers(path, instants);
+        let samples = |states: Vec<State>| -> Samples { instants.iter().copied().zip(states).collect() };
+        let (glibc, zoneinfo) = (samples(glibc), samples(zoneinfo));
+        if updating() {
+            for (reader, samples) in [("glibc", &glibc), ("zoneinfo", &zoneinfo)] {
+                let text: String = samples.iter().map(|(t, s)| answer_line(Some(*t), s)).collect();
+                write_answer(&case_answer(case, reader), &text);
+            }
+        }
+        (glibc, zoneinfo)
+    });
 }
