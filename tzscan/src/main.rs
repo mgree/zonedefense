@@ -485,9 +485,9 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
     for f in &r.findings {
         if f.is_reference {
-            let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::severity_counts(&f.diff));
+            let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::SeverityCounts(&f.diff));
         } else {
-            let _ = writeln!(out, "\n{} vs reference: {}", f.copy, render::severity_counts(&f.diff));
+            let _ = writeln!(out, "\n{} vs reference: {}", f.copy, render::SeverityCounts(&f.diff));
         }
         if let Some(c) = &f.partial {
             let _ = write!(out, "  partial copy: {} of the reference's {} zones", c.zones, c.reference_zones);
@@ -515,7 +515,9 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 let _ = writeln!(out, "  zones in use:");
             }
             let sides = render::Sides { left: "this copy", right: "reference" };
-            let _ = write!(out, "{}", render::zone_diffs(&shown, sides, through, cli.max_intervals));
+            let zones =
+                render::ZoneDiffs { diff: &shown, sides, detail_through: through, max_intervals: cli.max_intervals };
+            let _ = write!(out, "{zones}");
         }
         if !cli.all_zones {
             let others: Vec<&ZoneDiff> = f.diff.diffs.iter().filter(|d| !is_in_use(d, in_use)).collect();
