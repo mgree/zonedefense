@@ -55,6 +55,7 @@ In priority order. Tick items off in the commit that does them.
 - [ ] Let `--fail-on` take a list of severities as well as a preset: the default order doesn't suit everyone (historical analysis cares more about `recent` than `future`).
 - [ ] Decide whether a copy whose contents can't be read (such as a stale JDK) should ever fail the run.
 - [ ] Report TZif files that readers disagree about: a footer inconsistent with the last transition, a rule with no transitions, zero-based (`n`) or day-365 rule dates. See the cases in `tzdata-formats/tests/readers.rs`.
+- [ ] Decide whether differing defaults (`localtime`, `posixrules`) should count toward `--fail-on`, and report them in tzscan too.
 - [ ] When `/etc/localtime` is a regular file and its content matches several zones, report all of them.
 
 ## 4. More kinds of data
