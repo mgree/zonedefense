@@ -107,7 +107,7 @@ impl FailOn {
             FailOn::Never => None,
             FailOn::Current => Some(DifferenceSeverity::Current),
             FailOn::Future => Some(DifferenceSeverity::Limit2038),
-            FailOn::Actionable => Some(DifferenceSeverity::Renamed),
+            FailOn::Actionable => Some(DifferenceSeverity::Alias),
             FailOn::Recent => Some(DifferenceSeverity::Recent),
             FailOn::Past => Some(DifferenceSeverity::Past),
             FailOn::Any => Some(DifferenceSeverity::Metadata),
@@ -385,10 +385,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
-/// A zone counts as in use under its own name or a name it was renamed from or to.
+/// A zone counts as in use under its own name or an alias the other copy has.
 fn is_in_use(d: &ZoneDiff, in_use: &[String]) -> bool {
     let counterpart = match &d.presence {
-        Presence::Renamed { counterpart, .. } => Some(counterpart),
+        Presence::Aliased { counterpart, .. } => Some(counterpart),
         _ => None,
     };
     in_use.iter().any(|u| *u == d.name || counterpart == Some(u))
@@ -522,7 +522,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 DifferenceSeverity::Current,
                 DifferenceSeverity::Future,
                 DifferenceSeverity::Limit2038,
-                DifferenceSeverity::Renamed,
+                DifferenceSeverity::Alias,
             ]
             .iter()
             .filter_map(|&c| match others.iter().filter(|d| d.severity == c).count() {

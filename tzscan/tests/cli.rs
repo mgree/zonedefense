@@ -106,7 +106,7 @@ fn check(code: i32, r: &Value) {
     assert_eq!(findings.len(), 3, "{r:#}");
 
     let pytz = finding("/opt/app/lib/python3.12/site-packages/pytz/zoneinfo");
-    assert_eq!(reported(pytz), pairs(&[("America/Winnipeg", "current"), ("Europe/Kiev", "renamed")]));
+    assert_eq!(reported(pytz), pairs(&[("America/Winnipeg", "current"), ("Europe/Kiev", "alias")]));
 
     // The Go copy is a byte-for-byte subset: no differences, but its coverage is reported.
     let go = finding("/usr/local/go/lib/time/zoneinfo.zip");
