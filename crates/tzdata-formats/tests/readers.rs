@@ -244,6 +244,39 @@ fn real_files_match_glibc() {
     eprintln!("compared {n} test data files and {m} system files with zdump");
 }
 
+/// zic's leap-second ("right") files, built from the system's tz source, expand exactly
+/// like its POSIX ones: we undo the leap-second corrections. Skipped without zic or the
+/// source files.
+#[test]
+fn right_files_match_posix_files() {
+    let zoneinfo = Path::new("/usr/share/zoneinfo");
+    let (source, leapseconds) = (zoneinfo.join("tzdata.zi"), zoneinfo.join("leapseconds"));
+    let Some(zic) = ["/usr/sbin/zic", "/usr/bin/zic"].into_iter().map(Path::new).find(|p| p.exists()) else {
+        return;
+    };
+    if !source.exists() || !leapseconds.exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (posix, leaps) = (dir.path().join("posix"), dir.path().join("leaps"));
+    let zic_ok = |args: &[&Path]| Command::new(zic).args(args).status().unwrap().success();
+    assert!(zic_ok(&[Path::new("-d"), &posix, &source]));
+    assert!(zic_ok(&[Path::new("-L"), &leapseconds, Path::new("-d"), &leaps, &source]));
+    let window = Window::years(1800, 2100);
+    let files = tzif_files(&leaps);
+    let differ: Vec<_> = files
+        .iter()
+        .filter(|f| {
+            let with_leaps = std::fs::read(f).unwrap();
+            let without = std::fs::read(posix.join(f.strip_prefix(&leaps).unwrap())).unwrap();
+            assert!(!Tzif::parse(&with_leaps).unwrap().leaps().is_empty(), "{}", f.display());
+            parse_raw(&with_leaps).unwrap().expand(window) != parse_raw(&without).unwrap().expand(window)
+        })
+        .collect();
+    assert!(differ.is_empty(), "{} of {} files differ: {differ:?}", differ.len(), files.len());
+    eprintln!("compared {} leap-second files with their POSIX counterparts", files.len());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Reader {
     Jiff,

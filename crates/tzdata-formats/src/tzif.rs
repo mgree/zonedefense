@@ -340,9 +340,20 @@ impl Tzif {
         out
     }
 
+    /// Write a header and data block whose times take `tsize` bytes: 4 for the version 1
+    /// block, 8 for the 64-bit one. The 4-byte block keeps only the times that fit, and
+    /// when it drops earlier transitions it starts with one at the earliest 32-bit time,
+    /// so the type in effect from then on is still right.
     fn write_block(&self, out: &mut Vec<u8>, tsize: usize) {
         let fits = |t: i64| tsize == 8 || i32::try_from(t).is_ok();
-        let transitions: Vec<_> = self.transitions.iter().filter(|(t, _)| fits(*t)).collect();
+        let mut transitions: Vec<(i64, u8)> = self.transitions.iter().copied().filter(|&(t, _)| fits(t)).collect();
+        let earliest = i32::MIN as i64;
+        let dropped = self.transitions.iter().rev().find(|&&(t, _)| !fits(t) && t < earliest);
+        if let Some(&(_, ty)) = dropped
+            && transitions.first().is_none_or(|&(t, _)| t != earliest)
+        {
+            transitions.insert(0, (earliest, ty));
+        }
         let leaps: Vec<_> = self.leaps.iter().filter(|(t, _)| fits(*t)).collect();
         let (chars, abbr_idx) = abbr_table(&self.types);
         let time = |out: &mut Vec<u8>, t: i64| {
@@ -358,10 +369,10 @@ impl Tzif {
         for n in [0, 0, leaps.len(), transitions.len(), self.types.len(), chars.len()] {
             out.extend_from_slice(&(n as u32).to_be_bytes());
         }
-        for &&(t, _) in &transitions {
+        for &(t, _) in &transitions {
             time(out, t);
         }
-        out.extend(transitions.iter().map(|&&(_, ty)| ty));
+        out.extend(transitions.iter().map(|&(_, ty)| ty));
         for (t, &idx) in self.types.iter().zip(&abbr_idx) {
             out.extend_from_slice(&t.utoff.to_be_bytes());
             out.push(t.is_dst as u8);
@@ -423,6 +434,21 @@ mod tests {
         assert_eq!(bytes.windows(4).filter(|w| w == b"TZif").count(), 1);
         assert!(parse_raw(&bytes).unwrap().limited_2038);
         assert!(!parse_raw(&sample(Version::V2).to_bytes()).unwrap().limited_2038);
+    }
+
+    /// A version 1 reader of a version 2+ file sees the right type from 1901 on, though
+    /// the earlier transitions don't fit in 32 bits.
+    #[test]
+    fn version_1_block_starts_with_the_type_in_effect() {
+        let bytes = sample(Version::V2).to_bytes();
+        let (_, h1) = Header::read(&bytes).unwrap();
+        let mut v1 = bytes[..HEADER_LEN + h1.block_len(4)].to_vec();
+        v1[4] = 0;
+        let earliest = i32::MIN as i64;
+        assert_eq!(Tzif::parse(&v1).unwrap().transitions(), [(earliest, 1), (1_710_054_000, 2), (1_730_613_600, 1)]);
+        // Nothing is added when nothing is dropped.
+        let v1_only = sample(Version::V1);
+        assert_eq!(Tzif::parse(&v1_only.to_bytes()).unwrap(), v1_only);
     }
 
     /// The 64-bit block is the one read, even when the version 1 block says otherwise.
