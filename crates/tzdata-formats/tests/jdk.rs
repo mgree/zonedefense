@@ -46,7 +46,8 @@ fn live_headers_match_the_jdk() {
     let program = dir.path().join("Tz.java");
     std::fs::write(&program, PROGRAM).unwrap();
     let committed = std::fs::read(testdata().join("jdk-25/tzdb.dat")).unwrap();
-    let mut checked = 0;
+    let updating = std::env::var_os("UPDATE_ANSWERS").is_some();
+    let (mut checked, mut recorded) = (0, false);
     for jvm in std::fs::read_dir("/usr/lib/jvm").expect("no JDKs under /usr/lib/jvm") {
         let home = jvm.unwrap().path();
         let (java, tzdb) = (home.join("bin/java"), home.join("lib/tzdb.dat"));
@@ -58,13 +59,20 @@ fn live_headers_match_the_jdk() {
         assert!(out.status.success(), "{}: {}", java.display(), String::from_utf8_lossy(&out.stderr));
         let theirs = String::from_utf8(out.stdout).unwrap();
         assert_eq!(header_answer(&tzdb), theirs, "{}", tzdb.display());
-        if std::env::var_os("UPDATE_ANSWERS").is_some() && std::fs::read(&tzdb).unwrap() == committed {
+        if updating && std::fs::read(&tzdb).unwrap() == committed {
             let answer = testdata().join("answers/jdk/jdk-25.txt");
             std::fs::create_dir_all(answer.parent().unwrap()).unwrap();
             std::fs::write(answer, &theirs).unwrap();
+            recorded = true;
         }
         checked += 1;
     }
     assert!(checked > 0, "no JDKs under /usr/lib/jvm");
+    // The answer describes the committed file, so only a JDK with that file can give it.
+    // Fail rather than print: cargo hides a passing test's output.
+    assert!(
+        !updating || recorded,
+        "checked {checked} JDKs, but none has testdata/jdk-25/tzdb.dat, so its recorded answer was left as is"
+    );
     eprintln!("checked {checked} JDKs' tzdb.dat headers");
 }
