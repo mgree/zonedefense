@@ -1,6 +1,7 @@
 //! tzscan: find every copy of time zone data on a system, fingerprint each, and report
 //! where copies disagree, zones in use first.
 
+mod icu;
 mod image;
 mod inuse;
 mod scan;
