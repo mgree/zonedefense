@@ -123,3 +123,17 @@ fn limit_2038() {
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(severity_of(&report, "America/New_York"), "limit-2038");
 }
+
+/// Defaults are compared and shown apart from zones, and don't fail the run.
+#[test]
+fn defaults_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, zone) in [("old", "America/New_York"), ("new", "America/Nuuk")] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        std::fs::copy(testdata("debian-2026f").join(zone), dir.path().join(sub).join("localtime")).unwrap();
+    }
+    let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+    let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Defaults:\n  current     localtime\n"), "{out}");
+}
