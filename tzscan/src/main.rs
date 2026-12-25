@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, known, render};
+use tzdata_compare::{DifferenceSeverity, Options, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance, Window};
@@ -316,12 +316,19 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         let partial = ds.zones().len() * 2 < r.zones().len();
         copies.last_mut().unwrap().partial = partial;
         let mut diff = if is_reference || fp == reference_fp {
-            TzdbDiff { window, now, compared: ds.zones().len(), identical: ds.zones().len(), diffs: Vec::new() }
+            TzdbDiff {
+                window,
+                now,
+                compared: ds.zones().len(),
+                identical: ds.zones().len(),
+                diffs: Vec::new(),
+                defaults: Vec::new(),
+            }
         } else {
             compare_tzdbs(ds, r, &opts, None)
         };
         if partial {
-            diff.diffs.retain(|d| !(d.severity == DifferenceSeverity::Missing && d.only_in == Some(Side::Right)));
+            diff.diffs.retain(|d| !matches!(d.presence, Presence::OnlyIn { side: Side::Right, .. }));
         }
         let mut reported: Vec<ZoneDiff> =
             diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
@@ -331,18 +338,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
                 if reported.iter().any(|d| d.name == *zone) {
                     continue;
                 }
-                let alias = known::aliases(zone).into_iter().find(|a| ds.zones().contains_key(*a));
-                let missing = ZoneDiff {
-                    name: zone.clone(),
-                    severity: DifferenceSeverity::Missing,
-                    only_in: None,
-                    counterpart: None,
-                    note: Some(match alias {
-                        Some(a) => format!("in use, but not in this copy, which has it as {a}"),
-                        None => "in use, but not in this copy".into(),
-                    }),
-                    divergences: Vec::new(),
-                };
+                let missing = ZoneDiff::neither(zone, ds, r);
                 diff.diffs.push(missing.clone());
                 reported.push(missing);
             }
@@ -391,7 +387,11 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 
 /// A zone counts as in use under its own name or a name it was renamed from or to.
 fn is_in_use(d: &ZoneDiff, in_use: &[String]) -> bool {
-    in_use.iter().any(|u| *u == d.name || d.counterpart.as_deref() == Some(u))
+    let counterpart = match &d.presence {
+        Presence::Renamed { counterpart, .. } => Some(counterpart),
+        _ => None,
+    };
+    in_use.iter().any(|u| *u == d.name || counterpart == Some(u))
 }
 
 /// The scanned system's /usr/share/zoneinfo, else the tree with the most zones (ties
@@ -533,7 +533,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             for (side, label) in [(Side::Left, "only in this copy"), (Side::Right, "only in reference")] {
                 let n = others
                     .iter()
-                    .filter(|d| d.severity == DifferenceSeverity::Missing && d.only_in == Some(side))
+                    .filter(|d| matches!(d.presence, Presence::OnlyIn { side: s, .. } if s == side))
                     .count();
                 if n > 0 {
                     parts.push(format!("{n} {label}"));
