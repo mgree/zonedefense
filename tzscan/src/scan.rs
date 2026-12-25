@@ -221,7 +221,7 @@ fn jdk_copy(path: &Path, location: String) -> TzdataCopy {
     TzdataCopy {
         location,
         kind: CopyKind::Jdk,
-        releases: header.iter().map(|h| Release::new(h.versions.join(","), ReleaseSource::JdkHeader)).collect(),
+        releases: header.iter().map(|h| Release::new(h.releases.join(","), ReleaseSource::JdkHeader)).collect(),
         zone_count: header.as_ref().map_or(0, |h| h.region_ids.len()),
         tzdb: None,
         problems: Vec::new(),
