@@ -8,7 +8,7 @@ use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{Class, Options, TzdbDiff, compare_tzdbs, render};
-use tzdata_formats::source::{LoadError, Loaded, load_path};
+use tzdata_formats::source::{LoadError, Loaded, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, Window};
 
@@ -93,8 +93,13 @@ impl FailOn {
 struct SourceSummary<'a> {
     path: &'a PathBuf,
     description: &'a str,
+    /// The most trusted release label, and where it was found.
     version: Option<&'a str>,
-    version_source: Option<&'a str>,
+    version_source: Option<String>,
+    /// Every release label found: label and where.
+    releases: Vec<(&'a str, String)>,
+    /// Whether the labels name different releases, as after a partial upgrade.
+    releases_disagree: bool,
     zones: usize,
     fingerprint: ContentHash,
     /// Entries that could not be read: name and reason.
@@ -106,8 +111,10 @@ impl<'a> SourceSummary<'a> {
         SourceSummary {
             path,
             description: &l.description,
-            version: l.release.as_ref().map(|r| r.label.as_str()),
-            version_source: l.release.as_ref().map(|r| r.source.as_str()),
+            version: l.releases.first().map(|r| r.label.as_str()),
+            version_source: l.releases.first().map(|r| r.source.to_string()),
+            releases: l.releases.iter().map(|r| (r.label.as_str(), r.source.to_string())).collect(),
+            releases_disagree: releases_disagree(&l.releases),
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
             problems: l.problems.iter().map(|p| (p.name.as_str(), p.error.to_string())).collect(),
@@ -115,7 +122,7 @@ impl<'a> SourceSummary<'a> {
     }
 
     fn line(&self) -> String {
-        let version = match (self.version, self.version_source) {
+        let version = match (self.version, &self.version_source) {
             (Some(v), Some(s)) => format!("tzdata {v} (from {s})"),
             (Some(v), None) => format!("tzdata {v}"),
             _ => "no release label".into(),
@@ -205,6 +212,10 @@ fn text(r: &Report, cli: &Cli) -> String {
     out.push_str(&format!("right: {}\n", r.right.line()));
     out.push_str(&format!("window {} to {}, now {}\n", r.window_start, r.window_end, r.now));
     for (side, s) in [("left", &r.left), ("right", &r.right)] {
+        if s.releases_disagree {
+            let labels: Vec<String> = s.releases.iter().map(|(l, src)| format!("{l} ({src})")).collect();
+            out.push_str(&format!("warning: {side} release labels disagree: {}\n", labels.join(", ")));
+        }
         for (name, err) in &s.problems {
             out.push_str(&format!("warning: {side} {name}: {err}\n"));
         }

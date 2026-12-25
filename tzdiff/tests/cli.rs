@@ -61,6 +61,38 @@ fn identical_and_errors() {
     assert_eq!(tzdiff(&["/nonexistent", d.to_str().unwrap()]).0, 2);
 }
 
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A copy whose `+VERSION` and `tzdata.zi` name different releases, as after a partial
+/// upgrade, gets a warning.
+#[test]
+fn release_labels_disagree() {
+    let dir = tempfile::tempdir().unwrap();
+    let mixed = dir.path().join("zoneinfo");
+    copy_dir(&testdata("debian-2026f"), &mixed);
+    std::fs::write(mixed.join("+VERSION"), "2024a\n").unwrap();
+    let (mixed, clean) = (mixed.to_str().unwrap(), testdata("debian-2026f"));
+    let (_, out) = tzdiff(&[mixed, clean.to_str().unwrap()]);
+    assert!(out.contains("warning: left release labels disagree: 2024a (+VERSION), 2026f (tzdata.zi)"), "{out}");
+    assert!(!out.contains("warning: right"), "{out}");
+    let (_, out) = tzdiff(&["--format", "json", mixed, clean.to_str().unwrap()]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["left"]["version"], "2024a");
+    assert_eq!(report["left"]["releases_disagree"], true);
+    assert_eq!(report["right"]["releases_disagree"], false);
+}
+
 /// A 32-bit-only copy of a DST zone diverges from a full one in 2038.
 #[test]
 fn limit_2038() {
