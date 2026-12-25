@@ -35,7 +35,7 @@ fn pytz_2023c_vs_debian_2026f() {
     let report: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(report["right"]["version"], "2026f");
     assert_eq!(severity_of(&report, "America/Winnipeg"), "current");
-    assert_eq!(severity_of(&report, "Europe/Kiev"), "renamed");
+    assert_eq!(severity_of(&report, "Europe/Kiev"), "alias");
     assert_eq!(severity_of(&report, "America/Nuuk"), "metadata");
     assert_eq!(report["result"]["identical"], 7);
 }
