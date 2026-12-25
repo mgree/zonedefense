@@ -50,9 +50,9 @@ tzscan --reference ./iana-2026f/    # compare every copy with a known-good build
 - Version 1 (32-bit) files are marked as limited to 2038.
 - Release labels come from `+VERSION`, `tzdata.zi`, pytz `OLSON_VERSION`, Python `tzdata` `IANA_VERSION` and Go `update.bash`. A copy whose labels disagree (a partial upgrade) gets a warning.
 
-Difference classes, most severe first:
+Difference severities, most severe first:
 
-| Class | Meaning |
+| Severity | Meaning |
 |---|---|
 | `current` | different UTC offsets now |
 | `future` | different offsets later: a rule change one copy lacks |
