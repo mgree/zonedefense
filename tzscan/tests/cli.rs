@@ -75,6 +75,8 @@ fn check(code: i32, r: &Value) {
 
     let copies = r["copies"].as_array().unwrap();
     let copy = |loc: &str| copies.iter().find(|c| c["location"] == loc).unwrap_or_else(|| panic!("no {loc}: {r:#}"));
+    // /etc/localtime is a default, not a copy of its own.
+    assert!(copies.iter().all(|c| c["location"] != "/etc"), "{r:#}");
     let go = copy("/usr/local/go/lib/time/zoneinfo.zip");
     assert_eq!(go["version"], "2026f");
     assert_eq!(go["matches_reference"], false);
