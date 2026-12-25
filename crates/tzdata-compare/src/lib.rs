@@ -6,8 +6,8 @@ pub mod render;
 use std::fmt;
 
 use serde::Serialize;
-use tzdata_model::civil::{civil_from_days, days_from_civil, days_in_month};
-use tzdata_model::{LocalTimeType, Timestamp, TzdbInstance, Window, Y2038, Zone};
+use tzdata_model::civil::{civil_from_days, days_from_civil, days_in_month, year_start};
+use tzdata_model::{LocalTimeType, Timestamp, TzdbInstance, Window, Zone};
 
 /// How a difference between two copies of a zone matters, most severe first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -108,10 +108,6 @@ pub struct Divergence {
 }
 
 impl Divergence {
-    pub fn offset_differs(&self) -> bool {
-        self.left.utoff != self.right.utoff
-    }
-
     /// `2027-03-14T05:00:00Z to 2027-11-07T04:00:00Z: UTC-02:00 -02 (DST) vs UTC-03:00 -03`;
     /// an interval running to `window`'s end says so.
     pub fn display(&self, window: Window) -> DivergenceDisplay<'_> {
@@ -157,11 +153,18 @@ pub struct ZoneDiff {
     pub divergences: Vec<Divergence>,
 }
 
-/// Intervals where two zones disagree, classified.
+/// The intervals where two zones disagree, in time order, each with its severity.
+///
+/// Each interval runs between consecutive transitions of either zone. As zones are
+/// normalized, every transition changes one side's type, so two intervals that touch
+/// never disagree the same way: there is nothing to merge.
+///
+/// Panics if the zones were expanded over different windows: the differences outside the
+/// shared part would go unreported.
 pub fn divergences(a: &Zone, b: &Zone, opts: &Options) -> Vec<Divergence> {
-    let w = a.window().intersect(b.window());
-    let mut times: Vec<Timestamp> =
-        a.transitions().iter().chain(b.transitions()).map(|t| t.at).filter(|&t| t > w.start && t < w.end).collect();
+    assert_eq!(a.window(), b.window(), "comparing zones expanded over different windows");
+    let w = a.window();
+    let mut times: Vec<Timestamp> = a.transitions().iter().chain(b.transitions()).map(|t| t.at).collect();
     times.sort_unstable();
     times.dedup();
     let mut bounds = Vec::with_capacity(times.len() + 2);
@@ -170,49 +173,42 @@ pub fn divergences(a: &Zone, b: &Zone, opts: &Options) -> Vec<Divergence> {
     bounds.push(w.end);
 
     let limited = a.limited_2038() || b.limited_2038();
-    let mut out: Vec<Divergence> = Vec::new();
-    for iv in bounds.windows(2) {
-        let (s, e) = (iv[0], iv[1]);
-        let (la, lb) = (a.at(s), b.at(s));
-        if la == lb {
-            continue;
-        }
-        if let Some(last) = out.last_mut()
-            && last.end == s
-            && last.left == *la
-            && last.right == *lb
-        {
-            last.end = e;
-            continue;
-        }
-        out.push(Divergence {
-            start: s,
-            end: e,
-            left: la.clone(),
-            right: lb.clone(),
-            severity: DifferenceSeverity::Metadata,
-        });
-    }
-    for d in &mut out {
-        d.severity = if !d.offset_differs() {
-            DifferenceSeverity::Metadata
-        } else if d.start <= opts.now && opts.now < d.end {
-            DifferenceSeverity::Current
-        } else if d.start > opts.now {
-            if limited && d.start >= Y2038 - 86_400 {
-                DifferenceSeverity::Limit2038
-            } else {
-                DifferenceSeverity::Future
+    bounds
+        .windows(2)
+        .filter_map(|iv| {
+            let (start, end) = (iv[0], iv[1]);
+            let (left, right) = (a.at(start), b.at(start));
+            if left == right {
+                return None;
             }
-        } else if d.end > opts.recent_since {
-            DifferenceSeverity::Recent
-        } else if d.end > Timestamp::UNIX_EPOCH {
-            DifferenceSeverity::Past
-        } else {
-            DifferenceSeverity::Historical
-        };
-    }
-    out
+            let severity = if left.utoff == right.utoff {
+                DifferenceSeverity::Metadata
+            } else if start <= opts.now && opts.now < end {
+                DifferenceSeverity::Current
+            } else if start > opts.now {
+                if limited && start >= limited_data_end() {
+                    DifferenceSeverity::Limit2038
+                } else {
+                    DifferenceSeverity::Future
+                }
+            } else if end > opts.recent_since {
+                DifferenceSeverity::Recent
+            } else if end > Timestamp::UNIX_EPOCH {
+                DifferenceSeverity::Past
+            } else {
+                DifferenceSeverity::Historical
+            };
+            Some(Divergence { start, end, left: left.clone(), right: right.clone(), severity })
+        })
+        .collect()
+}
+
+/// The earliest a 32-bit-only copy can run out of data: 2038-01-01. Version 1 TZif comes
+/// from zic before 2005, which generated recurring rules "from 1900 through 2037" (its
+/// own comment), so a rule's transitions from January 1, 2038 are missing. Current zic's
+/// 32-bit block runs to [`Y2038`](tzdata_model::Y2038). A difference that starts earlier is a real one.
+fn limited_data_end() -> Timestamp {
+    year_start(2038)
 }
 
 pub fn compare_zones(name: &str, a: &Zone, b: &Zone, opts: &Options) -> Option<ZoneDiff> {
@@ -244,7 +240,10 @@ impl TzdbDiff {
 }
 
 /// Compare every zone of two instances. With `only`, restrict to those zone names.
+///
+/// Panics if the instances were expanded over different windows.
 pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: Option<&[String]>) -> TzdbDiff {
+    assert_eq!(a.window(), b.window(), "comparing instances expanded over different windows");
     let wanted = |n: &str| only.is_none_or(|o| o.iter().any(|w| w == n));
     let mut diffs = Vec::new();
     let (mut compared, mut identical) = (0, 0);
@@ -280,7 +279,7 @@ pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: O
         }
     }
     diffs.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
-    TzdbDiff { window: a.window().intersect(b.window()), now: opts.now, compared, identical, diffs }
+    TzdbDiff { window: a.window(), now: opts.now, compared, identical, diffs }
 }
 
 /// A zone present only on `side`; `other` is the instance that lacks it.
@@ -398,7 +397,7 @@ mod tests {
     fn limit_2038() {
         let full = zone(&[], "EST5EDT,M3.2.0,M11.1.0", false);
         let footer = PosixTz::parse("EST5EDT,M3.2.0,M11.1.0").unwrap();
-        let ts = footer.transitions(t("1959-01-01"), crate::Y2038);
+        let ts = footer.transitions(t("1959-01-01"), tzdata_model::Y2038);
         let limited = RawZone { initial: footer.std().clone(), transitions: ts, footer: None, limited_2038: true }
             .expand(Window::years(1960, 2050));
         let d = compare_zones("X", &limited, &full, &opts()).unwrap();
@@ -434,5 +433,117 @@ mod tests {
         assert_eq!(years_before(t("2024-02-29T06:00:00Z"), 1), t("2023-02-28T06:00:00Z"));
         assert_eq!(years_before(t("2024-02-29"), 4), t("2020-02-29"));
         assert_eq!(years_before(t("1970-01-01"), 1), t("1969-01-01"));
+    }
+
+    /// A 32-bit-only copy can lack transitions from 2038-01-01 on, but not before.
+    #[test]
+    fn limit_2038_starts_with_2038() {
+        let est = || PosixTz::parse("EST5").unwrap().std().clone();
+        let edt = || LocalTimeType { utoff: -4 * 3600, is_dst: true, abbr: "EDT".into() };
+        let w = Window::years(1960, 2050);
+        let limited = RawZone { initial: est(), transitions: vec![], footer: None, limited_2038: true }.expand(w);
+        for (at, severity) in [
+            ("2037-12-31T23:59:59Z", DifferenceSeverity::Future),
+            ("2038-01-01T00:00:00Z", DifferenceSeverity::Limit2038),
+        ] {
+            let full = RawZone { initial: est(), transitions: vec![(t(at), edt())], footer: None, limited_2038: false }
+                .expand(w);
+            assert_eq!(compare_zones("X", &limited, &full, &opts()).unwrap().severity, severity, "{at}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "different windows")]
+    fn different_windows_panic() {
+        let a = raw_zone(&[], "EST5", false).expand(Window::years(1960, 2050));
+        let b = raw_zone(&[], "EST5", false).expand(Window::years(1970, 2050));
+        divergences(&a, &b, &opts());
+    }
+
+    /// Severity at the edges of `now` and of the recent period (2021-12-21 for `opts()`).
+    #[test]
+    fn severity_edges() {
+        let w = Window::years(1960, 2050);
+        let est = || PosixTz::parse("EST5").unwrap().std().clone();
+        let cst = || PosixTz::parse("CST6").unwrap().std().clone();
+        let base = RawZone { initial: est(), transitions: vec![], footer: None, limited_2038: false }.expand(w);
+        // The other copy is on CST over [start, end).
+        let severity = |start: &str, end: &str| {
+            let other = RawZone {
+                initial: est(),
+                transitions: vec![(t(start), cst()), (t(end), est())],
+                footer: None,
+                limited_2038: false,
+            }
+            .expand(w);
+            compare_zones("X", &base, &other, &opts()).unwrap().severity
+        };
+        assert_eq!(severity("2026-01-01", "2026-12-21"), DifferenceSeverity::Recent);
+        assert_eq!(severity("2026-01-01", "2026-12-21T00:00:01Z"), DifferenceSeverity::Current);
+        assert_eq!(severity("2026-12-21", "2027-01-01"), DifferenceSeverity::Current);
+        assert_eq!(severity("2026-12-21T00:00:01Z", "2027-01-01"), DifferenceSeverity::Future);
+        assert_eq!(severity("2020-01-01", "2021-12-21T00:00:01Z"), DifferenceSeverity::Recent);
+        assert_eq!(severity("2020-01-01", "2021-12-21"), DifferenceSeverity::Past);
+        assert_eq!(severity("1965-01-01", "1970-01-01T00:00:01Z"), DifferenceSeverity::Past);
+        assert_eq!(severity("1965-01-01", "1970-01-01"), DifferenceSeverity::Historical);
+    }
+
+    /// xorshift64*: a deterministic generator, no extra dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
+        }
+    }
+
+    /// On random pairs of zones, the divergences are exactly the instants where the zones
+    /// disagree: sorted, disjoint, inside the window, with the types each zone has there.
+    #[test]
+    fn divergences_random() {
+        let w = Window::years(1990, 2000);
+        let span = (w.end - w.start) as u64;
+        // Two types share an offset, so some differences are metadata only.
+        let types: Vec<LocalTimeType> = ["EST5", "CST6", "<-05>5", "<-06>6"]
+            .iter()
+            .map(|s| PosixTz::parse(s).unwrap().std().clone())
+            .chain([LocalTimeType { utoff: -4 * 3600, is_dst: true, abbr: "EDT".into() }])
+            .collect();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let zone = |rng: &mut Rng| {
+            let pick = |rng: &mut Rng| types[rng.below(types.len() as u64) as usize].clone();
+            let n = rng.below(8);
+            // Few distinct instants, so the zones often share transition times.
+            let transitions = (0..n).map(|_| (w.start + (rng.below(16) * span / 16) as i64 + 1, pick(rng))).collect();
+            RawZone { initial: pick(rng), transitions, footer: None, limited_2038: false }.expand(w)
+        };
+        for _ in 0..2000 {
+            let (a, b) = (zone(&mut rng), zone(&mut rng));
+            let divs = divergences(&a, &b, &opts());
+            for d in &divs {
+                assert!(w.start <= d.start && d.start < d.end && d.end <= w.end, "{d:?}");
+                assert_eq!(d.severity == DifferenceSeverity::Metadata, d.left.utoff == d.right.utoff);
+            }
+            for pair in divs.windows(2) {
+                assert!(pair[0].end <= pair[1].start, "{pair:?}");
+                if pair[0].end == pair[1].start {
+                    assert!((&pair[0].left, &pair[0].right) != (&pair[1].left, &pair[1].right), "{pair:?}");
+                }
+            }
+            let mut probes: Vec<Timestamp> = a.transitions().iter().chain(b.transitions()).map(|t| t.at).collect();
+            probes.extend(probes.clone().into_iter().map(|t| t - 1));
+            probes.extend([w.start, w.end - 1]);
+            probes.extend((0..20).map(|_| w.start + rng.below(span) as i64));
+            for p in probes {
+                let (l, r) = (a.at(p), b.at(p));
+                match divs.iter().find(|d| d.start <= p && p < d.end) {
+                    Some(d) => assert_eq!((&d.left, &d.right), (l, r), "at {p}"),
+                    None => assert_eq!(l, r, "at {p}"),
+                }
+            }
+        }
     }
 }
