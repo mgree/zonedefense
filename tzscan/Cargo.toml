@@ -4,6 +4,7 @@ description = "Find every copy of time zone data on a system and report where co
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 tzdata-model.workspace = true
