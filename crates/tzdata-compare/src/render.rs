@@ -2,15 +2,15 @@
 
 use std::fmt::Write;
 
-use crate::{Class, Side, TzdbDiff, ZoneDiff};
+use crate::{DifferenceSeverity, Side, TzdbDiff, ZoneDiff};
 
 /// `2 future, 3 recent`, most severe first; `no differences` if empty.
-pub fn class_counts(diff: &TzdbDiff) -> String {
-    let parts: Vec<String> = Class::ALL
+pub fn severity_counts(diff: &TzdbDiff) -> String {
+    let parts: Vec<String> = DifferenceSeverity::ALL
         .iter()
         .filter_map(|&c| match diff.count(c) {
             0 => None,
-            n => Some(format!("{n} {}", c.label())),
+            n => Some(format!("{n} {c}")),
         })
         .collect();
     if parts.is_empty() { "no differences".into() } else { parts.join(", ") }
@@ -19,7 +19,7 @@ pub fn class_counts(diff: &TzdbDiff) -> String {
 /// One zone's difference: a header line, then up to `max_intervals` divergences.
 /// `left` and `right` name the two copies.
 pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &TzdbDiff, left: &str, right: &str, max_intervals: usize) {
-    let _ = write!(out, "  {:<11} {}", d.class.label(), d.name);
+    let _ = write!(out, "  {:<11} {}", d.severity, d.name);
     let side_name = |s: Side| if s == Side::Left { left } else { right };
     match (d.only_in, &d.counterpart) {
         (Some(side), Some(other)) => {
@@ -35,9 +35,9 @@ pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &TzdbDiff, left: &str, ri
         let _ = write!(out, " ({note})");
     }
     out.push('\n');
-    // Show the divergences that explain the class first.
+    // Show the divergences that explain the severity first.
     let mut divs: Vec<_> = d.divergences.iter().collect();
-    divs.sort_by_key(|v| (v.class, v.start));
+    divs.sort_by_key(|v| (v.severity, v.start));
     for v in divs.iter().take(max_intervals) {
         let _ = writeln!(out, "      {}", v.display(diff.window));
     }
@@ -46,7 +46,7 @@ pub fn zone_diff(out: &mut String, d: &ZoneDiff, diff: &TzdbDiff, left: &str, ri
     }
 }
 
-/// Every zone difference with class at most `detail_through`, then a line counting the
+/// Every zone difference with severity at most `detail_through`, then a line counting the
 /// rest.
 ///
 /// Missing zones without a note are listed compactly, by side: a copy that lacks the
@@ -56,13 +56,13 @@ pub fn zone_diffs(
     diff: &TzdbDiff,
     left: &str,
     right: &str,
-    detail_through: Class,
+    detail_through: DifferenceSeverity,
     max_intervals: usize,
 ) {
-    let compact = |d: &ZoneDiff| d.class == Class::Missing && d.note.is_none() && d.only_in.is_some();
+    let compact = |d: &ZoneDiff| d.severity == DifferenceSeverity::Missing && d.note.is_none() && d.only_in.is_some();
     let mut listed = false;
-    for d in diff.diffs.iter().filter(|d| d.class <= detail_through) {
-        if !listed && d.class > Class::Missing {
+    for d in diff.diffs.iter().filter(|d| d.severity <= detail_through) {
+        if !listed && d.severity > DifferenceSeverity::Missing {
             missing_lists(out, diff, left, right, &compact);
             listed = true;
         }
@@ -70,15 +70,15 @@ pub fn zone_diffs(
             zone_diff(out, d, diff, left, right, max_intervals);
         }
     }
-    if !listed && detail_through >= Class::Missing {
+    if !listed && detail_through >= DifferenceSeverity::Missing {
         missing_lists(out, diff, left, right, &compact);
     }
-    let hidden: Vec<String> = Class::ALL
+    let hidden: Vec<String> = DifferenceSeverity::ALL
         .iter()
         .filter(|&&c| c > detail_through)
         .filter_map(|&c| match diff.count(c) {
             0 => None,
-            n => Some(format!("{n} {}", c.label())),
+            n => Some(format!("{n} {c}")),
         })
         .collect();
     if !hidden.is_empty() {
@@ -94,7 +94,7 @@ fn missing_lists(out: &mut String, diff: &TzdbDiff, left: &str, right: &str, com
         if names.is_empty() {
             continue;
         }
-        let _ = writeln!(out, "  {:<11} only in {name} ({}):", Class::Missing.label(), names.len());
+        let _ = writeln!(out, "  {:<11} only in {name} ({}):", DifferenceSeverity::Missing, names.len());
         let mut line = String::from("     ");
         for n in names {
             if line.len() + n.len() + 1 > 96 {

@@ -6,12 +6,12 @@ pub mod render;
 use std::fmt;
 
 use serde::Serialize;
+use tzdata_model::civil::{civil_from_days, days_from_civil, days_in_month};
 use tzdata_model::{LocalTimeType, Timestamp, TzdbInstance, Window, Y2038, Zone};
 
 /// How a difference between two copies of a zone matters, most severe first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Class {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DifferenceSeverity {
     /// The copies give different UTC offsets right now.
     Current,
     /// The copies will give different UTC offsets in the future: a rule change one of
@@ -34,36 +34,41 @@ pub enum Class {
     Metadata,
 }
 
-impl Class {
-    pub const ALL: [Class; 9] = [
-        Class::Current,
-        Class::Future,
-        Class::Limit2038,
-        Class::Missing,
-        Class::Renamed,
-        Class::Recent,
-        Class::Past,
-        Class::Historical,
-        Class::Metadata,
+impl DifferenceSeverity {
+    pub const ALL: [DifferenceSeverity; 9] = [
+        DifferenceSeverity::Current,
+        DifferenceSeverity::Future,
+        DifferenceSeverity::Limit2038,
+        DifferenceSeverity::Missing,
+        DifferenceSeverity::Renamed,
+        DifferenceSeverity::Recent,
+        DifferenceSeverity::Past,
+        DifferenceSeverity::Historical,
+        DifferenceSeverity::Metadata,
     ];
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Class::Current => "current",
-            Class::Future => "future",
-            Class::Limit2038 => "limit-2038",
-            Class::Missing => "missing",
-            Class::Renamed => "renamed",
-            Class::Recent => "recent",
-            Class::Past => "past",
-            Class::Historical => "historical",
-            Class::Metadata => "metadata",
-        }
+/// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment
+/// (`{:<11}`).
+impl fmt::Display for DifferenceSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            DifferenceSeverity::Current => "current",
+            DifferenceSeverity::Future => "future",
+            DifferenceSeverity::Limit2038 => "limit-2038",
+            DifferenceSeverity::Missing => "missing",
+            DifferenceSeverity::Renamed => "renamed",
+            DifferenceSeverity::Recent => "recent",
+            DifferenceSeverity::Past => "past",
+            DifferenceSeverity::Historical => "historical",
+            DifferenceSeverity::Metadata => "metadata",
+        })
     }
+}
 
-    /// Differences that can still produce wrong local times, or failed lookups.
-    pub fn is_actionable(self) -> bool {
-        self <= Class::Renamed
+impl Serialize for DifferenceSeverity {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 
@@ -71,14 +76,25 @@ impl Class {
 pub struct Options {
     /// The current time; differences are classified relative to it.
     pub now: Timestamp,
-    /// How far back a past difference counts as [`Class::Recent`].
-    pub recent_secs: i64,
+    /// Past differences ending after this count as [`DifferenceSeverity::Recent`].
+    pub recent_since: Timestamp,
 }
 
 impl Options {
-    pub fn new(now: Timestamp) -> Options {
-        Options { now, recent_secs: 5 * 365 * 86_400 }
+    /// Differences in the `recent_years` before `now` count as recent.
+    pub fn new(now: Timestamp, recent_years: i64) -> Options {
+        Options { now, recent_since: years_before(now, recent_years) }
     }
+}
+
+/// The same UTC date and time `years` years before `t`; February 29 becomes February 28
+/// in a common year.
+fn years_before(t: Timestamp, years: i64) -> Timestamp {
+    let midnight = Timestamp::from_days(t.days());
+    let (y, m, d) = civil_from_days(t.days());
+    let y = y - years;
+    let d = d.min(days_in_month(y, m).expect("civil_from_days gives a month from 1 to 12"));
+    Timestamp::from_days(days_from_civil(y, m, d)) + (t - midnight)
 }
 
 /// An interval `[start, end)` over which two copies of a zone disagree.
@@ -88,7 +104,7 @@ pub struct Divergence {
     pub end: Timestamp,
     pub left: LocalTimeType,
     pub right: LocalTimeType,
-    pub class: Class,
+    pub severity: DifferenceSeverity,
 }
 
 impl Divergence {
@@ -132,7 +148,7 @@ pub enum Side {
 #[derive(Clone, Debug, Serialize)]
 pub struct ZoneDiff {
     pub name: String,
-    pub class: Class,
+    pub severity: DifferenceSeverity,
     /// For a zone present in one copy only, which one.
     pub only_in: Option<Side>,
     /// For a renamed zone, the name the other copy uses.
@@ -169,21 +185,31 @@ pub fn divergences(a: &Zone, b: &Zone, opts: &Options) -> Vec<Divergence> {
             last.end = e;
             continue;
         }
-        out.push(Divergence { start: s, end: e, left: la.clone(), right: lb.clone(), class: Class::Metadata });
+        out.push(Divergence {
+            start: s,
+            end: e,
+            left: la.clone(),
+            right: lb.clone(),
+            severity: DifferenceSeverity::Metadata,
+        });
     }
     for d in &mut out {
-        d.class = if !d.offset_differs() {
-            Class::Metadata
+        d.severity = if !d.offset_differs() {
+            DifferenceSeverity::Metadata
         } else if d.start <= opts.now && opts.now < d.end {
-            Class::Current
+            DifferenceSeverity::Current
         } else if d.start > opts.now {
-            if limited && d.start >= Y2038 - 86_400 { Class::Limit2038 } else { Class::Future }
-        } else if d.end > opts.now - opts.recent_secs {
-            Class::Recent
+            if limited && d.start >= Y2038 - 86_400 {
+                DifferenceSeverity::Limit2038
+            } else {
+                DifferenceSeverity::Future
+            }
+        } else if d.end > opts.recent_since {
+            DifferenceSeverity::Recent
         } else if d.end > Timestamp::UNIX_EPOCH {
-            Class::Past
+            DifferenceSeverity::Past
         } else {
-            Class::Historical
+            DifferenceSeverity::Historical
         };
     }
     out
@@ -191,8 +217,8 @@ pub fn divergences(a: &Zone, b: &Zone, opts: &Options) -> Vec<Divergence> {
 
 pub fn compare_zones(name: &str, a: &Zone, b: &Zone, opts: &Options) -> Option<ZoneDiff> {
     let divs = divergences(a, b, opts);
-    let class = divs.iter().map(|d| d.class).min()?;
-    Some(ZoneDiff { name: name.to_string(), class, only_in: None, counterpart: None, note: None, divergences: divs })
+    let severity = divs.iter().map(|d| d.severity).min()?;
+    Some(ZoneDiff { name: name.to_string(), severity, only_in: None, counterpart: None, note: None, divergences: divs })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -208,12 +234,12 @@ pub struct TzdbDiff {
 }
 
 impl TzdbDiff {
-    pub fn count(&self, class: Class) -> usize {
-        self.diffs.iter().filter(|d| d.class == class).count()
+    pub fn count(&self, severity: DifferenceSeverity) -> usize {
+        self.diffs.iter().filter(|d| d.severity == severity).count()
     }
 
-    pub fn worst(&self) -> Option<Class> {
-        self.diffs.iter().map(|d| d.class).min()
+    pub fn worst(&self) -> Option<DifferenceSeverity> {
+        self.diffs.iter().map(|d| d.severity).min()
     }
 }
 
@@ -244,7 +270,7 @@ pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: O
             if !a.zones().contains_key(name) && !b.zones().contains_key(name) {
                 diffs.push(ZoneDiff {
                     name: name.clone(),
-                    class: Class::Missing,
+                    severity: DifferenceSeverity::Missing,
                     only_in: None,
                     counterpart: None,
                     note: Some("in neither copy".into()),
@@ -253,7 +279,7 @@ pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: O
             }
         }
     }
-    diffs.sort_by(|x, y| (x.class, &x.name).cmp(&(y.class, &y.name)));
+    diffs.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
     TzdbDiff { window: a.window().intersect(b.window()), now: opts.now, compared, identical, diffs }
 }
 
@@ -261,21 +287,22 @@ pub fn compare_tzdbs(a: &TzdbInstance, b: &TzdbInstance, opts: &Options, only: O
 fn presence(name: &str, zone: &Zone, side: Side, other: &TzdbInstance, opts: &Options) -> ZoneDiff {
     let mut diff = ZoneDiff {
         name: name.to_string(),
-        class: Class::Missing,
+        severity: DifferenceSeverity::Missing,
         only_in: Some(side),
         counterpart: None,
         note: None,
         divergences: Vec::new(),
     };
     if let Some(alias) = known::aliases(name).into_iter().find(|n| other.zones().contains_key(*n)) {
-        diff.class = Class::Renamed;
+        diff.severity = DifferenceSeverity::Renamed;
         diff.counterpart = Some(alias.to_string());
         let oz = &other.zones()[alias];
         let (l, r) = if side == Side::Left { (zone, oz) } else { (oz, zone) };
         diff.divergences = divergences(l, r, opts);
         // A rename whose contents also disagree in an actionable way ranks by that.
-        if let Some(c) = diff.divergences.iter().map(|d| d.class).filter(|c| *c < Class::Renamed).min() {
-            diff.class = c;
+        if let Some(c) = diff.divergences.iter().map(|d| d.severity).filter(|c| *c < DifferenceSeverity::Renamed).min()
+        {
+            diff.severity = c;
         }
     } else if let Some((release, from)) = known::added(name) {
         diff.note = Some(format!("added in tzdata {release}, split from {from}"));
@@ -307,7 +334,7 @@ mod tests {
     }
 
     fn opts() -> Options {
-        Options::new(t("2026-12-21"))
+        Options::new(t("2026-12-21"), 5)
     }
 
     #[test]
@@ -331,7 +358,7 @@ mod tests {
         raw_b.transitions.sort_by_key(|(t, _)| *t);
         let b = raw_b.expand(Window::years(1960, 2050));
         let d = compare_zones("X", &a, &b, &opts()).unwrap();
-        assert_eq!(d.class, Class::Future);
+        assert_eq!(d.severity, DifferenceSeverity::Future);
         assert_eq!(d.divergences[0].start.to_string(), "2027-03-14T05:00:00Z");
         // Both ends are full UTC timestamps; the last interval runs to the window's end.
         assert_eq!(
@@ -345,7 +372,7 @@ mod tests {
         let a = zone(&[("2022-10-01", "<+03>-3")], "<+03>-3", false);
         let b = zone(&[("2022-10-01", "<+02>-2")], "<+02>-2", false);
         let d = compare_zones("X", &a, &b, &opts()).unwrap();
-        assert_eq!(d.class, Class::Current);
+        assert_eq!(d.severity, DifferenceSeverity::Current);
         assert_eq!(
             d.divergences[0].display(a.window()).to_string(),
             "1960-01-01T00:00:00Z to end of window (2050-01-01T00:00:00Z): UTC+03:00 +03 vs UTC+02:00 +02"
@@ -353,18 +380,18 @@ mod tests {
 
         let a = zone(&[("2022-10-01", "<+03>-3"), ("2023-10-01", "<+02>-2")], "<+02>-2", false);
         let b = zone(&[("2023-10-01", "<+02>-2")], "<+02>-2", false);
-        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().class, Class::Recent);
+        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().severity, DifferenceSeverity::Recent);
 
         let a = zone(&[("1965-10-01", "<+03>-3"), ("1966-10-01", "<+02>-2")], "<+02>-2", false);
         let b = zone(&[("1966-10-01", "<+02>-2")], "<+02>-2", false);
-        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().class, Class::Historical);
+        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().severity, DifferenceSeverity::Historical);
     }
 
     #[test]
     fn metadata_only() {
         let a = zone(&[], "<+03>-3", false);
         let b = zone(&[], "MSK-3", false);
-        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().class, Class::Metadata);
+        assert_eq!(compare_zones("X", &a, &b, &opts()).unwrap().severity, DifferenceSeverity::Metadata);
     }
 
     #[test]
@@ -375,7 +402,7 @@ mod tests {
         let limited = RawZone { initial: footer.std().clone(), transitions: ts, footer: None, limited_2038: true }
             .expand(Window::years(1960, 2050));
         let d = compare_zones("X", &limited, &full, &opts()).unwrap();
-        assert_eq!(d.class, Class::Limit2038);
+        assert_eq!(d.severity, DifferenceSeverity::Limit2038);
         assert_eq!(d.divergences[0].start.to_string(), "2038-03-14T07:00:00Z");
     }
 
@@ -388,16 +415,24 @@ mod tests {
         b.insert("Europe/Kyiv", &z);
         b.insert("America/Ciudad_Juarez", &z);
         let d = compare_tzdbs(&a, &b, &opts(), None);
-        let classes: Vec<_> = d.diffs.iter().map(|d| (d.name.as_str(), d.class)).collect();
+        let severities: Vec<_> = d.diffs.iter().map(|d| (d.name.as_str(), d.severity)).collect();
         assert_eq!(
-            classes,
+            severities,
             vec![
-                ("America/Ciudad_Juarez", Class::Missing),
-                ("Europe/Kiev", Class::Renamed),
-                ("Europe/Kyiv", Class::Renamed)
+                ("America/Ciudad_Juarez", DifferenceSeverity::Missing),
+                ("Europe/Kiev", DifferenceSeverity::Renamed),
+                ("Europe/Kyiv", DifferenceSeverity::Renamed)
             ]
         );
         assert_eq!(d.diffs[1].counterpart.as_deref(), Some("Europe/Kyiv"));
         assert!(d.diffs[0].note.as_deref().unwrap().contains("2022g"));
+    }
+
+    #[test]
+    fn years_before_keeps_date_and_time() {
+        assert_eq!(years_before(t("2026-12-21T13:45:00Z"), 5), t("2021-12-21T13:45:00Z"));
+        assert_eq!(years_before(t("2024-02-29T06:00:00Z"), 1), t("2023-02-28T06:00:00Z"));
+        assert_eq!(years_before(t("2024-02-29"), 4), t("2020-02-29"));
+        assert_eq!(years_before(t("1970-01-01"), 1), t("1969-01-01"));
     }
 }
