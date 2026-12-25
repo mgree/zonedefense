@@ -424,7 +424,7 @@ fn jdk_error(path: &Path) -> LoadError {
     let versions = fs::read(path)
         .ok()
         .and_then(|b| jdk::read_header(&b).ok())
-        .map(|h| h.versions.join(", "))
+        .map(|h| h.releases.join(", "))
         .unwrap_or_else(|| "unknown".into());
     LoadError::UnsupportedJdk { path: path.to_path_buf(), versions }
 }
