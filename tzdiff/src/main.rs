@@ -1,7 +1,7 @@
 //! tzdiff: compare two copies of time zone data and classify the differences.
 
 use std::collections::BTreeMap;
-use std::fmt::Write;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -153,15 +153,19 @@ impl<'a> SourceSummary<'a> {
             other_trees: &l.other_trees,
         }
     }
+}
 
-    fn line(&self) -> String {
+/// One line: what was read, its release label, its zone count and its content hash.
+impl fmt::Display for SourceSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let SourceSummary { description, releases, zones, fingerprint, .. } = self;
-        let version = match releases.first() {
-            Some(ReleaseLabel { label, source }) => format!("tzdata {label} (from {source})"),
-            None => "no release label".into(),
-        };
         let content = fingerprint.short();
-        format!("{description}; {version}; {zones} zones; content {content}")
+        write!(f, "{description}; ")?;
+        match releases.first() {
+            Some(ReleaseLabel { label, source }) => write!(f, "tzdata {label} (from {source})")?,
+            None => write!(f, "no release label")?,
+        }
+        write!(f, "; {zones} zones; content {content}")
     }
 }
 
@@ -233,7 +237,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             println!("{json}");
         }
         Format::Text => {
-            let text = text(&report, &cli);
+            let text = Text { report: &report, cli: &cli };
             print!("{text}");
         }
     }
@@ -244,46 +248,56 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 
 const SIDES: render::Sides<'static> = render::Sides { left: "left", right: "right" };
 
-fn text(r: &Report, cli: &Cli) -> String {
-    let Report { left, right, result: d, .. } = r;
-    let TzdbDiff { window, now, compared, identical, .. } = d;
-    let (left_line, right_line) = (left.line(), right.line());
-    let (start, end) = (window.start.date(), window.end.date());
-    let mut out = String::new();
-    let _ = writeln!(out, "left:  {left_line}");
-    let _ = writeln!(out, "right: {right_line}");
-    let _ = writeln!(out, "window {start} to {end}, now {now}");
-    for (side, s) in [("left", left), ("right", right)] {
-        if s.releases_disagree {
-            let labels: Vec<String> =
-                s.releases.iter().map(|ReleaseLabel { label, source }| format!("{label} ({source})")).collect();
-            let labels = labels.join(", ");
-            let _ = writeln!(out, "warning: {side} release labels disagree: {labels}");
+/// The text report.
+struct Text<'a> {
+    report: &'a Report<'a>,
+    cli: &'a Cli,
+}
+
+impl fmt::Display for Text<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Report { left, right, result: d, .. } = self.report;
+        let TzdbDiff { window, now, compared, identical, .. } = d;
+        let (start, end) = (window.start.date(), window.end.date());
+        writeln!(f, "left:  {left}")?;
+        writeln!(f, "right: {right}")?;
+        writeln!(f, "window {start} to {end}, now {now}")?;
+        for (side, s) in [("left", left), ("right", right)] {
+            if s.releases_disagree {
+                write!(f, "warning: {side} release labels disagree: ")?;
+                for (i, ReleaseLabel { label, source }) in s.releases.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    write!(f, "{sep}{label} ({source})")?;
+                }
+                writeln!(f)?;
+            }
+            for Unreadable { name, reason } in &s.problems {
+                writeln!(f, "warning: {side} {name}: {reason}")?;
+            }
+            if !s.other_trees.is_empty() {
+                write!(f, "warning: {side} trees not compared: ")?;
+                for (i, root) in s.other_trees.iter().enumerate() {
+                    let sep = if i == 0 { "" } else { ", " };
+                    match root.as_str() {
+                        "" => write!(f, "{sep}the top level")?,
+                        root => write!(f, "{sep}{root}/")?,
+                    }
+                }
+                writeln!(f)?;
+            }
         }
-        for Unreadable { name, reason } in &s.problems {
-            let _ = writeln!(out, "warning: {side} {name}: {reason}");
+        let counts = render::SeverityCounts(d);
+        writeln!(f, "\n{compared} zones in both, {identical} identical; {counts}")?;
+        let Cli { all, max_intervals, .. } = *self.cli;
+        if !d.diffs.is_empty() {
+            let through = if all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
+            let zones = render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals };
+            write!(f, "\n{zones}")?;
         }
-        if !s.other_trees.is_empty() {
-            let roots: Vec<String> = s
-                .other_trees
-                .iter()
-                .map(|r| if r.is_empty() { "the top level".into() } else { format!("{r}/") })
-                .collect();
-            let roots = roots.join(", ");
-            let _ = writeln!(out, "warning: {side} trees not compared: {roots}");
+        if !d.defaults.is_empty() {
+            let defaults = render::DefaultDiffs { diff: d, sides: SIDES, max_intervals };
+            write!(f, "\n{defaults}")?;
         }
+        Ok(())
     }
-    let counts = render::SeverityCounts(d);
-    let _ = writeln!(out, "\n{compared} zones in both, {identical} identical; {counts}");
-    let max_intervals = cli.max_intervals;
-    if !d.diffs.is_empty() {
-        let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
-        let zones = render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals };
-        let _ = write!(out, "\n{zones}");
-    }
-    if !d.defaults.is_empty() {
-        let defaults = render::DefaultDiffs { diff: d, sides: SIDES, max_intervals };
-        let _ = write!(out, "\n{defaults}");
-    }
-    out
 }
