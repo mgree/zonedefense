@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use itertools::Itertools as _;
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
+use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
 use tzdata_formats::source::{
     EntryError, LoadError, Loaded, Origin, ReleaseSource, TreeRoot, load_path, releases_disagree,
 };
@@ -185,7 +185,8 @@ impl fmt::Display for SourceSummary<'_> {
             Some(ReleaseLabel { label, source }) => write!(f, "tzdata {label} (from {source})")?,
             None => write!(f, "no release label")?,
         }
-        write!(f, "; {zones} zones; content {content}")
+        let zones = render::Count(*zones, "zone");
+        write!(f, "; {zones}; content {content}")
     }
 }
 
@@ -299,7 +300,15 @@ impl fmt::Display for Text<'_> {
             }
         }
         let counts = render::SeverityCounts(d);
-        writeln!(f, "\n{compared} zones in both, {identical} identical; {counts}")?;
+        let compared = render::Count(*compared, "zone");
+        write!(f, "\n{compared} in both, {identical} identical")?;
+        for (name, side) in [("left", Side::Left), ("right", Side::Right)] {
+            let only = d.only_in(side);
+            if only > 0 {
+                write!(f, ", {only} only in {name}")?;
+            }
+        }
+        writeln!(f, "; {counts}")?;
         let Cli { all, max_intervals, .. } = *self.cli;
         if !d.diffs.is_empty() {
             let through = if all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
