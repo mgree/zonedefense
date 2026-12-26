@@ -14,6 +14,12 @@ fn tzdiff(args: &[&str]) -> (i32, String) {
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
 }
 
+/// The exit status and the error message.
+fn tzdiff_error(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
 fn severity_of(report: &Value, zone: &str) -> String {
     report["result"]["diffs"]
         .as_array()
@@ -82,7 +88,36 @@ fn identical_and_errors() {
     let (code, out) = tzdiff(&[d.to_str().unwrap(), d.to_str().unwrap()]);
     assert_eq!(code, 0);
     assert!(out.contains("9 zones in both, 9 identical; no differences"), "{out}");
-    assert_eq!(tzdiff(&["/nonexistent", d.to_str().unwrap()]).0, 2);
+    let d = d.to_str().unwrap();
+    for (args, message) in [
+        (vec!["/nonexistent", d], "tzdiff: cannot load the left copy: "),
+        (vec![d, "/nonexistent"], "tzdiff: cannot load the right copy: "),
+        (vec!["--from-year", "2000", "--to-year", "2000", d, d], "--from-year 2000 must be before --to-year 2000"),
+        (vec!["--now", "yesterday", d, d], "cannot parse --now \"yesterday\""),
+    ] {
+        let (code, err) = tzdiff_error(&args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        assert!(err.contains(message), "{args:?}: {err}");
+    }
+}
+
+/// An archive's trees that aren't compared are named.
+#[test]
+fn other_trees_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zoneinfo.zip");
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    for (name, zone) in [("America/New_York", "America/New_York"), ("UTC", "Etc/UTC"), ("right/UTC", "Etc/UTC")] {
+        w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut w, &std::fs::read(testdata("debian-2026f").join(zone)).unwrap()).unwrap();
+    }
+    w.finish().unwrap();
+    let p = path.to_str().unwrap();
+    let (_, out) = tzdiff(&[p, p]);
+    assert!(out.contains("warning: left trees not compared: right/\n"), "{out}");
+    let (_, out) = tzdiff(&["--format", "json", p, p]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["right"]["other_trees"], serde_json::json!(["right"]));
 }
 
 fn copy_dir(from: &Path, to: &Path) {

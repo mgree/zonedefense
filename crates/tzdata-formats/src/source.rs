@@ -252,6 +252,7 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         description: format!("zoneinfo directory {}", dir.display()),
         releases: detect_dir_releases(dir),
         problems,
+        other_trees: vec![],
     })
 }
 
@@ -365,6 +366,9 @@ pub struct Loaded {
     pub releases: Vec<Release>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
+    /// The roots of an archive's other zoneinfo trees, which weren't loaded: an archive
+    /// yields its largest tree. `""` is the archive's top level.
+    pub other_trees: Vec<String>,
 }
 
 /// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
@@ -392,7 +396,8 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
             Ok(raw) => tzdb.insert(name, &raw),
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
-        return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), releases: vec![], problems });
+        let description = format!("TZif file {}", path.display());
+        return Ok(Loaded { tzdb, description, releases: vec![], problems, other_trees: vec![] });
     }
     if jdk::read_header(&bytes).is_ok() {
         return Err(jdk_error(path));
@@ -404,9 +409,11 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     } else {
         return Err(LoadError::UnknownFormat(path.to_path_buf()));
     };
-    let groups = group_entries(entries);
+    let mut groups = group_entries(entries);
     let n_groups = groups.len();
-    let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
+    let largest = (0..n_groups).max_by_key(|&i| groups[i].entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
+    let group = groups.remove(largest);
+    let other_trees = groups.into_iter().map(|g| g.root).collect();
     let root = group.root;
     let (tzdb, problems) = tzdb_from_entries(group.entries, window);
     let releases = if kind == "zip" { detect_zip_releases(path) } else { vec![] };
@@ -417,7 +424,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     if n_groups > 1 {
         description.push_str(&format!(" (largest of {n_groups} trees)"));
     }
-    Ok(Loaded { tzdb, description, releases, problems })
+    Ok(Loaded { tzdb, description, releases, problems, other_trees })
 }
 
 fn jdk_error(path: &Path) -> LoadError {
@@ -563,7 +570,7 @@ mod tests {
 
         let zip_path = dir.path().join("zoneinfo.zip");
         let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
-        for name in ["UTC", "Etc/UTC"] {
+        for name in ["UTC", "Etc/UTC", "posix/UTC"] {
             w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             io::Write::write_all(&mut w, &utc_tzif()).unwrap();
         }
@@ -573,6 +580,8 @@ mod tests {
         assert_eq!(loaded.tzdb.zones().len(), 2);
         assert_eq!(loaded.releases, [Release::new("2024b", ReleaseSource::GoUpdateBash)]);
         assert!(loaded.problems.is_empty());
+        // The smaller tree isn't loaded, but it is named.
+        assert_eq!(loaded.other_trees, ["posix"]);
     }
 
     /// What can't be read is reported, not skipped.

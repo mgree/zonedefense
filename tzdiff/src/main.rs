@@ -117,6 +117,9 @@ struct SourceSummary<'a> {
     fingerprint: ContentHash,
     /// Entries that could not be read.
     problems: Vec<Unreadable<'a>>,
+    /// An archive's other zoneinfo trees, by root, which weren't compared; `""` is its
+    /// top level.
+    other_trees: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -146,6 +149,7 @@ impl<'a> SourceSummary<'a> {
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
             problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: p.error.to_string() }).collect(),
+            other_trees: &l.other_trees,
         }
     }
 
@@ -244,6 +248,14 @@ fn text(r: &Report, cli: &Cli) -> String {
         }
         for p in &s.problems {
             let _ = writeln!(out, "warning: {side} {}: {}", p.name, p.reason);
+        }
+        if !s.other_trees.is_empty() {
+            let roots: Vec<String> = s
+                .other_trees
+                .iter()
+                .map(|r| if r.is_empty() { "the top level".into() } else { format!("{r}/") })
+                .collect();
+            let _ = writeln!(out, "warning: {side} trees not compared: {}", roots.join(", "));
         }
     }
     let _ = writeln!(out, "\n{} zones in both, {} identical; {}", d.compared, d.identical, render::SeverityCounts(d));
