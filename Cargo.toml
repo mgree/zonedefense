@@ -24,3 +24,11 @@ flate2 = "1"
 tar = "0.4"
 tempfile = "3"
 jiff = "1.1"
+
+# Small binaries, to ship and copy into containers. Dev and test builds still unwind.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "s"
