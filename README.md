@@ -21,7 +21,7 @@ tzdiff --format json old/ new/
 ```
 
 - Inputs: zoneinfo directories, zip or tar(.gz) archives of TZif files, single TZif files.
-- Exit status: 0 if no difference reaches `--fail-on` (default `actionable`), 1 if one does, 2 on error.
+- Exit status: 0 if no difference has a severity in `--fail-on` (default `actionable`), 1 if one does, 2 on error.
 - The defaults, `localtime` and `posixrules`, are compared and listed apart from zones; they don't count toward `--fail-on`.
 
 ## tzscan
@@ -65,7 +65,7 @@ Difference severities, most severe first:
 | `historical` | differences only before 1970 |
 | `metadata` | same offsets; abbreviations or DST flags differ |
 
-`--fail-on actionable` (default) fails on everything through `alias`.
+`--fail-on` takes severities and the groups `actionable` (everything through `alias`, the default), `any` and `never`, comma-separated or repeated: `--fail-on current,future,limit-2038`.
 
 ## Layout
 
