@@ -64,10 +64,10 @@ struct Cli {
     #[arg(long, default_value_t = 2100)]
     to_year: i64,
     /// Classify relative to this time instead of the clock.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     now: Option<String>,
-    #[arg(long, default_value_t = 5)]
-    recent_years: i64,
+    #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+    recent_years: u32,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
     /// Exit 1 if a reported difference is at least this severe.
