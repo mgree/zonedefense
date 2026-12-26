@@ -121,7 +121,7 @@ fn years_before(t: Timestamp, years: u32) -> Timestamp {
 }
 
 /// An interval `[start, end)` over which two copies of a zone disagree.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Divergence {
     pub start: Timestamp,
     pub end: Timestamp,
@@ -146,14 +146,15 @@ pub struct DivergenceDisplay<'a> {
 
 impl fmt::Display for DivergenceDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let d = self.divergence;
-        write!(f, "{} to ", d.start)?;
-        if d.end >= self.window.end {
-            write!(f, "end of window ({})", self.window.end)?;
+        let DivergenceDisplay { divergence: Divergence { start, end, left, right, .. }, window } = self;
+        write!(f, "{start} to ")?;
+        if *end >= window.end {
+            let window_end = window.end;
+            write!(f, "end of window ({window_end})")?;
         } else {
-            write!(f, "{}", d.end)?;
+            write!(f, "{end}")?;
         }
-        write!(f, ": {} vs {}", d.left, d.right)
+        write!(f, ": {left} vs {right}")
     }
 }
 
@@ -320,6 +321,11 @@ pub struct TzdbDiff {
 impl TzdbDiff {
     pub fn count(&self, severity: DifferenceSeverity) -> usize {
         self.diffs.iter().filter(|d| d.severity == severity).count()
+    }
+
+    /// Zones only `side` has under their names.
+    pub fn only_in(&self, side: Side) -> usize {
+        self.diffs.iter().filter(|d| d.only_in() == Some(side)).count()
     }
 
     pub fn worst(&self) -> Option<DifferenceSeverity> {
