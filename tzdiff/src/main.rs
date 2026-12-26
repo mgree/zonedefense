@@ -88,7 +88,8 @@ fn parse_fail_on(s: &str) -> Result<FailOn, String> {
         "never" => Ok(FailOn::Never),
         _ => s.parse().map(FailOn::Severity).map_err(|e: UnknownSeverity| {
             let names: Vec<String> = DifferenceSeverity::ALL.iter().map(|s| s.to_string()).collect();
-            format!("{e}; expected {}, actionable, any or never", names.join(", "))
+            let names = names.join(", ");
+            format!("{e}; expected {names}, actionable, any or never")
         }),
     }
 }
@@ -154,11 +155,13 @@ impl<'a> SourceSummary<'a> {
     }
 
     fn line(&self) -> String {
-        let version = match self.releases.first() {
-            Some(r) => format!("tzdata {} (from {})", r.label, r.source),
+        let SourceSummary { description, releases, zones, fingerprint, .. } = self;
+        let version = match releases.first() {
+            Some(ReleaseLabel { label, source }) => format!("tzdata {label} (from {source})"),
             None => "no release label".into(),
         };
-        format!("{}; {version}; {} zones; content {}", self.description, self.zones, self.fingerprint.short())
+        let content = fingerprint.short();
+        format!("{description}; {version}; {zones} zones; content {content}")
     }
 }
 
@@ -225,8 +228,14 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         result: &diff,
     };
     match cli.format {
-        Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-        Format::Text => print!("{}", text(&report, &cli)),
+        Format::Json => {
+            let json = serde_json::to_string_pretty(&report)?;
+            println!("{json}");
+        }
+        Format::Text => {
+            let text = text(&report, &cli);
+            print!("{text}");
+        }
     }
 
     let failed = diff.diffs.iter().any(|d| cli.fail_on.iter().any(|f| f.includes(d.severity)));
@@ -236,18 +245,23 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 const SIDES: render::Sides<'static> = render::Sides { left: "left", right: "right" };
 
 fn text(r: &Report, cli: &Cli) -> String {
-    let d = r.result;
+    let Report { left, right, result: d, .. } = r;
+    let TzdbDiff { window, now, compared, identical, .. } = d;
+    let (left_line, right_line) = (left.line(), right.line());
+    let (start, end) = (window.start.date(), window.end.date());
     let mut out = String::new();
-    let _ = writeln!(out, "left:  {}", r.left.line());
-    let _ = writeln!(out, "right: {}", r.right.line());
-    let _ = writeln!(out, "window {} to {}, now {}", d.window.start.date(), d.window.end.date(), d.now);
-    for (side, s) in [("left", &r.left), ("right", &r.right)] {
+    let _ = writeln!(out, "left:  {left_line}");
+    let _ = writeln!(out, "right: {right_line}");
+    let _ = writeln!(out, "window {start} to {end}, now {now}");
+    for (side, s) in [("left", left), ("right", right)] {
         if s.releases_disagree {
-            let labels: Vec<String> = s.releases.iter().map(|r| format!("{} ({})", r.label, r.source)).collect();
-            let _ = writeln!(out, "warning: {side} release labels disagree: {}", labels.join(", "));
+            let labels: Vec<String> =
+                s.releases.iter().map(|ReleaseLabel { label, source }| format!("{label} ({source})")).collect();
+            let labels = labels.join(", ");
+            let _ = writeln!(out, "warning: {side} release labels disagree: {labels}");
         }
-        for p in &s.problems {
-            let _ = writeln!(out, "warning: {side} {}: {}", p.name, p.reason);
+        for Unreadable { name, reason } in &s.problems {
+            let _ = writeln!(out, "warning: {side} {name}: {reason}");
         }
         if !s.other_trees.is_empty() {
             let roots: Vec<String> = s
@@ -255,18 +269,21 @@ fn text(r: &Report, cli: &Cli) -> String {
                 .iter()
                 .map(|r| if r.is_empty() { "the top level".into() } else { format!("{r}/") })
                 .collect();
-            let _ = writeln!(out, "warning: {side} trees not compared: {}", roots.join(", "));
+            let roots = roots.join(", ");
+            let _ = writeln!(out, "warning: {side} trees not compared: {roots}");
         }
     }
-    let _ = writeln!(out, "\n{} zones in both, {} identical; {}", d.compared, d.identical, render::SeverityCounts(d));
+    let counts = render::SeverityCounts(d);
+    let _ = writeln!(out, "\n{compared} zones in both, {identical} identical; {counts}");
+    let max_intervals = cli.max_intervals;
     if !d.diffs.is_empty() {
         let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
-        let zones =
-            render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals: cli.max_intervals };
+        let zones = render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals };
         let _ = write!(out, "\n{zones}");
     }
     if !d.defaults.is_empty() {
-        let _ = write!(out, "\n{}", render::DefaultDiffs { diff: d, sides: SIDES, max_intervals: cli.max_intervals });
+        let defaults = render::DefaultDiffs { diff: d, sides: SIDES, max_intervals };
+        let _ = write!(out, "\n{defaults}");
     }
     out
 }
