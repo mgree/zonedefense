@@ -265,13 +265,7 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         return Err(LoadError::Empty(dir.to_path_buf()));
     }
     let (tzdb, problems) = tzdb_from_entries(entries, window);
-    Ok(Loaded {
-        tzdb,
-        origin: Origin::Dir(dir.to_path_buf()),
-        releases: detect_dir_releases(dir),
-        problems,
-        other_trees: vec![],
-    })
+    Ok(Loaded { tzdb, origin: Origin::Dir(dir.to_path_buf()), releases: detect_dir_releases(dir), problems })
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
@@ -378,15 +372,12 @@ pub fn is_tar(bytes: &[u8]) -> bool {
 #[derive(Debug)]
 pub struct Loaded {
     pub tzdb: TzdbInstance,
-    /// What was read; see [`Loaded::description`].
+    /// What was read; its `Display` describes it.
     pub origin: Origin,
     /// Every release label found, most trusted first; see [`detect_dir_releases`].
     pub releases: Vec<Release>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
-    /// The roots of an archive's other zoneinfo trees, which weren't loaded: an archive
-    /// yields its largest tree. `""` is the archive's top level.
-    pub other_trees: Vec<String>,
 }
 
 /// What an instance was read from.
@@ -394,12 +385,24 @@ pub struct Loaded {
 pub enum Origin {
     Dir(PathBuf),
     TzifFile(PathBuf),
-    /// An archive's tree rooted at `root`; `""` is the archive's top level.
+    /// An archive's largest tree, rooted at `root`, and the roots of its other trees,
+    /// which weren't loaded. `""` is the archive's top level.
     Archive {
         kind: ArchiveKind,
         path: PathBuf,
         root: String,
+        other_trees: Vec<String>,
     },
+}
+
+impl Origin {
+    /// The roots of an archive's trees that weren't loaded.
+    pub fn other_trees(&self) -> &[String] {
+        match self {
+            Origin::Archive { other_trees, .. } => other_trees,
+            Origin::Dir(_) | Origin::TzifFile(_) => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,21 +420,10 @@ impl fmt::Display for ArchiveKind {
     }
 }
 
-impl Loaded {
-    /// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
-    pub fn description(&self) -> Description<'_> {
-        Description(self)
-    }
-}
-
-/// See [`Loaded::description`].
-#[derive(Debug, Clone, Copy)]
-pub struct Description<'a>(&'a Loaded);
-
-impl fmt::Display for Description<'_> {
+/// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
+impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Loaded { origin, other_trees, .. } = self.0;
-        match origin {
+        match self {
             Origin::Dir(dir) => {
                 let dir = dir.display();
                 write!(f, "zoneinfo directory {dir}")
@@ -440,7 +432,7 @@ impl fmt::Display for Description<'_> {
                 let path = path.display();
                 write!(f, "TZif file {path}")
             }
-            Origin::Archive { kind, path, root } => {
+            Origin::Archive { kind, path, root, other_trees } => {
                 let path = path.display();
                 write!(f, "{kind} archive {path}")?;
                 if !root.is_empty() {
@@ -482,7 +474,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
         let origin = Origin::TzifFile(path.to_path_buf());
-        return Ok(Loaded { tzdb, origin, releases: vec![], problems, other_trees: vec![] });
+        return Ok(Loaded { tzdb, origin, releases: vec![], problems });
     }
     if jdk::read_header(&bytes).is_ok() {
         return Err(jdk_error(path));
@@ -505,8 +497,8 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         ArchiveKind::Zip => detect_zip_releases(path),
         ArchiveKind::Tar => vec![],
     };
-    let origin = Origin::Archive { kind, path: path.to_path_buf(), root };
-    Ok(Loaded { tzdb, origin, releases, problems, other_trees })
+    let origin = Origin::Archive { kind, path: path.to_path_buf(), root, other_trees };
+    Ok(Loaded { tzdb, origin, releases, problems })
 }
 
 fn jdk_error(path: &Path) -> LoadError {
@@ -659,7 +651,7 @@ mod tests {
         assert_eq!(loaded.releases, [Release::new("2024b", ReleaseSource::GoUpdateBash)]);
         assert!(loaded.problems.is_empty());
         // The smaller tree isn't loaded, but it is named.
-        assert_eq!(loaded.other_trees, ["posix"]);
+        assert_eq!(loaded.origin.other_trees(), ["posix"]);
     }
 
     /// What can't be read is reported, not skipped.

@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
-use tzdata_formats::source::{Description, EntryError, LoadError, Loaded, ReleaseSource, load_path, releases_disagree};
+use tzdata_formats::source::{EntryError, LoadError, Loaded, Origin, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::parse_time;
 use tzdata_model::{ContentHash, Timestamp, Window};
 
@@ -122,7 +122,7 @@ struct SourceSummary<'a> {
     #[serde(serialize_with = "lossy_path")]
     path: &'a Path,
     #[serde(serialize_with = "display")]
-    description: Description<'a>,
+    description: &'a Origin,
     /// Every release label found, most trusted first.
     releases: Vec<ReleaseLabel<'a>>,
     /// Whether the labels name different releases, as after a partial upgrade.
@@ -164,13 +164,13 @@ impl<'a> SourceSummary<'a> {
     fn new(path: &'a Path, l: &'a Loaded) -> Self {
         SourceSummary {
             path,
-            description: l.description(),
+            description: &l.origin,
             releases: l.releases.iter().map(|r| ReleaseLabel { label: &r.label, source: &r.source }).collect(),
             releases_disagree: releases_disagree(&l.releases),
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
             problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: &p.error }).collect(),
-            other_trees: &l.other_trees,
+            other_trees: l.origin.other_trees(),
         }
     }
 }
