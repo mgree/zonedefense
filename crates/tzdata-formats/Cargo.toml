@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 tzdata-model.workspace = true
+itertools.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 zip.workspace = true

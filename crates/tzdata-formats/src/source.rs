@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools as _;
+use serde::Serialize;
 use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
@@ -58,8 +60,25 @@ pub enum LoadError {
     UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
     Empty(PathBuf),
-    #[error("{path}: JDK tzdb.dat (tzdb {versions}) is not supported yet")]
-    UnsupportedJdk { path: PathBuf, versions: String },
+    #[error("{0}: JDK tzdb.dat: {1}")]
+    BadJdk(PathBuf, #[source] jdk::TzdbDatError),
+    #[error("{path}: JDK tzdb.dat (tzdb {releases}) is not supported yet")]
+    UnsupportedJdk { path: PathBuf, releases: JdkReleases },
+}
+
+/// The releases a JDK `tzdb.dat` names.
+#[derive(Debug)]
+pub struct JdkReleases(pub Vec<String>);
+
+impl fmt::Display for JdkReleases {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let JdkReleases(releases) = self;
+        if releases.is_empty() {
+            return f.write_str("none listed");
+        }
+        let releases = releases.iter().format(", ");
+        write!(f, "{releases}")
+    }
 }
 
 /// Split a TZif file's path into its zoneinfo root and its zone name:
@@ -247,12 +266,7 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         return Err(LoadError::Empty(dir.to_path_buf()));
     }
     let (tzdb, problems) = tzdb_from_entries(entries, window);
-    Ok(Loaded {
-        tzdb,
-        description: format!("zoneinfo directory {}", dir.display()),
-        releases: detect_dir_releases(dir),
-        problems,
-    })
+    Ok(Loaded { tzdb, origin: Origin::Dir(dir.to_path_buf()), releases: detect_dir_releases(dir), problems })
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
@@ -359,12 +373,99 @@ pub fn is_tar(bytes: &[u8]) -> bool {
 #[derive(Debug)]
 pub struct Loaded {
     pub tzdb: TzdbInstance,
-    /// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
-    pub description: String,
+    /// What was read; its `Display` describes it.
+    pub origin: Origin,
     /// Every release label found, most trusted first; see [`detect_dir_releases`].
     pub releases: Vec<Release>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
+}
+
+/// What an instance was read from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    Dir(PathBuf),
+    TzifFile(PathBuf),
+    /// An archive's largest tree, and the roots of its other trees, which weren't loaded.
+    Archive {
+        kind: ArchiveKind,
+        path: PathBuf,
+        root: TreeRoot,
+        other_trees: Vec<TreeRoot>,
+    },
+}
+
+impl Origin {
+    /// The roots of an archive's trees that weren't loaded.
+    pub fn other_trees(&self) -> &[TreeRoot] {
+        match self {
+            Origin::Archive { other_trees, .. } => other_trees,
+            Origin::Dir(_) | Origin::TzifFile(_) => &[],
+        }
+    }
+}
+
+/// Where a zoneinfo tree is in an archive: its path components joined with `/`, empty
+/// for the archive's top level. Serialized as that string; displayed as `posix/`, or
+/// `the top level`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TreeRoot(pub String);
+
+impl TreeRoot {
+    pub fn is_top_level(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Display for TreeRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let TreeRoot(root) = self;
+        if root.is_empty() { f.write_str("the top level") } else { write!(f, "{root}/") }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    Tar,
+}
+
+impl fmt::Display for ArchiveKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ArchiveKind::Zip => "zip",
+            ArchiveKind::Tar => "tar",
+        })
+    }
+}
+
+/// What was read, such as `zip archive /usr/lib/go/lib/time/zoneinfo.zip`.
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Origin::Dir(dir) => {
+                let dir = dir.display();
+                write!(f, "zoneinfo directory {dir}")
+            }
+            Origin::TzifFile(path) => {
+                let path = path.display();
+                write!(f, "TZif file {path}")
+            }
+            Origin::Archive { kind, path, root, other_trees } => {
+                let path = path.display();
+                write!(f, "{kind} archive {path}")?;
+                if !root.is_top_level() {
+                    write!(f, ", tree {root}")?;
+                }
+                if !other_trees.is_empty() {
+                    let trees = other_trees.len() + 1;
+                    write!(f, " (largest of {trees} trees)")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
@@ -377,7 +478,9 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         for jdk_file in ["lib/tzdb.dat", "jre/lib/tzdb.dat", "tzdb.dat"] {
             let p = path.join(jdk_file);
             if p.is_file() && !path.join("America").exists() {
-                return Err(jdk_error(&p));
+                let bytes = fs::read(&p).map_err(|e| LoadError::Io(p.clone(), e))?;
+                let header = jdk::read_header(&bytes).map_err(|e| LoadError::BadJdk(p.clone(), e))?;
+                return Err(LoadError::UnsupportedJdk { path: p, releases: JdkReleases(header.releases) });
             }
         }
         return load_dir(path, window);
@@ -392,41 +495,32 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
             Ok(raw) => tzdb.insert(name, &raw),
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
-        return Ok(Loaded { tzdb, description: format!("TZif file {}", path.display()), releases: vec![], problems });
+        let origin = Origin::TzifFile(path.to_path_buf());
+        return Ok(Loaded { tzdb, origin, releases: vec![], problems });
     }
-    if jdk::read_header(&bytes).is_ok() {
-        return Err(jdk_error(path));
+    if let Ok(header) = jdk::read_header(&bytes) {
+        return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
     }
     let (kind, entries) = if is_zip(&bytes) {
-        ("zip", zip_entries(&bytes).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
+        (ArchiveKind::Zip, zip_entries(&bytes).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
     } else if is_tar(&bytes) {
-        ("tar", tar_entries(&bytes).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
+        (ArchiveKind::Tar, tar_entries(&bytes).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
     } else {
         return Err(LoadError::UnknownFormat(path.to_path_buf()));
     };
-    let groups = group_entries(entries);
-    let n_groups = groups.len();
-    let group = groups.into_iter().max_by_key(|g| g.entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
-    let root = group.root;
+    let mut groups = group_entries(entries);
+    let largest =
+        (0..groups.len()).max_by_key(|&i| groups[i].entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
+    let group = groups.remove(largest);
+    let other_trees = groups.into_iter().map(|g| TreeRoot(g.root)).collect();
+    let root = TreeRoot(group.root);
     let (tzdb, problems) = tzdb_from_entries(group.entries, window);
-    let releases = if kind == "zip" { detect_zip_releases(path) } else { vec![] };
-    let mut description = format!("{kind} archive {}", path.display());
-    if !root.is_empty() {
-        description.push_str(&format!(", tree {root}/"));
-    }
-    if n_groups > 1 {
-        description.push_str(&format!(" (largest of {n_groups} trees)"));
-    }
-    Ok(Loaded { tzdb, description, releases, problems })
-}
-
-fn jdk_error(path: &Path) -> LoadError {
-    let versions = fs::read(path)
-        .ok()
-        .and_then(|b| jdk::read_header(&b).ok())
-        .map(|h| h.releases.join(", "))
-        .unwrap_or_else(|| "unknown".into());
-    LoadError::UnsupportedJdk { path: path.to_path_buf(), versions }
+    let releases = match kind {
+        ArchiveKind::Zip => detect_zip_releases(path),
+        ArchiveKind::Tar => vec![],
+    };
+    let origin = Origin::Archive { kind, path: path.to_path_buf(), root, other_trees };
+    Ok(Loaded { tzdb, origin, releases, problems })
 }
 
 /// `2024a` from the first line of `tzdata.zi`, `# version 2024a`.
@@ -563,7 +657,7 @@ mod tests {
 
         let zip_path = dir.path().join("zoneinfo.zip");
         let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
-        for name in ["UTC", "Etc/UTC"] {
+        for name in ["UTC", "Etc/UTC", "posix/UTC"] {
             w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
             io::Write::write_all(&mut w, &utc_tzif()).unwrap();
         }
@@ -573,6 +667,8 @@ mod tests {
         assert_eq!(loaded.tzdb.zones().len(), 2);
         assert_eq!(loaded.releases, [Release::new("2024b", ReleaseSource::GoUpdateBash)]);
         assert!(loaded.problems.is_empty());
+        // The smaller tree isn't loaded, but it is named.
+        assert_eq!(loaded.origin.other_trees(), [TreeRoot("posix".into())]);
     }
 
     /// What can't be read is reported, not skipped.
