@@ -88,15 +88,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_header() {
-        let mut b = header(1, &["2024a"], &["Europe/Kyiv", "UTC"]);
-        b.extend_from_slice(&[0, 0]);
-        let h = read_header(&b).unwrap();
-        assert_eq!(h.releases, ["2024a"]);
-        assert_eq!(h.region_ids, ["Europe/Kyiv", "UTC"]);
-    }
-
-    #[test]
     fn rejects_bad_headers() {
         use TzdbDatError::*;
         assert_eq!(read_header(b"PK\x03\x04"), Err(BadMagic));

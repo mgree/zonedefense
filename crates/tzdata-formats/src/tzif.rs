@@ -410,6 +410,7 @@ pub fn parse_raw(bytes: &[u8]) -> Result<RawZone, TzifError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tzdata_model::Timestamp;
     use tzdata_model::Window;
     use tzdata_model::civil::parse_time;
 
@@ -512,22 +513,6 @@ mod tests {
     }
 
     #[test]
-    fn leap_second_times_are_converted() {
-        let mut transitions = sample(Version::V2).transitions;
-        transitions.pop();
-        let posix = Tzif::new(Version::V2, transitions.clone(), eastern(), vec![], None).unwrap();
-        for (t, _) in transitions.iter_mut() {
-            if *t > 1_483_228_826 {
-                *t += 27;
-            }
-        }
-        let right =
-            Tzif::new(Version::V2, transitions, eastern(), vec![(78_796_800, 1), (1_483_228_826, 27)], None).unwrap();
-        let w = Window::years(1970, 2040);
-        assert_eq!(posix.to_raw_zone().expand(w), right.to_raw_zone().expand(w));
-    }
-
-    #[test]
     fn new_rejects_inconsistent_data() {
         use TzifError::*;
         let new = Tzif::new;
@@ -624,6 +609,30 @@ mod tests {
         }
     }
 
+    /// Our writer and reader could share a misreading of the format, so jiff reads the
+    /// file too. Without the footer and leap records: jiff refuses a footer that
+    /// disagrees with the last transition, which random files often have, and ignores
+    /// leap seconds. The footer and leap seconds are checked against other readers on
+    /// real files (tests/readers.rs).
+    fn agrees_with_jiff(tzif: &Tzif) {
+        let plain =
+            Tzif::new(tzif.version(), tzif.transitions().to_vec(), tzif.types().to_vec(), vec![], None).unwrap();
+        let bytes = plain.to_bytes();
+        let theirs = jiff::tz::TimeZone::tzif("generated", &bytes).unwrap_or_else(|e| panic!("jiff: {e}: {plain:?}"));
+        let ours = parse_raw(&bytes).unwrap().expand(Window::years(1800, 2300));
+        let mut instants = vec![Timestamp::from_unix_secs(-3_000_000_001)];
+        instants.extend(plain.transitions().iter().flat_map(|&(t, _)| [t - 1, t]).map(Timestamp::from_unix_secs));
+        for t in instants {
+            let info = theirs.to_offset_info(jiff::Timestamp::from_second(t.unix_secs()).unwrap());
+            let l = ours.at(t);
+            assert_eq!(
+                (l.utoff, l.is_dst, l.abbr.as_str()),
+                (info.offset().seconds(), info.dst().is_dst(), info.abbreviation()),
+                "at {t}: {plain:?}"
+            );
+        }
+    }
+
     #[test]
     fn generated_files_round_trip() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -661,6 +670,7 @@ mod tests {
             }
             let tzif = Tzif::new(version, transitions, types, leaps, tail).unwrap();
             assert_eq!(Tzif::parse(&tzif.to_bytes()).as_ref(), Ok(&tzif));
+            agrees_with_jiff(&tzif);
         }
     }
 
