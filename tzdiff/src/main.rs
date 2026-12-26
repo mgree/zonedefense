@@ -7,10 +7,13 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, ValueEnum};
+use itertools::Itertools as _;
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
-use tzdata_formats::source::{EntryError, LoadError, Loaded, Origin, ReleaseSource, load_path, releases_disagree};
+use tzdata_formats::source::{
+    EntryError, LoadError, Loaded, Origin, ReleaseSource, TreeRoot, load_path, releases_disagree,
+};
 use tzdata_model::civil::parse_time;
 use tzdata_model::{ContentHash, Timestamp, Window};
 
@@ -97,11 +100,8 @@ struct UnknownFailOn(UnknownSeverity);
 impl fmt::Display for UnknownFailOn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let UnknownFailOn(unknown) = self;
-        write!(f, "{unknown}; expected ")?;
-        for severity in DifferenceSeverity::ALL {
-            write!(f, "{severity}, ")?;
-        }
-        write!(f, "actionable, any or never")
+        let severities = DifferenceSeverity::ALL.iter().format(", ");
+        write!(f, "{unknown}; expected {severities}, actionable, any or never")
     }
 }
 
@@ -133,7 +133,7 @@ struct SourceSummary<'a> {
     problems: Vec<Unreadable<'a>>,
     /// An archive's other zoneinfo trees, by root, which weren't compared; `""` is its
     /// top level.
-    other_trees: &'a [String],
+    other_trees: &'a [TreeRoot],
 }
 
 #[derive(Serialize)]
@@ -284,26 +284,18 @@ impl fmt::Display for Text<'_> {
         writeln!(f, "window {start} to {end}, now {now}")?;
         for (side, s) in [("left", left), ("right", right)] {
             if s.releases_disagree {
-                write!(f, "warning: {side} release labels disagree: ")?;
-                for (i, ReleaseLabel { label, source }) in s.releases.iter().enumerate() {
-                    let sep = if i == 0 { "" } else { ", " };
-                    write!(f, "{sep}{label} ({source})")?;
-                }
-                writeln!(f)?;
+                let labels = s
+                    .releases
+                    .iter()
+                    .format_with(", ", |ReleaseLabel { label, source }, f| f(&format_args!("{label} ({source})")));
+                writeln!(f, "warning: {side} release labels disagree: {labels}")?;
             }
             for Unreadable { name, reason } in &s.problems {
                 writeln!(f, "warning: {side} {name}: {reason}")?;
             }
             if !s.other_trees.is_empty() {
-                write!(f, "warning: {side} trees not compared: ")?;
-                for (i, root) in s.other_trees.iter().enumerate() {
-                    let sep = if i == 0 { "" } else { ", " };
-                    match root.as_str() {
-                        "" => write!(f, "{sep}the top level")?,
-                        root => write!(f, "{sep}{root}/")?,
-                    }
-                }
-                writeln!(f)?;
+                let trees = s.other_trees.iter().format(", ");
+                writeln!(f, "warning: {side} trees not compared: {trees}")?;
             }
         }
         let counts = render::SeverityCounts(d);

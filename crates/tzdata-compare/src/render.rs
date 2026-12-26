@@ -2,6 +2,8 @@
 
 use std::fmt::{self, Display};
 
+use itertools::Itertools as _;
+
 use crate::{Added, Alias, DifferenceSeverity, Presence, Side, TzdbDiff, Window, ZoneDiff};
 
 /// `2 future, 3 recent`, most severe first; `no differences` if empty.
@@ -9,15 +11,13 @@ pub struct SeverityCounts<'a>(pub &'a TzdbDiff);
 
 impl Display for SeverityCounts<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let counts = || DifferenceSeverity::ALL.iter().map(|&s| (s, self.0.count(s))).filter(|(_, n)| *n > 0);
-        if counts().next().is_none() {
+        let mut counts =
+            DifferenceSeverity::ALL.iter().map(|&s| (s, self.0.count(s))).filter(|(_, n)| *n > 0).peekable();
+        if counts.peek().is_none() {
             return f.write_str("no differences");
         }
-        for (i, (s, n)) in counts().enumerate() {
-            let sep = if i == 0 { "" } else { ", " };
-            write!(f, "{sep}{n} {s}")?;
-        }
-        Ok(())
+        let counts = counts.format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")));
+        write!(f, "{counts}")
     }
 }
 
@@ -86,7 +86,8 @@ impl Display for ZoneDiffDisplay<'_> {
             let shown = v.display(window);
             writeln!(f, "      {shown}")?;
         }
-        if let Some(more) = divs.len().checked_sub(max_intervals).filter(|&n| n > 0) {
+        let more = divs.len().saturating_sub(max_intervals);
+        if more > 0 {
             writeln!(f, "      ... {more} more intervals")?;
         }
         Ok(())
@@ -138,17 +139,15 @@ impl Display for ZoneDiffs<'_> {
             let zone = self.zone(d);
             write!(f, "{zone}")?;
         }
-        let hidden = DifferenceSeverity::ALL
+        let mut hidden = DifferenceSeverity::ALL
             .into_iter()
             .filter(|&s| s > self.detail_through)
             .map(|s| (s, self.diff.count(s)))
-            .filter(|&(_, n)| n > 0);
-        for (i, (s, n)) in hidden.enumerate() {
-            let lead = if i == 0 { "  (not shown: " } else { ", " };
-            write!(f, "{lead}{n} {s}")?;
-        }
-        if self.diff.diffs.iter().any(|d| d.severity > self.detail_through) {
-            writeln!(f, "; use --all)")?;
+            .filter(|&(_, n)| n > 0)
+            .peekable();
+        if hidden.peek().is_some() {
+            let hidden = hidden.format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")));
+            writeln!(f, "  (not shown: {hidden}; use --all)")?;
         }
         Ok(())
     }

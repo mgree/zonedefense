@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools as _;
+use serde::Serialize;
 use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
@@ -58,11 +60,13 @@ pub enum LoadError {
     UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
     Empty(PathBuf),
+    #[error("{0}: JDK tzdb.dat: {1}")]
+    BadJdk(PathBuf, #[source] jdk::TzdbDatError),
     #[error("{path}: JDK tzdb.dat (tzdb {releases}) is not supported yet")]
     UnsupportedJdk { path: PathBuf, releases: JdkReleases },
 }
 
-/// The releases a JDK `tzdb.dat` names, if its header could be read.
+/// The releases a JDK `tzdb.dat` names.
 #[derive(Debug)]
 pub struct JdkReleases(pub Vec<String>);
 
@@ -70,13 +74,10 @@ impl fmt::Display for JdkReleases {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let JdkReleases(releases) = self;
         if releases.is_empty() {
-            return f.write_str("unknown");
+            return f.write_str("none listed");
         }
-        for (i, release) in releases.iter().enumerate() {
-            let sep = if i == 0 { "" } else { ", " };
-            write!(f, "{sep}{release}")?;
-        }
-        Ok(())
+        let releases = releases.iter().format(", ");
+        write!(f, "{releases}")
     }
 }
 
@@ -385,23 +386,42 @@ pub struct Loaded {
 pub enum Origin {
     Dir(PathBuf),
     TzifFile(PathBuf),
-    /// An archive's largest tree, rooted at `root`, and the roots of its other trees,
-    /// which weren't loaded. `""` is the archive's top level.
+    /// An archive's largest tree, and the roots of its other trees, which weren't loaded.
     Archive {
         kind: ArchiveKind,
         path: PathBuf,
-        root: String,
-        other_trees: Vec<String>,
+        root: TreeRoot,
+        other_trees: Vec<TreeRoot>,
     },
 }
 
 impl Origin {
     /// The roots of an archive's trees that weren't loaded.
-    pub fn other_trees(&self) -> &[String] {
+    pub fn other_trees(&self) -> &[TreeRoot] {
         match self {
             Origin::Archive { other_trees, .. } => other_trees,
             Origin::Dir(_) | Origin::TzifFile(_) => &[],
         }
+    }
+}
+
+/// Where a zoneinfo tree is in an archive: its path components joined with `/`, empty
+/// for the archive's top level. Serialized as that string; displayed as `posix/`, or
+/// `the top level`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct TreeRoot(pub String);
+
+impl TreeRoot {
+    pub fn is_top_level(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Display for TreeRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let TreeRoot(root) = self;
+        if root.is_empty() { f.write_str("the top level") } else { write!(f, "{root}/") }
     }
 }
 
@@ -435,8 +455,8 @@ impl fmt::Display for Origin {
             Origin::Archive { kind, path, root, other_trees } => {
                 let path = path.display();
                 write!(f, "{kind} archive {path}")?;
-                if !root.is_empty() {
-                    write!(f, ", tree {root}/")?;
+                if !root.is_top_level() {
+                    write!(f, ", tree {root}")?;
                 }
                 if !other_trees.is_empty() {
                     let trees = other_trees.len() + 1;
@@ -458,7 +478,9 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         for jdk_file in ["lib/tzdb.dat", "jre/lib/tzdb.dat", "tzdb.dat"] {
             let p = path.join(jdk_file);
             if p.is_file() && !path.join("America").exists() {
-                return Err(jdk_error(&p));
+                let bytes = fs::read(&p).map_err(|e| LoadError::Io(p.clone(), e))?;
+                let header = jdk::read_header(&bytes).map_err(|e| LoadError::BadJdk(p.clone(), e))?;
+                return Err(LoadError::UnsupportedJdk { path: p, releases: JdkReleases(header.releases) });
             }
         }
         return load_dir(path, window);
@@ -476,8 +498,8 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         let origin = Origin::TzifFile(path.to_path_buf());
         return Ok(Loaded { tzdb, origin, releases: vec![], problems });
     }
-    if jdk::read_header(&bytes).is_ok() {
-        return Err(jdk_error(path));
+    if let Ok(header) = jdk::read_header(&bytes) {
+        return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
     }
     let (kind, entries) = if is_zip(&bytes) {
         (ArchiveKind::Zip, zip_entries(&bytes).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
@@ -490,8 +512,8 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     let largest =
         (0..groups.len()).max_by_key(|&i| groups[i].entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
     let group = groups.remove(largest);
-    let other_trees = groups.into_iter().map(|g| g.root).collect();
-    let root = group.root;
+    let other_trees = groups.into_iter().map(|g| TreeRoot(g.root)).collect();
+    let root = TreeRoot(group.root);
     let (tzdb, problems) = tzdb_from_entries(group.entries, window);
     let releases = match kind {
         ArchiveKind::Zip => detect_zip_releases(path),
@@ -499,11 +521,6 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     };
     let origin = Origin::Archive { kind, path: path.to_path_buf(), root, other_trees };
     Ok(Loaded { tzdb, origin, releases, problems })
-}
-
-fn jdk_error(path: &Path) -> LoadError {
-    let releases = fs::read(path).ok().and_then(|b| jdk::read_header(&b).ok()).map(|h| h.releases).unwrap_or_default();
-    LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(releases) }
 }
 
 /// `2024a` from the first line of `tzdata.zi`, `# version 2024a`.
@@ -651,7 +668,7 @@ mod tests {
         assert_eq!(loaded.releases, [Release::new("2024b", ReleaseSource::GoUpdateBash)]);
         assert!(loaded.problems.is_empty());
         // The smaller tree isn't loaded, but it is named.
-        assert_eq!(loaded.origin.other_trees(), ["posix"]);
+        assert_eq!(loaded.origin.other_trees(), [TreeRoot("posix".into())]);
     }
 
     /// What can't be read is reported, not skipped.
