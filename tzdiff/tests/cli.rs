@@ -33,7 +33,7 @@ fn pytz_2023c_vs_debian_2026f() {
         tzdiff(&["--now", "2026-12-21", "--format", "json", left.to_str().unwrap(), right.to_str().unwrap()]);
     assert_eq!(code, 1);
     let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["right"]["version"], "2026f");
+    assert_eq!(report["right"]["releases"][0]["label"], "2026f");
     assert_eq!(severity_of(&report, "America/Winnipeg"), "current");
     assert_eq!(severity_of(&report, "Europe/Kiev"), "alias");
     assert_eq!(severity_of(&report, "America/Nuuk"), "metadata");
@@ -112,7 +112,7 @@ fn release_labels_disagree() {
     assert!(!out.contains("warning: right"), "{out}");
     let (_, out) = tzdiff(&["--format", "json", mixed, clean.to_str().unwrap()]);
     let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["left"]["version"], "2024a");
+    assert_eq!(report["left"]["releases"][0]["label"], "2024a");
     assert_eq!(report["left"]["releases_disagree"], true);
     assert_eq!(report["right"]["releases_disagree"], false);
 }
@@ -160,4 +160,20 @@ fn defaults_differ() {
     let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Defaults:\n  current     localtime\n"), "{out}");
+}
+
+/// A path that isn't UTF-8 still gets a JSON report.
+#[test]
+fn non_utf8_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let odd = dir.path().join(OsStr::from_bytes(b"zone\xffinfo"));
+    std::fs::create_dir(&odd).unwrap();
+    std::fs::copy(testdata("debian-2026f/America/New_York"), odd.join("New_York")).unwrap();
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(["--format", "json"]).arg(&odd).arg(&odd).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["left"]["path"].as_str().unwrap().ends_with("zone\u{fffd}info"), "{report:#}");
 }

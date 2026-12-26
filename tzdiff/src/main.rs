@@ -1,6 +1,8 @@
 //! tzdiff: compare two copies of time zone data and classify the differences.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,7 +11,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, Loaded, load_path, releases_disagree};
-use tzdata_model::civil::{UtcDate, parse_time};
+use tzdata_model::civil::parse_time;
 use tzdata_model::{ContentHash, Timestamp, Window};
 
 /// Compare two copies of time zone data in canonical form and classify the differences.
@@ -104,41 +106,53 @@ impl FailOn {
 
 #[derive(Serialize)]
 struct SourceSummary<'a> {
-    path: &'a PathBuf,
+    /// The path as given, lossily converted to UTF-8.
+    path: String,
     description: &'a str,
-    /// The most trusted release label, and where it was found.
-    version: Option<&'a str>,
-    version_source: Option<String>,
-    /// Every release label found: label and where.
-    releases: Vec<(&'a str, String)>,
+    /// Every release label found, most trusted first.
+    releases: Vec<ReleaseLabel<'a>>,
     /// Whether the labels name different releases, as after a partial upgrade.
     releases_disagree: bool,
     zones: usize,
     fingerprint: ContentHash,
-    /// Entries that could not be read: name and reason.
-    problems: Vec<(&'a str, String)>,
+    /// Entries that could not be read.
+    problems: Vec<Unreadable<'a>>,
+}
+
+#[derive(Serialize)]
+struct ReleaseLabel<'a> {
+    label: &'a str,
+    /// Where it was found, such as `tzdata.zi`.
+    source: String,
+}
+
+#[derive(Serialize)]
+struct Unreadable<'a> {
+    name: &'a str,
+    reason: String,
 }
 
 impl<'a> SourceSummary<'a> {
-    fn new(path: &'a PathBuf, l: &'a Loaded) -> Self {
+    fn new(path: &Path, l: &'a Loaded) -> Self {
         SourceSummary {
-            path,
+            path: path.to_string_lossy().into_owned(),
             description: &l.description,
-            version: l.releases.first().map(|r| r.label.as_str()),
-            version_source: l.releases.first().map(|r| r.source.to_string()),
-            releases: l.releases.iter().map(|r| (r.label.as_str(), r.source.to_string())).collect(),
+            releases: l
+                .releases
+                .iter()
+                .map(|r| ReleaseLabel { label: &r.label, source: r.source.to_string() })
+                .collect(),
             releases_disagree: releases_disagree(&l.releases),
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
-            problems: l.problems.iter().map(|p| (p.name.as_str(), p.error.to_string())).collect(),
+            problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: p.error.to_string() }).collect(),
         }
     }
 
     fn line(&self) -> String {
-        let version = match (self.version, &self.version_source) {
-            (Some(v), Some(s)) => format!("tzdata {v} (from {s})"),
-            (Some(v), None) => format!("tzdata {v}"),
-            _ => "no release label".into(),
+        let version = match self.releases.first() {
+            Some(r) => format!("tzdata {} (from {})", r.label, r.source),
+            None => "no release label".into(),
         };
         format!("{}; {version}; {} zones; content {}", self.description, self.zones, self.fingerprint.short())
     }
@@ -148,10 +162,9 @@ impl<'a> SourceSummary<'a> {
 struct Report<'a> {
     left: SourceSummary<'a>,
     right: SourceSummary<'a>,
-    window_start: UtcDate,
-    window_end: UtcDate,
-    now: Timestamp,
-    counts: Vec<(DifferenceSeverity, usize)>,
+    /// Zone differences by severity, most severe first.
+    counts: BTreeMap<DifferenceSeverity, usize>,
+    /// The comparison, with its window and the time it classified against.
     result: &'a TzdbDiff,
 }
 
@@ -204,9 +217,6 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let report = Report {
         left: SourceSummary::new(&cli.left, &left),
         right: SourceSummary::new(&cli.right, &right),
-        window_start: window.start.date(),
-        window_end: window.end.date(),
-        now,
         counts: DifferenceSeverity::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
         result: &diff,
     };
@@ -222,36 +232,29 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 const SIDES: render::Sides<'static> = render::Sides { left: "left", right: "right" };
 
 fn text(r: &Report, cli: &Cli) -> String {
+    let d = r.result;
     let mut out = String::new();
-    out.push_str(&format!("left:  {}\n", r.left.line()));
-    out.push_str(&format!("right: {}\n", r.right.line()));
-    out.push_str(&format!("window {} to {}, now {}\n", r.window_start, r.window_end, r.now));
+    let _ = writeln!(out, "left:  {}", r.left.line());
+    let _ = writeln!(out, "right: {}", r.right.line());
+    let _ = writeln!(out, "window {} to {}, now {}", d.window.start.date(), d.window.end.date(), d.now);
     for (side, s) in [("left", &r.left), ("right", &r.right)] {
         if s.releases_disagree {
-            let labels: Vec<String> = s.releases.iter().map(|(l, src)| format!("{l} ({src})")).collect();
-            out.push_str(&format!("warning: {side} release labels disagree: {}\n", labels.join(", ")));
+            let labels: Vec<String> = s.releases.iter().map(|r| format!("{} ({})", r.label, r.source)).collect();
+            let _ = writeln!(out, "warning: {side} release labels disagree: {}", labels.join(", "));
         }
-        for (name, err) in &s.problems {
-            out.push_str(&format!("warning: {side} {name}: {err}\n"));
+        for p in &s.problems {
+            let _ = writeln!(out, "warning: {side} {}: {}", p.name, p.reason);
         }
     }
-    let d = r.result;
-    out.push_str(&format!(
-        "\n{} zones in both, {} identical; {}\n",
-        d.compared,
-        d.identical,
-        render::SeverityCounts(d)
-    ));
+    let _ = writeln!(out, "\n{} zones in both, {} identical; {}", d.compared, d.identical, render::SeverityCounts(d));
     if !d.diffs.is_empty() {
-        out.push('\n');
         let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
         let zones =
             render::ZoneDiffs { diff: d, sides: SIDES, detail_through: through, max_intervals: cli.max_intervals };
-        out.push_str(&zones.to_string());
+        let _ = write!(out, "\n{zones}");
     }
     if !d.defaults.is_empty() {
-        out.push('\n');
-        out.push_str(&render::DefaultDiffs { diff: d, sides: SIDES, max_intervals: cli.max_intervals }.to_string());
+        let _ = write!(out, "\n{}", render::DefaultDiffs { diff: d, sides: SIDES, max_intervals: cli.max_intervals });
     }
     out
 }
