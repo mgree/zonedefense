@@ -50,6 +50,30 @@ fn fail_on_and_zone_filter() {
     let (code, out) = tzdiff(&["--now", "2026-01-01", "--zone", "America/Winnipeg", "--fail-on", "current", l, r]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("future      America/Winnipeg"), "{out}");
+    // Severities are exact, in a list or repeated; groups name several.
+    let fails = |fail_on: &[&str]| {
+        let mut args = vec!["--now", "2026-01-01", "--zone", "America/Winnipeg"];
+        args.extend(fail_on.iter().flat_map(|f| ["--fail-on", f]));
+        tzdiff(&[args, vec![l, r]].concat()).0
+    };
+    assert_eq!(fails(&["current,limit-2038"]), 0);
+    assert_eq!(fails(&["current,future"]), 1);
+    assert_eq!(fails(&["current", "future"]), 1);
+    assert_eq!(fails(&["actionable"]), 1);
+    assert_eq!(fails(&["never"]), 0);
+    assert_eq!(fails(&["renamed"]), 2);
+}
+
+/// Windows and times before year 0 work, in ISO 8601's form.
+#[test]
+fn negative_years() {
+    let d = testdata("debian-2026f");
+    let d = d.to_str().unwrap();
+    let (code, out) = tzdiff(&["--from-year", "-100", "--to-year", "100", "--now", "-0001-06-01", d, d]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("window -0100-01-01 to 0100-01-01, now -0001-06-01T00:00:00Z"), "{out}");
+    assert_eq!(tzdiff(&["--from-year=-10000", d, d]).0, 2);
+    assert_eq!(tzdiff(&["--recent-years", "-1", d, d]).0, 2);
 }
 
 #[test]

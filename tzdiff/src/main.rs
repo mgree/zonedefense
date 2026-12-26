@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, compare_tzdbs, render};
+use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, Loaded, load_path, releases_disagree};
 use tzdata_model::civil::{UtcDate, parse_time};
 use tzdata_model::{ContentHash, Timestamp, Window};
@@ -27,28 +27,31 @@ struct Cli {
     left: PathBuf,
     /// The second copy (called "right" in the report).
     right: PathBuf,
-    /// First year of the comparison window.
-    #[arg(long, default_value_t = 1970)]
+    /// First year of the comparison window, from -9999 to 9999.
+    #[arg(long, default_value_t = 1970, allow_negative_numbers = true, value_parser = years())]
     from_year: i64,
-    /// Year at which the comparison window ends (exclusive).
-    #[arg(long, default_value_t = 2100)]
+    /// Year at which the comparison window ends (exclusive), from -9999 to 9999.
+    #[arg(long, default_value_t = 2100, allow_negative_numbers = true, value_parser = years())]
     to_year: i64,
     /// Classify relative to this time instead of the clock: YYYY-MM-DD, an RFC 3339 UTC
     /// time, or Unix seconds.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     now: Option<String>,
     /// Past differences ending within this many years count as "recent".
-    #[arg(long, default_value_t = 5)]
-    recent_years: i64,
-    /// Compare only this zone; repeatable.
+    #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+    recent_years: u32,
+    /// Compare only this zone; repeatable to specify multiple zones of interest.
     #[arg(long = "zone", value_name = "NAME")]
     zones: Vec<String>,
+    // / Specify the output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
-    /// Exit 1 if any difference is at least this severe.
-    #[arg(long, value_enum, default_value_t = FailOn::Actionable)]
-    fail_on: FailOn,
-    /// Show every difference, not only actionable ones and recent corrections.
+    /// Exit 1 if any difference has one of these severities: current, future, limit-2038,
+    /// missing, alias, recent, past, historical or metadata; or actionable (current
+    /// through alias), any, or never. Repeatable, or separate with commas.
+    #[arg(long, value_name = "SEVERITY", value_delimiter = ',', default_value = "actionable", value_parser = parse_fail_on)]
+    fail_on: Vec<FailOn>,
+    /// Show every severity, including past, historical and metadata.
     #[arg(long)]
     all: bool,
     /// Divergent intervals to show per zone in text output.
@@ -62,29 +65,39 @@ enum Format {
     Json,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+/// The years the civil-date code is tested over.
+fn years() -> clap::builder::RangedI64ValueParser {
+    clap::value_parser!(i64).range(-9999..=9999)
+}
+
+/// One `--fail-on` item: a severity, or a named group of them.
+#[derive(Clone, Copy)]
 enum FailOn {
-    Never,
-    Current,
-    /// Current and future differences, including the 2038 limit.
-    Future,
-    /// Future differences plus missing zones and aliases.
+    Severity(DifferenceSeverity),
     Actionable,
-    Recent,
-    Past,
     Any,
+    Never,
+}
+
+fn parse_fail_on(s: &str) -> Result<FailOn, String> {
+    match s {
+        "actionable" => Ok(FailOn::Actionable),
+        "any" => Ok(FailOn::Any),
+        "never" => Ok(FailOn::Never),
+        _ => s.parse().map(FailOn::Severity).map_err(|e: UnknownSeverity| {
+            let names: Vec<String> = DifferenceSeverity::ALL.iter().map(|s| s.to_string()).collect();
+            format!("{e}; expected {}, actionable, any or never", names.join(", "))
+        }),
+    }
 }
 
 impl FailOn {
-    fn threshold(self) -> Option<DifferenceSeverity> {
+    fn includes(self, severity: DifferenceSeverity) -> bool {
         match self {
-            FailOn::Never => None,
-            FailOn::Current => Some(DifferenceSeverity::Current),
-            FailOn::Future => Some(DifferenceSeverity::Limit2038),
-            FailOn::Actionable => Some(DifferenceSeverity::Alias),
-            FailOn::Recent => Some(DifferenceSeverity::Recent),
-            FailOn::Past => Some(DifferenceSeverity::Past),
-            FailOn::Any => Some(DifferenceSeverity::Metadata),
+            FailOn::Severity(s) => s == severity,
+            FailOn::Actionable => severity <= DifferenceSeverity::Alias,
+            FailOn::Any => true,
+            FailOn::Never => false,
         }
     }
 }
@@ -202,7 +215,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         Format::Text => print!("{}", text(&report, &cli)),
     }
 
-    let failed = cli.fail_on.threshold().is_some_and(|t| diff.worst().is_some_and(|w| w <= t));
+    let failed = diff.diffs.iter().any(|d| cli.fail_on.iter().any(|f| f.includes(d.severity)));
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 

@@ -69,6 +69,19 @@ impl fmt::Display for DifferenceSeverity {
     }
 }
 
+/// No severity has this name.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown severity {0:?}")]
+pub struct UnknownSeverity(pub String);
+
+/// The names [`Display`](fmt::Display) gives.
+impl std::str::FromStr for DifferenceSeverity {
+    type Err = UnknownSeverity;
+    fn from_str(s: &str) -> Result<Self, UnknownSeverity> {
+        DifferenceSeverity::ALL.into_iter().find(|v| v.to_string() == s).ok_or_else(|| UnknownSeverity(s.into()))
+    }
+}
+
 impl Serialize for DifferenceSeverity {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
@@ -85,17 +98,17 @@ pub struct Options {
 
 impl Options {
     /// Differences in the `recent_years` before `now` count as recent.
-    pub fn new(now: Timestamp, recent_years: i64) -> Options {
+    pub fn new(now: Timestamp, recent_years: u32) -> Options {
         Options { now, recent_since: years_before(now, recent_years) }
     }
 }
 
 /// The same UTC date and time `years` years before `t`; February 29 becomes February 28
 /// in a common year.
-fn years_before(t: Timestamp, years: i64) -> Timestamp {
+fn years_before(t: Timestamp, years: u32) -> Timestamp {
     let midnight = Timestamp::from_days(t.days());
     let (y, m, d) = civil_from_days(t.days());
-    let y = y - years;
+    let y = y - i64::from(years);
     let d = d.min(days_in_month(y, m).expect("civil_from_days gives a month from 1 to 12"));
     Timestamp::from_days(days_from_civil(y, m, d)) + (t - midnight)
 }
@@ -506,6 +519,14 @@ mod tests {
             d.diffs[0].presence,
             Presence::OnlyIn { side: Side::Right, added: Some(Added { release: "2022g", .. }) }
         ));
+    }
+
+    #[test]
+    fn severity_names_round_trip() {
+        for s in DifferenceSeverity::ALL {
+            assert_eq!(s.to_string().parse::<DifferenceSeverity>().unwrap(), s);
+        }
+        assert!("renamed".parse::<DifferenceSeverity>().is_err());
     }
 
     #[test]
