@@ -10,7 +10,7 @@ use clap::{Parser, ValueEnum};
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, UnknownSeverity, compare_tzdbs, render};
-use tzdata_formats::source::{LoadError, Loaded, load_path, releases_disagree};
+use tzdata_formats::source::{Description, EntryError, LoadError, Loaded, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::parse_time;
 use tzdata_model::{ContentHash, Timestamp, Window};
 
@@ -81,16 +81,27 @@ enum FailOn {
     Never,
 }
 
-fn parse_fail_on(s: &str) -> Result<FailOn, String> {
+fn parse_fail_on(s: &str) -> Result<FailOn, UnknownFailOn> {
     match s {
         "actionable" => Ok(FailOn::Actionable),
         "any" => Ok(FailOn::Any),
         "never" => Ok(FailOn::Never),
-        _ => s.parse().map(FailOn::Severity).map_err(|e: UnknownSeverity| {
-            let names: Vec<String> = DifferenceSeverity::ALL.iter().map(|s| s.to_string()).collect();
-            let names = names.join(", ");
-            format!("{e}; expected {names}, actionable, any or never")
-        }),
+        _ => s.parse().map(FailOn::Severity).map_err(UnknownFailOn),
+    }
+}
+
+/// A `--fail-on` value that is neither a severity nor a group.
+#[derive(Debug, Error)]
+struct UnknownFailOn(UnknownSeverity);
+
+impl fmt::Display for UnknownFailOn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let UnknownFailOn(unknown) = self;
+        write!(f, "{unknown}; expected ")?;
+        for severity in DifferenceSeverity::ALL {
+            write!(f, "{severity}, ")?;
+        }
+        write!(f, "actionable, any or never")
     }
 }
 
@@ -108,8 +119,10 @@ impl FailOn {
 #[derive(Serialize)]
 struct SourceSummary<'a> {
     /// The path as given, lossily converted to UTF-8.
-    path: String,
-    description: &'a str,
+    #[serde(serialize_with = "lossy_path")]
+    path: &'a Path,
+    #[serde(serialize_with = "display")]
+    description: Description<'a>,
     /// Every release label found, most trusted first.
     releases: Vec<ReleaseLabel<'a>>,
     /// Whether the labels name different releases, as after a partial upgrade.
@@ -127,29 +140,36 @@ struct SourceSummary<'a> {
 struct ReleaseLabel<'a> {
     label: &'a str,
     /// Where it was found, such as `tzdata.zi`.
-    source: String,
+    #[serde(serialize_with = "display")]
+    source: &'a ReleaseSource,
 }
 
 #[derive(Serialize)]
 struct Unreadable<'a> {
     name: &'a str,
-    reason: String,
+    #[serde(serialize_with = "display")]
+    reason: &'a EntryError,
+}
+
+/// Serialize a value as the string its `Display` gives.
+fn display<T: fmt::Display, S: serde::Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(value)
+}
+
+fn lossy_path<S: serde::Serializer>(path: &&Path, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(&path.display())
 }
 
 impl<'a> SourceSummary<'a> {
-    fn new(path: &Path, l: &'a Loaded) -> Self {
+    fn new(path: &'a Path, l: &'a Loaded) -> Self {
         SourceSummary {
-            path: path.to_string_lossy().into_owned(),
-            description: &l.description,
-            releases: l
-                .releases
-                .iter()
-                .map(|r| ReleaseLabel { label: &r.label, source: r.source.to_string() })
-                .collect(),
+            path,
+            description: l.description(),
+            releases: l.releases.iter().map(|r| ReleaseLabel { label: &r.label, source: &r.source }).collect(),
             releases_disagree: releases_disagree(&l.releases),
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
-            problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: p.error.to_string() }).collect(),
+            problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: &p.error }).collect(),
             other_trees: &l.other_trees,
         }
     }

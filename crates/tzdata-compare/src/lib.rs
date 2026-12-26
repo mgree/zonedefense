@@ -51,11 +51,10 @@ impl DifferenceSeverity {
     ];
 }
 
-/// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment
-/// (`{:<11}`).
-impl fmt::Display for DifferenceSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(match self {
+impl DifferenceSeverity {
+    /// `current`, `limit-2038` and so on.
+    fn name(self) -> &'static str {
+        match self {
             DifferenceSeverity::Current => "current",
             DifferenceSeverity::Future => "future",
             DifferenceSeverity::Limit2038 => "limit-2038",
@@ -65,7 +64,15 @@ impl fmt::Display for DifferenceSeverity {
             DifferenceSeverity::Past => "past",
             DifferenceSeverity::Historical => "historical",
             DifferenceSeverity::Metadata => "metadata",
-        })
+        }
+    }
+}
+
+/// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment
+/// (`{:<11}`).
+impl fmt::Display for DifferenceSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.name())
     }
 }
 
@@ -78,7 +85,7 @@ pub struct UnknownSeverity(pub String);
 impl std::str::FromStr for DifferenceSeverity {
     type Err = UnknownSeverity;
     fn from_str(s: &str) -> Result<Self, UnknownSeverity> {
-        DifferenceSeverity::ALL.into_iter().find(|v| v.to_string() == s).ok_or_else(|| UnknownSeverity(s.into()))
+        DifferenceSeverity::ALL.into_iter().find(|v| v.name() == s).ok_or_else(|| UnknownSeverity(s.into()))
     }
 }
 
