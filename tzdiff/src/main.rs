@@ -185,7 +185,8 @@ impl fmt::Display for SourceSummary<'_> {
             Some(ReleaseLabel { label, source }) => write!(f, "tzdata {label} (from {source})")?,
             None => write!(f, "no release label")?,
         }
-        write!(f, "; {zones} zones; content {content}")
+        let zones = render::Count(*zones, "zone");
+        write!(f, "; {zones}; content {content}")
     }
 }
 
@@ -299,7 +300,8 @@ impl fmt::Display for Text<'_> {
             }
         }
         let counts = render::SeverityCounts(d);
-        write!(f, "\n{compared} zones in both, {identical} identical")?;
+        let compared = render::Count(*compared, "zone");
+        write!(f, "\n{compared} in both, {identical} identical")?;
         for (name, side) in [("left", Side::Left), ("right", Side::Right)] {
             let only = d.only_in(side);
             if only > 0 {

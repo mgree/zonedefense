@@ -21,6 +21,18 @@ impl Display for SeverityCounts<'_> {
     }
 }
 
+/// `1 zone`, `2 zones`: a count and a noun that takes `s` in the plural.
+#[derive(Clone, Copy)]
+pub struct Count(pub usize, pub &'static str);
+
+impl Display for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Count(n, noun) = *self;
+        let s = if n == 1 { "" } else { "s" };
+        write!(f, "{n} {noun}{s}")
+    }
+}
+
 /// The names the output gives the two copies.
 #[derive(Clone, Copy)]
 pub struct Sides<'a> {
@@ -71,19 +83,28 @@ impl Display for ZoneGroup<'_> {
             let shown = v.display(window);
             writeln!(f, "      {shown}")?;
         }
-        let more = shown.len().saturating_sub(max_intervals);
-        if more > 0 {
-            writeln!(f, "      ... {more} more intervals")?;
-        }
-        if !hidden.is_empty() {
-            let counts = DifferenceSeverity::ALL
+        // The intervals left out: the rest of those shown, and, counted by severity, those
+        // less severe than `detail_through`.
+        let more = Count(shown.len().saturating_sub(max_intervals), "more interval");
+        let hidden_counts = || {
+            DifferenceSeverity::ALL
                 .into_iter()
                 .map(|s| (s, hidden.iter().filter(|v| v.severity == s).count()))
                 .filter(|&(_, n)| n > 0)
-                .format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")));
-            writeln!(f, "      (intervals not shown: {counts}; use --all)")?;
+                .format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")))
+        };
+        match (more.0 > 0, !hidden.is_empty()) {
+            (true, true) => {
+                let hidden = hidden_counts();
+                writeln!(f, "      ... {more} (and {hidden}; use --all)")
+            }
+            (true, false) => writeln!(f, "      ... {more}"),
+            (false, true) => {
+                let hidden = hidden_counts();
+                writeln!(f, "      (intervals not shown: {hidden}; use --all)")
+            }
+            (false, false) => Ok(()),
         }
-        Ok(())
     }
 }
 
