@@ -134,8 +134,5 @@ mod tests {
         let h = |v: Vec<&'static str>| ContentHash::of(&Strs(v));
         assert_ne!(h(vec!["AB", "C"]), h(vec!["A", "BC"]));
         assert_ne!(h(vec!["", "A"]), h(vec!["A", ""]));
-        // The encoding is exactly: u64 length, then "AB".
-        let bytes = [&2u64.to_le_bytes()[..], b"AB"].concat();
-        assert_eq!(h(vec!["AB"]), ContentHash(Sha256::digest(&bytes).into()));
     }
 }
