@@ -64,14 +64,14 @@ fn fail_on_and_zone_filter() {
     assert_eq!(fails(&["renamed"]), 2);
 }
 
-/// Windows and times before year 0 work, in ISO 8601's form.
+/// Windows and times before year 0 work, in RFC 9557's form.
 #[test]
 fn negative_years() {
     let d = testdata("debian-2026f");
     let d = d.to_str().unwrap();
-    let (code, out) = tzdiff(&["--from-year", "-100", "--to-year", "100", "--now", "-0001-06-01", d, d]);
+    let (code, out) = tzdiff(&["--from-year", "-100", "--to-year", "100", "--now", "-000001-06-01", d, d]);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("window -0100-01-01 to 0100-01-01, now -0001-06-01T00:00:00Z"), "{out}");
+    assert!(out.contains("window -000100-01-01 to 0100-01-01, now -000001-06-01T00:00:00Z"), "{out}");
     assert_eq!(tzdiff(&["--from-year=-10000", d, d]).0, 2);
     assert_eq!(tzdiff(&["--recent-years", "-1", d, d]).0, 2);
 }

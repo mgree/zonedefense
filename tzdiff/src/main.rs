@@ -43,7 +43,7 @@ struct Cli {
     /// Compare only this zone; repeatable to specify multiple zones of interest.
     #[arg(long = "zone", value_name = "NAME")]
     zones: Vec<String>,
-    // / Specify the output format.
+    /// Specify the output format.
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
     /// Exit 1 if any difference has one of these severities: current, future, limit-2038,
