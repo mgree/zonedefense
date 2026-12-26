@@ -1,5 +1,7 @@
 //! TZif (RFC 9636) reading and writing.
 
+use std::io::Write as _;
+
 use thiserror::Error;
 use tzdata_model::posix::ParseError;
 use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
@@ -353,7 +355,7 @@ impl Tzif {
             self.write_block(&mut out, Width::Bits64);
             out.push(b'\n');
             if let Some(footer) = &self.footer {
-                out.extend_from_slice(footer.to_string().as_bytes());
+                write!(out, "{footer}").expect("writing to a Vec can't fail");
             }
             out.push(b'\n');
         }

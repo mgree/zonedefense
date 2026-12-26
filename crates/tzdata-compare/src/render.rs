@@ -2,6 +2,8 @@
 
 use std::fmt::{self, Display};
 
+use itertools::Itertools as _;
+
 use crate::{Added, Alias, DifferenceSeverity, Presence, Side, TzdbDiff, Window, ZoneDiff};
 
 /// `2 future, 3 recent`, most severe first; `no differences` if empty.
@@ -9,14 +11,13 @@ pub struct SeverityCounts<'a>(pub &'a TzdbDiff);
 
 impl Display for SeverityCounts<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let counts = || DifferenceSeverity::ALL.iter().map(|&s| (s, self.0.count(s))).filter(|(_, n)| *n > 0);
-        if counts().next().is_none() {
+        let mut counts =
+            DifferenceSeverity::ALL.iter().map(|&s| (s, self.0.count(s))).filter(|(_, n)| *n > 0).peekable();
+        if counts.peek().is_none() {
             return f.write_str("no differences");
         }
-        for (i, (s, n)) in counts().enumerate() {
-            write!(f, "{}{n} {s}", if i == 0 { "" } else { ", " })?;
-        }
-        Ok(())
+        let counts = counts.format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")));
+        write!(f, "{counts}")
     }
 }
 
@@ -39,6 +40,7 @@ impl<'a> Sides<'a> {
 
 /// One zone's difference: a header line, then up to `max_intervals` divergences, the
 /// most severe first.
+#[derive(Clone, Copy)]
 pub struct ZoneDiffDisplay<'a> {
     pub diff: &'a ZoneDiff,
     pub window: Window,
@@ -48,15 +50,18 @@ pub struct ZoneDiffDisplay<'a> {
 
 impl Display for ZoneDiffDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (d, sides) = (self.diff, self.sides);
-        write!(f, "  {:<11} {}", d.severity, d.name)?;
-        match &d.presence {
+        let ZoneDiffDisplay { diff: d, window, sides, max_intervals } = *self;
+        let ZoneDiff { name, severity, presence } = d;
+        write!(f, "  {severity:<11} {name}")?;
+        match presence {
             Presence::Both { .. } => {}
             Presence::Aliased { side, counterpart, .. } => {
-                write!(f, ": only in {}; {} has it as {counterpart}", sides.name(*side), sides.other(*side))?;
+                let (only, other) = (sides.name(*side), sides.other(*side));
+                write!(f, ": only in {only}; {other} has it as {counterpart}")?;
             }
             Presence::OnlyIn { side, added } => {
-                write!(f, ": only in {}", sides.name(*side))?;
+                let only = sides.name(*side);
+                write!(f, ": only in {only}")?;
                 match added {
                     Some(Added { release, split_from: Some(from) }) => {
                         write!(f, " (added in tzdata {release}, split from {from})")?;
@@ -66,20 +71,24 @@ impl Display for ZoneDiffDisplay<'_> {
                 }
             }
             Presence::Neither { alias } => {
-                write!(f, ": in neither {} nor {}", sides.left, sides.right)?;
+                let Sides { left, right } = sides;
+                write!(f, ": in neither {left} nor {right}")?;
                 if let Some(Alias { side, name }) = alias {
-                    write!(f, " ({} has it as {name})", sides.name(*side))?;
+                    let has = sides.name(*side);
+                    write!(f, " ({has} has it as {name})")?;
                 }
             }
         }
         writeln!(f)?;
         let mut divs: Vec<_> = d.divergences().iter().collect();
         divs.sort_by_key(|v| (v.severity, v.start));
-        for v in divs.iter().take(self.max_intervals) {
-            writeln!(f, "      {}", v.display(self.window))?;
+        for v in divs.iter().take(max_intervals) {
+            let shown = v.display(window);
+            writeln!(f, "      {shown}")?;
         }
-        if divs.len() > self.max_intervals {
-            writeln!(f, "      ... {} more intervals", divs.len() - self.max_intervals)?;
+        let more = divs.len().saturating_sub(max_intervals);
+        if more > 0 {
+            writeln!(f, "      ... {more} more intervals")?;
         }
         Ok(())
     }
@@ -111,7 +120,8 @@ impl Display for ZoneDiffs<'_> {
         // Every compact diff is missing, so its list goes between the missing zones shown
         // in full and the less severe differences.
         for d in shown().filter(|d| d.severity <= DifferenceSeverity::Missing && !compact(d)) {
-            write!(f, "{}", self.zone(d))?;
+            let zone = self.zone(d);
+            write!(f, "{zone}")?;
         }
         if self.detail_through >= DifferenceSeverity::Missing {
             for side in [Side::Left, Side::Right] {
@@ -126,18 +136,18 @@ impl Display for ZoneDiffs<'_> {
             }
         }
         for d in shown().filter(|d| d.severity > DifferenceSeverity::Missing) {
-            write!(f, "{}", self.zone(d))?;
+            let zone = self.zone(d);
+            write!(f, "{zone}")?;
         }
-        let hidden: Vec<String> = DifferenceSeverity::ALL
-            .iter()
-            .filter(|&&s| s > self.detail_through)
-            .filter_map(|&s| match self.diff.count(s) {
-                0 => None,
-                n => Some(format!("{n} {s}")),
-            })
-            .collect();
-        if !hidden.is_empty() {
-            writeln!(f, "  (not shown: {}; use --all)", hidden.join(", "))?;
+        let mut hidden = DifferenceSeverity::ALL
+            .into_iter()
+            .filter(|&s| s > self.detail_through)
+            .map(|s| (s, self.diff.count(s)))
+            .filter(|&(_, n)| n > 0)
+            .peekable();
+        if hidden.peek().is_some() {
+            let hidden = hidden.format_with(", ", |(s, n), f| f(&format_args!("{n} {s}")));
+            writeln!(f, "  (not shown: {hidden}; use --all)")?;
         }
         Ok(())
     }
@@ -148,7 +158,8 @@ fn write_list(f: &mut fmt::Formatter<'_>, side_name: &str, names: &[&str]) -> fm
     if names.is_empty() {
         return Ok(());
     }
-    writeln!(f, "  {:<11} only in {side_name} ({}):", DifferenceSeverity::Missing, names.len())?;
+    let (missing, count) = (DifferenceSeverity::Missing, names.len());
+    writeln!(f, "  {missing:<11} only in {side_name} ({count}):")?;
     let mut width = 5;
     f.write_str("     ")?;
     for n in names {

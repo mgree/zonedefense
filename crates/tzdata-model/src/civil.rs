@@ -159,7 +159,7 @@ impl fmt::Display for Timestamp {
         let (y, m, d) = civil_from_days(self.days());
         let s = self.0.rem_euclid(SECS_PER_DAY);
         let (hh, mm, ss) = (s / 3600, s / 60 % 60, s % 60);
-        pad(f, format_args!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+        pad(f, format_args!("{}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z", Year(y)))
     }
 }
 
@@ -184,7 +184,20 @@ impl Serialize for UtcDate {
 impl fmt::Display for UtcDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (y, m, d) = civil_from_days(self.0.days());
-        pad(f, format_args!("{y:04}-{m:02}-{d:02}"))
+        pad(f, format_args!("{}-{m:02}-{d:02}", Year(y)))
+    }
+}
+
+/// A year as RFC 9557 and jiff write it: four digits from 0 to 9999 (`0100`), otherwise
+/// ISO 8601's expanded form, a sign and at least six digits (`-000100`, `+010000`).
+struct Year(i64);
+
+impl fmt::Display for Year {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            0..=9999 => write!(f, "{:04}", self.0),
+            y => write!(f, "{}{:06}", if y < 0 { '-' } else { '+' }, y.unsigned_abs()),
+        }
     }
 }
 
@@ -219,7 +232,8 @@ impl fmt::Display for UtcOffset {
 ///   time is never taken for UTC by mistake
 /// - an optionally negative decimal integer: Unix seconds
 ///
-/// Years are four digits; every field is range-checked.
+/// Years are four digits, or a sign and six digits as [`Timestamp`] displays them
+/// (`-000100-01-01`); every field is range-checked.
 pub fn parse_time(s: &str) -> Option<Timestamp> {
     let s = s.trim();
     let digits = |s: &str, n: usize| -> Option<u32> {
@@ -232,8 +246,18 @@ pub fn parse_time(s: &str) -> Option<Timestamp> {
         Some((d, t)) => (d, Some(t.strip_suffix('Z')?)),
         None => (s, None),
     };
-    let mut it = date.split('-');
-    let y = digits(it.next()?, 4)? as i64;
+    let (y, rest) = match date.as_bytes().first()? {
+        sign @ (b'+' | b'-') => {
+            let y = digits(date.get(1..7)?, 6)? as i64;
+            // RFC 9557 has no negative zero.
+            if *sign == b'-' && y == 0 {
+                return None;
+            }
+            (if *sign == b'-' { -y } else { y }, &date[7..])
+        }
+        _ => (digits(date.get(..4)?, 4)? as i64, &date[4..]),
+    };
+    let mut it = rest.strip_prefix('-')?.split('-');
     let m = digits(it.next()?, 2)?;
     let d = digits(it.next()?, 2)?;
     if it.next().is_some() || d == 0 || d > days_in_month(y, m)? {
@@ -278,6 +302,9 @@ mod tests {
         assert_eq!(ts(-1).to_string(), "1969-12-31T23:59:59Z");
         assert_eq!(format!("{:?}", ts(-1)), "Timestamp(1969-12-31T23:59:59Z)");
         assert_eq!(ts(-1).date().to_string(), "1969-12-31");
+        assert_eq!(year_start(-100).date().to_string(), "-000100-01-01");
+        assert_eq!(year_start(0).to_string(), "0000-01-01T00:00:00Z");
+        assert_eq!(year_start(10_000).date().to_string(), "+010000-01-01");
         assert_eq!(UtcOffset(19_800).to_string(), "UTC+05:30");
         assert_eq!(UtcOffset(-10_800).to_string(), "UTC-03:00");
         assert_eq!(UtcOffset(-17_762).to_string(), "UTC-04:56:02");
@@ -289,7 +316,7 @@ mod tests {
         // The most extreme values fit the buffer (`to_string` panics if formatting fails).
         // i64 seconds span about ±292,277,024,627 years around 1970.
         assert_eq!(Timestamp::MIN.to_string(), "-292277022657-01-27T08:29:52Z");
-        assert_eq!(Timestamp::MAX.to_string(), "292277026596-12-04T15:30:07Z");
+        assert_eq!(Timestamp::MAX.to_string(), "+292277026596-12-04T15:30:07Z");
         assert_eq!(UtcOffset(i32::MIN).to_string(), "UTC-596523:14:08");
         assert_eq!(weekday(0), 4);
     }
@@ -303,6 +330,8 @@ mod tests {
         assert_eq!(secs("12345"), Some(12_345));
         assert_eq!(secs("-86400"), Some(-86_400));
         assert_eq!(parse_time(" 2024-02-29 "), Some(Timestamp::from_days(19_782)));
+        assert_eq!(parse_time("-000100-01-01"), Some(year_start(-100)));
+        assert_eq!(parse_time("+010000-01-01T12:00Z"), Some(year_start(10_000) + 43_200));
     }
 
     #[test]
@@ -338,6 +367,11 @@ mod tests {
             "2024-04-01T10Z",       // too few fields
             "2024-04-01T10:00:00:00Z",
             "2024-04-01T10:00+05:00",
+            "-100-01-01",     // a signed year has six digits
+            "-0100-01-01",    // a signed year has six digits
+            "+2024-04-01",    // a signed year has six digits
+            "-000000-01-01",  // no negative zero
+            "--000100-01-01", // sign
             "+12345",
             "1e9",
             "",
@@ -391,6 +425,7 @@ mod tests {
             assert_eq!(days_in_month(y, m), Some(date.days_in_month() as u32));
             assert_eq!(is_leap(y), date.in_leap_year());
             assert_eq!(Weekday::from_sunday_zero_offset(weekday(z) as i8).unwrap(), date.weekday());
+            assert_eq!(Timestamp::from_days(z).date().to_string(), date.to_string());
             if z < days_from_civil(9999, 12, 31) {
                 date = date.tomorrow().unwrap();
             }
@@ -414,21 +449,11 @@ mod tests {
         for t in samples {
             let ts = jiff::Timestamp::from_second(t).unwrap();
             let dt = jiff::tz::Offset::UTC.to_datetime(ts);
-            let want = format!(
-                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                dt.year(),
-                dt.month(),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second()
-            );
+            let want = ts.to_string();
             let t = Timestamp::from_unix_secs(t);
             assert_eq!(t.to_string(), want, "{t:?}");
+            assert_eq!(parse_time(&want), Some(t), "{want}");
             assert_eq!(year_of(t), dt.year() as i64, "{t:?}");
-            if (0..=9999).contains(&dt.year()) {
-                assert_eq!(parse_time(&want), Some(t), "{want}");
-            }
         }
     }
 }

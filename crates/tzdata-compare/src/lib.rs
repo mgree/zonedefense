@@ -51,11 +51,10 @@ impl DifferenceSeverity {
     ];
 }
 
-/// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment
-/// (`{:<11}`).
-impl fmt::Display for DifferenceSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.pad(match self {
+impl DifferenceSeverity {
+    /// `current`, `limit-2038` and so on.
+    fn name(self) -> &'static str {
+        match self {
             DifferenceSeverity::Current => "current",
             DifferenceSeverity::Future => "future",
             DifferenceSeverity::Limit2038 => "limit-2038",
@@ -65,7 +64,28 @@ impl fmt::Display for DifferenceSeverity {
             DifferenceSeverity::Past => "past",
             DifferenceSeverity::Historical => "historical",
             DifferenceSeverity::Metadata => "metadata",
-        })
+        }
+    }
+}
+
+/// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment
+/// (`{:<11}`).
+impl fmt::Display for DifferenceSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.name())
+    }
+}
+
+/// No severity has this name.
+#[derive(Debug, thiserror::Error)]
+#[error("unknown severity {0:?}")]
+pub struct UnknownSeverity(pub String);
+
+/// The names [`Display`](fmt::Display) gives.
+impl std::str::FromStr for DifferenceSeverity {
+    type Err = UnknownSeverity;
+    fn from_str(s: &str) -> Result<Self, UnknownSeverity> {
+        DifferenceSeverity::ALL.into_iter().find(|v| v.name() == s).ok_or_else(|| UnknownSeverity(s.into()))
     }
 }
 
@@ -85,17 +105,17 @@ pub struct Options {
 
 impl Options {
     /// Differences in the `recent_years` before `now` count as recent.
-    pub fn new(now: Timestamp, recent_years: i64) -> Options {
+    pub fn new(now: Timestamp, recent_years: u32) -> Options {
         Options { now, recent_since: years_before(now, recent_years) }
     }
 }
 
 /// The same UTC date and time `years` years before `t`; February 29 becomes February 28
 /// in a common year.
-fn years_before(t: Timestamp, years: i64) -> Timestamp {
+fn years_before(t: Timestamp, years: u32) -> Timestamp {
     let midnight = Timestamp::from_days(t.days());
     let (y, m, d) = civil_from_days(t.days());
-    let y = y - years;
+    let y = y - i64::from(years);
     let d = d.min(days_in_month(y, m).expect("civil_from_days gives a month from 1 to 12"));
     Timestamp::from_days(days_from_civil(y, m, d)) + (t - midnight)
 }
@@ -506,6 +526,14 @@ mod tests {
             d.diffs[0].presence,
             Presence::OnlyIn { side: Side::Right, added: Some(Added { release: "2022g", .. }) }
         ));
+    }
+
+    #[test]
+    fn severity_names_round_trip() {
+        for s in DifferenceSeverity::ALL {
+            assert_eq!(s.to_string().parse::<DifferenceSeverity>().unwrap(), s);
+        }
+        assert!("renamed".parse::<DifferenceSeverity>().is_err());
     }
 
     #[test]
