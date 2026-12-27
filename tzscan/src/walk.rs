@@ -1,20 +1,30 @@
 //! Reading a live directory tree into a [`Tree`], with several threads.
 //!
-//! The work is mostly waiting on the filesystem, one `stat` or `open` at a time, so
-//! threads that each read a directory keep more requests in flight. Workers share a stack
-//! of directories still to read; each keeps what it finds in its own [`Tree`], and the
-//! trees are merged once every thread has joined.
+//! The work is mostly waiting on the filesystem, one `open` or `getdents` at a time, so
+//! threads that each read a directory keep more requests in flight. Workers share a
+//! [`WorkQueue`] of directories still to read; each keeps what it finds in its own
+//! [`Tree`], and the trees are merged once every thread has joined.
+//!
+//! Every directory is opened relative to its parent's descriptor, and every file relative
+//! to its directory's, so the kernel never resolves a full path again. A directory still
+//! to read holds its parent open; a parent closes once all its subdirectories are read.
+//! Symlinks are recorded, never followed: what a link points at is found where it is.
 
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
+use std::fs;
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::Arc;
 use std::thread;
 
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir};
 use serde::Serialize;
 use tzdata_formats::source::ArchiveKind;
 
+use crate::queue::WorkQueue;
 use crate::tree::{self, Tree};
 
 /// The default number of threads: the work is mostly waiting, so more than the cores.
@@ -23,19 +33,32 @@ pub fn default_jobs() -> usize {
     (cores * 2).clamp(4, 32)
 }
 
-/// Directories still to read, and how many are queued or being read: the walk is over
-/// when none are.
-struct Queue {
-    stack: Vec<PathBuf>,
-    pending: usize,
+/// A directory still to read: its name in its parent, which is held open, and its path
+/// in the tree. The root has no parent and is named by its path on this machine.
+struct Dir {
+    parent: Option<Arc<OwnedFd>>,
+    name: CString,
+    path: String,
 }
 
-/// Read the tree under `root`, skipping `excludes` (absolute paths on this machine).
-pub fn walk(root: &Path, excludes: &[PathBuf], jobs: usize) -> Tree {
-    let queue = Mutex::new(Queue { stack: vec![root.to_path_buf()], pending: 1 });
-    let ready = Condvar::new();
+/// Room for a batch of directory entries; one entry takes at most 280 bytes.
+const DIR_BUFFER: usize = 64 << 10;
+
+/// Read the tree under `root`, skipping `skip` (tree paths: absolute within the root).
+pub fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
+    let name = CString::new(root.as_os_str().as_bytes()).expect("a path from the command line has no NUL");
+    let queue = WorkQueue::new(vec![Dir { parent: None, name, path: "/".into() }]);
     let trees: Vec<Tree> = thread::scope(|s| {
-        let workers: Vec<_> = (0..jobs.max(1)).map(|_| s.spawn(|| worker(root, excludes, &queue, &ready))).collect();
+        let workers: Vec<_> = (0..jobs.max(1))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut tree = Tree::default();
+                    let mut buf = Vec::with_capacity(DIR_BUFFER);
+                    queue.run(|dir| read_dir(dir, skip, &mut tree, &mut buf));
+                    tree
+                })
+            })
+            .collect();
         workers.into_iter().map(|w| w.join().expect("a walker thread panicked")).collect()
     });
     let mut out = Tree::default();
@@ -49,37 +72,9 @@ pub fn walk(root: &Path, excludes: &[PathBuf], jobs: usize) -> Tree {
     out
 }
 
-fn worker(root: &Path, excludes: &[PathBuf], queue: &Mutex<Queue>, ready: &Condvar) -> Tree {
-    let mut tree = Tree::default();
-    loop {
-        let mut q = queue.lock().expect("walk queue poisoned");
-        // Nothing to take while others still read: wait for them to push or finish.
-        while q.stack.is_empty() && q.pending > 0 {
-            q = ready.wait(q).expect("walk queue poisoned");
-        }
-        let Some(dir) = q.stack.pop() else { return tree };
-        drop(q);
-
-        let subdirs = read_dir(root, &dir, excludes, &mut tree);
-
-        let mut q = queue.lock().expect("walk queue poisoned");
-        q.pending += subdirs.len();
-        q.pending -= 1;
-        let woken = subdirs.len();
-        q.stack.extend(subdirs);
-        if q.pending == 0 {
-            // The walk is over: let every waiting thread see it and return.
-            ready.notify_all();
-        } else {
-            for _ in 0..woken {
-                ready.notify_one();
-            }
-        }
-    }
-}
-
-/// The path of `path` within the tree: `/` followed by its components below `root`.
-fn tree_path(root: &Path, path: &Path) -> String {
+/// The tree path of a mount point or excluded path on this machine: `/` followed by its
+/// components below `root`.
+pub fn tree_path(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let mut out = String::new();
     for c in rel.iter() {
@@ -89,74 +84,88 @@ fn tree_path(root: &Path, path: &Path) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
+fn child_path(dir: &str, name: &CStr) -> String {
+    let name = String::from_utf8_lossy(name.to_bytes());
+    if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
+}
+
 /// Record the entries of one directory in `tree`, and return its subdirectories.
-fn read_dir(root: &Path, dir: &Path, excludes: &[PathBuf], tree: &mut Tree) -> Vec<PathBuf> {
+fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>) -> Vec<Dir> {
     let mut subdirs = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
+    let (at, follow) = match &dir.parent {
+        Some(parent) => (parent.as_fd(), OFlags::NOFOLLOW),
+        None => (CWD, OFlags::empty()),
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | follow;
+    let fd = match rustix::fs::openat(at, &dir.name, flags, Mode::empty()) {
+        Ok(fd) => Arc::new(fd),
         Err(e) => {
-            tree.unreadable.push((tree_path(root, dir), e.into()));
+            tree.unreadable.push((dir.path, io::Error::from(e).into()));
             return subdirs;
         }
     };
-    for entry in entries {
+    let mut entries = RawDir::new(&*fd, buf.spare_capacity_mut());
+    while let Some(entry) = entries.next() {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                tree.unreadable.push((tree_path(root, dir), e.into()));
-                continue;
+                // The rest of the directory can't be read either.
+                tree.unreadable.push((dir.path.clone(), io::Error::from(e).into()));
+                break;
             }
         };
-        let path = entry.path();
-        if excludes.contains(&path) {
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let path = child_path(&dir.path, name);
+        if skip.contains(&path) {
             continue;
         }
         let ty = match entry.file_type() {
-            Ok(ty) => ty,
-            Err(e) => {
-                tree.unreadable.push((tree_path(root, &path), e.into()));
-                continue;
-            }
-        };
-        if ty.is_dir() {
-            subdirs.push(path);
-            continue;
-        }
-        let at = tree_path(root, &path);
-        if ty.is_symlink() {
-            tree.files_seen += 1;
-            match fs::read_link(&path) {
-                Ok(target) => {
-                    tree.symlinks.insert(at, String::from_utf8_lossy(target.as_os_str().as_bytes()).into_owned());
+            // Some filesystems don't say in the directory: ask the inode.
+            FileType::Unknown => match rustix::fs::statat(&*fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(e) => {
+                    tree.files_seen += 1;
+                    tree.unreadable.push((path, io::Error::from(e).into()));
+                    continue;
                 }
-                Err(e) => tree.unreadable.push((at, e.into())),
-            }
-            continue;
-        }
-        if !ty.is_file() {
-            // Sockets, pipes and devices.
-            continue;
-        }
-        let len = match entry.metadata() {
-            Ok(meta) => meta.len(),
-            Err(e) => {
-                tree.unreadable.push((at, e.into()));
-                continue;
-            }
+            },
+            ty => ty,
         };
-        let wanted = tree::wanted(&at, len);
-        if wanted == tree::Wanted::Nothing {
-            tree.files_seen += 1;
-            continue;
-        }
-        match File::open(&path) {
-            // A zip on disk can be read in place, without loading it whole.
-            Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => tree.add_zip_file(at, file),
-            Ok(file) => tree.add_file(at, wanted, file),
-            Err(e) => {
+        match ty {
+            FileType::Directory => subdirs.push(Dir { parent: Some(fd.clone()), name: name.to_owned(), path }),
+            FileType::Symlink => {
                 tree.files_seen += 1;
-                tree.unreadable.push((at, e.into()));
+                match rustix::fs::readlinkat(&*fd, name, Vec::new()) {
+                    Ok(target) => {
+                        tree.symlinks.insert(path, String::from_utf8_lossy(target.as_bytes()).into_owned());
+                    }
+                    Err(e) => tree.unreadable.push((path, io::Error::from(e).into())),
+                }
             }
+            FileType::RegularFile => {
+                let wanted = tree::wanted(&path);
+                if wanted == tree::Wanted::Nothing {
+                    tree.files_seen += 1;
+                    continue;
+                }
+                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+                match rustix::fs::openat(&*fd, name, flags, Mode::empty()) {
+                    // A zip on disk can be read in place, without loading it whole.
+                    Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => {
+                        tree.add_zip_file(path, fs::File::from(file))
+                    }
+                    Ok(file) => tree.add_file(path, wanted, fs::File::from(file)),
+                    Err(e) => {
+                        tree.files_seen += 1;
+                        tree.unreadable.push((path, io::Error::from(e).into()));
+                    }
+                }
+            }
+            // Sockets, pipes and devices hold no files.
+            _ => {}
         }
     }
     subdirs
@@ -252,7 +261,7 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -284,6 +293,10 @@ mod tests {
         assert_eq!(skipped("/tmp", &[]), ["/tmp/build"]);
     }
 
+    fn skip(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
     /// Every file is found, whatever the number of threads.
     #[test]
     fn walks_with_any_number_of_threads() {
@@ -298,13 +311,188 @@ mod tests {
         }
         std::os::unix::fs::symlink("d0/e0/f0", root.join("link")).unwrap();
         fs::write(root.join("skip-me"), b"TZif2").unwrap();
-        let excludes = [root.join("skip-me")];
         for jobs in [1, 2, 7, 32] {
-            let tree = walk(root, &excludes, jobs);
+            let tree = walk(root, &skip(&["/skip-me"]), jobs);
             assert_eq!(tree.files.len(), 100, "{jobs} threads");
             assert_eq!(tree.files_seen, 101, "{jobs} threads");
             assert_eq!(tree.symlinks.get("/link").map(String::as_str), Some("d0/e0/f0"));
             assert!(tree.unreadable.is_empty());
         }
+    }
+
+    /// What walkdir, an independent walker, finds under `root`: TZif files, symlinks and
+    /// their targets, and how many non-directories there are.
+    fn walkdir_view(root: &Path) -> (Vec<String>, Vec<(String, String)>, u64) {
+        let (mut tzif, mut links, mut seen) = (Vec::new(), Vec::new(), 0);
+        for e in walkdir::WalkDir::new(root).follow_links(false) {
+            let e = e.unwrap();
+            let ty = e.file_type();
+            if ty.is_dir() {
+                continue;
+            }
+            let at = tree_path(root, e.path());
+            if ty.is_symlink() {
+                seen += 1;
+                let target = fs::read_link(e.path()).unwrap();
+                links.push((at, String::from_utf8_lossy(target.as_os_str().as_bytes()).into_owned()));
+            } else if ty.is_file() {
+                seen += 1;
+                if fs::read(e.path()).unwrap().starts_with(b"TZif") {
+                    tzif.push(at);
+                }
+            }
+        }
+        tzif.sort();
+        links.sort();
+        (tzif, links, seen)
+    }
+
+    /// A pseudo-random tree of directories, TZif and other files, and links to files,
+    /// directories and nothing, with awkward names, read the same as walkdir reads it.
+    #[test]
+    fn agrees_with_walkdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: [&[u8]; 6] = [b"a", b"with space", b"new\nline", b"caf\xc3\xa9", b"bad\xff\xfe", b".hidden"];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut dirs = vec![root.to_path_buf()];
+        for i in 0..400 {
+            let parent = dirs[next(dirs.len() as u64) as usize].clone();
+            let mut name = names[next(names.len() as u64) as usize].to_vec();
+            name.extend(format!("{i}").bytes());
+            let path = parent.join(std::ffi::OsStr::from_bytes(&name));
+            match next(5) {
+                0 | 1 => {
+                    fs::create_dir(&path).unwrap();
+                    dirs.push(path);
+                }
+                2 => fs::write(&path, b"TZif2...").unwrap(),
+                3 => fs::write(&path, b"#!/bin/sh\n").unwrap(),
+                _ => {
+                    let target = ["..", "a0", "/usr/share/zoneinfo/UTC", "nowhere", "."][next(5) as usize];
+                    std::os::unix::fs::symlink(target, &path).unwrap();
+                }
+            }
+        }
+        let (tzif, links, seen) = walkdir_view(root);
+        assert!(tzif.len() > 50 && links.len() > 50, "the tree should exercise both");
+        for jobs in [1, 3, 16] {
+            let tree = walk(root, &HashSet::new(), jobs);
+            assert_eq!(tree.files.keys().cloned().collect::<Vec<_>>(), tzif, "{jobs} threads");
+            assert_eq!(tree.symlinks.clone().into_iter().collect::<Vec<_>>(), links, "{jobs} threads");
+            assert_eq!(tree.files_seen, seen, "{jobs} threads");
+            assert!(tree.unreadable.is_empty());
+        }
+    }
+
+    /// A directory nested hundreds deep, and one holding thousands of directories, are
+    /// read whole: the walk holds few descriptors open at once.
+    #[test]
+    fn walks_deep_and_wide() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut deep = root.join("deep");
+        for _ in 0..300 {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("UTC"), b"TZif2").unwrap();
+        for i in 0..3000 {
+            let wide = root.join(format!("wide/{i}"));
+            fs::create_dir_all(&wide).unwrap();
+            fs::write(wide.join("UTC"), b"TZif2").unwrap();
+        }
+        let tree = walk(root, &HashSet::new(), 8);
+        assert_eq!(tree.files.len(), 3001);
+        assert!(tree.files.keys().any(|k| k.len() > 600 && k.ends_with("/d/d/UTC")));
+        assert!(tree.unreadable.is_empty(), "{:?}", tree.unreadable);
+    }
+
+    /// Links to directories are recorded, not followed: what they lead to is found where
+    /// it is, once.
+    #[test]
+    fn does_not_follow_links_to_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("real")).unwrap();
+        fs::write(root.join("real/UTC"), b"TZif2").unwrap();
+        std::os::unix::fs::symlink("real", root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        let tree = walk(root, &HashSet::new(), 4);
+        assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/real/UTC"]);
+        assert_eq!(tree.symlinks.keys().collect::<Vec<_>>(), ["/alias", "/loop"]);
+    }
+
+    /// Pipes and sockets are passed over, never opened: opening a pipe would wait for a
+    /// writer.
+    #[test]
+    fn passes_over_pipes_and_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        rustix::fs::mknodat(CWD, root.join("pipe"), FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+        fs::write(root.join("UTC"), b"TZif2").unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        thread::spawn(move || sent.send(walk(&root, &HashSet::new(), 2)).unwrap());
+        let tree = done.recv_timeout(std::time::Duration::from_secs(30)).expect("the walk hung");
+        assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/UTC"]);
+        assert!(tree.unreadable.is_empty());
+    }
+
+    /// A directory that can't be read is listed as unreadable, by path, and the rest of
+    /// the walk goes on. (Run as root, the directory can be read, and is.)
+    #[test]
+    fn lists_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("locked/inner")).unwrap();
+        fs::write(root.join("locked/inner/UTC"), b"TZif2").unwrap();
+        fs::write(root.join("UTC"), b"TZif2").unwrap();
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(root.join("locked")).is_ok();
+        let tree = walk(root, &HashSet::new(), 2);
+        fs::set_permissions(root.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            assert_eq!(tree.files.len(), 2);
+            assert!(tree.unreadable.is_empty());
+        } else {
+            assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/UTC"]);
+            let unreadable: Vec<&str> = tree.unreadable.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(unreadable, ["/locked"]);
+        }
+    }
+
+    /// Skipped paths, whether files or directories, are neither read nor counted.
+    #[test]
+    fn skips_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for f in ["keep/UTC", "mnt/x/UTC", "keep/skipped"] {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), b"TZif2").unwrap();
+        }
+        let tree = walk(root, &skip(&["/mnt", "/keep/skipped"]), 3);
+        assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/keep/UTC"]);
+        assert_eq!(tree.files_seen, 1);
+    }
+
+    /// The root can be any directory, named by any path, and `/` names itself.
+    #[test]
+    fn names_paths_from_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub/UTC"), b"TZif2").unwrap();
+        let tree = walk(&dir.path().join("sub/../sub"), &HashSet::new(), 1);
+        assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/UTC"]);
+        assert_eq!(tree_path(Path::new("/"), Path::new("/proc")), "/proc");
+        assert_eq!(tree_path(Path::new("/srv/img"), Path::new("/srv/img")), "/");
+        assert_eq!(tree_path(Path::new("/srv/img"), Path::new("/srv/img/tmp/x")), "/tmp/x");
     }
 }

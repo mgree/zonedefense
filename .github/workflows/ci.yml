@@ -16,6 +16,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Model-check the work queue with loom
+        run: cargo test -p tzscan --release --bin tzscan
+        env:
+          RUSTFLAGS: --cfg loom
 
   # The checks against other readers, run live: glibc (zdump, zic), CPython's zoneinfo
   # and the JDK; and tzscan's scans of real images through crane, docker and podman

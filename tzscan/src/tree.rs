@@ -75,7 +75,7 @@ pub struct Tree {
     pub unreadable: Vec<(String, Unreadable)>,
 }
 
-/// What to read of a file, decided from its path and length alone.
+/// What to read of a file, decided from its path alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Nothing,
@@ -95,7 +95,7 @@ pub fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-pub fn wanted(path: &str, len: u64) -> Wanted {
+pub fn wanted(path: &str) -> Wanted {
     let name = file_name(path);
     if name == "tzdb.dat" {
         return Wanted::Jdk;
@@ -115,8 +115,7 @@ pub fn wanted(path: &str, len: u64) -> Wanted {
     if name == "__init__.py" {
         return Wanted::PythonInit;
     }
-    // Shorter files can't hold the magic number.
-    if len >= 4 { Wanted::MaybeTzif } else { Wanted::Nothing }
+    Wanted::MaybeTzif
 }
 
 fn is_tar_name(name: &str) -> bool {
@@ -343,18 +342,15 @@ mod tests {
     }
 
     #[test]
-    fn wants_by_name_and_size() {
-        assert_eq!(wanted("/usr/lib/jvm/lib/tzdb.dat", 100_000), Wanted::Jdk);
-        assert_eq!(wanted("/usr/local/go/lib/time/zoneinfo.zip", 400_000), Wanted::Archive(ArchiveKind::Zip));
-        assert_eq!(wanted("/x/dateutil-zoneinfo.tar.gz", 200_000), Wanted::Archive(ArchiveKind::Tar));
-        assert_eq!(wanted("/x/backup.tar.gz", 200_000), Wanted::MaybeTzif);
-        assert_eq!(wanted("/x/big.zip", 1 << 40), Wanted::Archive(ArchiveKind::Zip));
-        assert_eq!(wanted("/etc/localtime", 3), Wanted::Bytes);
-        assert_eq!(wanted("/etc/timezone", 14), Wanted::Bytes);
-        assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi", 110_000), Wanted::Bytes);
-        assert_eq!(wanted("/usr/share/zoneinfo/UTC", 3), Wanted::Nothing);
-        assert_eq!(wanted("/usr/share/zoneinfo/UTC", 114), Wanted::MaybeTzif);
-        assert_eq!(wanted("/var/log/huge", 1 << 40), Wanted::MaybeTzif);
+    fn wants_by_name() {
+        assert_eq!(wanted("/usr/lib/jvm/lib/tzdb.dat"), Wanted::Jdk);
+        assert_eq!(wanted("/usr/local/go/lib/time/zoneinfo.zip"), Wanted::Archive(ArchiveKind::Zip));
+        assert_eq!(wanted("/x/dateutil-zoneinfo.tar.gz"), Wanted::Archive(ArchiveKind::Tar));
+        assert_eq!(wanted("/x/backup.tar.gz"), Wanted::MaybeTzif);
+        assert_eq!(wanted("/etc/localtime"), Wanted::Bytes);
+        assert_eq!(wanted("/etc/timezone"), Wanted::Bytes);
+        assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi"), Wanted::Bytes);
+        assert_eq!(wanted("/usr/share/zoneinfo/UTC"), Wanted::MaybeTzif);
     }
 
     #[test]

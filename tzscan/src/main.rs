@@ -3,11 +3,13 @@
 
 mod icu;
 mod inuse;
+mod queue;
 mod scan;
 mod stream;
 mod tree;
 mod walk;
 
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -242,12 +244,12 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     } else {
         let root = cli.root.clone().unwrap_or_else(|| PathBuf::from("/"));
         let root = root.canonicalize().map_err(|source| Error::Root { path: root.clone(), source })?;
-        let mut skip: Vec<PathBuf> = excludes.iter().map(|x| root.join(x.trim_start_matches('/'))).collect();
         match walk::skipped_mounts(&root, &cli.include_fs) {
             Ok(mounts) => skipped_mounts = mounts,
             Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
         }
-        skip.extend(skipped_mounts.iter().map(|m| m.path.clone()));
+        let mut skip: HashSet<String> = excludes.iter().cloned().collect();
+        skip.extend(skipped_mounts.iter().map(|m| walk::tree_path(&root, &m.path)));
         let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
         (tree, Scanned::Dir(root), live)
