@@ -17,7 +17,8 @@ In priority order. Tick items off in the commit that does them.
   - [ ] ICU `zoneinfo64.res`
 - [x] Edge-case tests: rule string inconsistent with the last explicit transition; several transitions at one instant; zones with no transitions; transitions exactly at the window's ends.
 - [x] Build the alias table in `tzdata-compare/src/links.rs` from every tz release's links (`gen-links.sh`), and check it against tzdata.zi.
-- [ ] Exercise `--image` with `crane`, and with `skopeo` plus `umoci` (both untested).
+- [ ] Run the live image tests (`cargo test -p tzscan --test live -- --ignored`) with `crane`, `docker` and `podman`, and pin what each image is found to hold.
+- [ ] Fetch a registry image's layers in parallel (`crane blob` per layer) if `crane export` proves slow.
 - [ ] Revisit the heuristics:
   - [ ] partial copy = under half the reference's zones
   - [ ] reference = `/usr/share/zoneinfo`, else the largest copy

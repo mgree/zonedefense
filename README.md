@@ -29,11 +29,15 @@ tzdiff --format json old/ new/
 ```sh
 tzscan                              # running system, from /
 tzscan /mnt/image-root              # any directory as a root
-tzscan --rootfs-tar rootfs.tar      # e.g. from `crane export IMAGE rootfs.tar`
-tzscan --image debian:bookworm      # pulls with crane, or skopeo and umoci
+tzscan --tar rootfs.tar             # a root filesystem tar, or `docker save` output; - for stdin
+tzscan --registry debian:trixie     # streamed with `crane export`
+tzscan --docker myapp:latest        # from the Docker daemon, with `docker save`
+tzscan --podman myapp:latest        # from podman storage, with `podman save`
 tzscan --reference ./iana-2026f/    # compare every copy with a known-good build
 ```
 
+- Tars and images are streamed: nothing is unpacked to disk. Image layers are merged by tzscan.
+- Directory scans skip mounts of tmpfs, network filesystems and the kernel's (`proc`, `sysfs`, ...), and list them; `--include-fs TYPE` walks one anyway.
 - Reference: `--reference`, else the root's `/usr/share/zoneinfo`, else the largest copy.
 - Zones in use: `/etc/localtime`, `/etc/timezone`, `/etc/sysconfig/clock`, `TZ` (live scans), `postgresql.conf`, `--zone`.
 - Reported in detail: zones in use. Other zones are counted; `--all-zones` shows them.
