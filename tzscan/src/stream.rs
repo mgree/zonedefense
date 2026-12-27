@@ -191,6 +191,9 @@ fn is_tar_start(block: &[u8]) -> bool {
 /// Read a tar stream, gzipped or not: a root filesystem, or an image archive of layers.
 pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     let mut archive = tar::Archive::new(decompressed(reader)?);
+    // Read past end-of-archive markers to the true end: archives may be concatenated, and
+    // a tool writing padding after the marker must finish rather than die of a broken pipe.
+    archive.set_ignore_zeros(true);
     let mut rootfs = Tree::default();
     let mut layers: BTreeMap<String, Tree> = BTreeMap::new();
     let mut manifest: Option<Vec<u8>> = None;
@@ -223,10 +226,6 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         }
         add_entry(&mut rootfs, path, entry).map_err(StreamError::Read)?;
     }
-
-    // Tar writers pad past the end-of-archive marker: read to the true end, so that a
-    // tool writing the padding finishes rather than dying of a broken pipe.
-    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(StreamError::Read)?;
 
     let Some(manifest) = manifest else {
         if oci_layout && !layers.is_empty() {
@@ -262,6 +261,7 @@ fn read_layer(reader: impl Read) -> io::Result<Tree> {
     let gz = reader.fill_buf()?.starts_with(&GZIP_MAGIC);
     let reader: Box<dyn Read> = if gz { Box::new(flate2::read::MultiGzDecoder::new(reader)) } else { Box::new(reader) };
     let mut archive = tar::Archive::new(reader);
+    archive.set_ignore_zeros(true);
     let mut tree = Tree::default();
     for entry in archive.entries()? {
         let entry = entry?;
@@ -436,6 +436,24 @@ mod tests {
         let mut reader = &bytes[..];
         read_stream(&mut reader).unwrap();
         assert!(reader.is_empty(), "{} bytes left unread", reader.len());
+    }
+
+    #[test]
+    fn reads_concatenated_tars() {
+        let a = tar(&[("usr/share/zoneinfo/UTC", TZIF)], &[]);
+        let b = tar(&[("etc/localtime", TZIF)], &[]);
+        let both = ["/etc/localtime", "/usr/share/zoneinfo/UTC"];
+        // `cat a.tar b.tar`, and `cat a.tar.gz b.tar.gz`.
+        assert_eq!(paths(&read_stream(&[&a[..], &b].concat()[..]).unwrap()), both);
+        assert_eq!(paths(&read_stream(&[gzip(&a), gzip(&b)].concat()[..]).unwrap()), both);
+        // A layer can be concatenated, too.
+        let layer = [tar(&[("UTC", TZIF)], &[]), tar(&[("Zulu", TZIF)], &[])].concat();
+        let manifest = format!(r#"[{{"Layers":["{HEX_A}.tar"]}}]"#);
+        let bytes = tar(&[(&format!("{HEX_A}.tar"), &layer), ("manifest.json", manifest.as_bytes())], &[]);
+        assert_eq!(paths(&read_stream(&bytes[..]).unwrap()), ["/UTC", "/Zulu"]);
+        // Junk after the end marker is an error, not silently ignored.
+        let junk = [&a[..], &[b'x'; 512]].concat();
+        assert!(matches!(read_stream(&junk[..]), Err(StreamError::Read(_))));
     }
 
     #[test]

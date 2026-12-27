@@ -325,6 +325,7 @@ pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
     let reader: Box<dyn Read + '_> =
         if gzipped { Box::new(flate2::read::MultiGzDecoder::new(archive)) } else { Box::new(archive) };
     let mut archive = tar::Archive::new(reader);
+    archive.set_ignore_zeros(true);
     let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
     let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for entry in archive.entries()? {
@@ -786,6 +787,33 @@ mod tests {
         let bytes = b.into_inner().unwrap();
         let names: Vec<String> = tar_entries(&bytes[..]).unwrap().into_iter().map(|(p, _)| p.join("/")).collect();
         assert_eq!(names, vec!["Etc/UTC", "Etc/Zulu", "UTC", "Zulu"]);
+    }
+
+    #[test]
+    fn reads_concatenated_tars() {
+        use std::io::Write;
+        let one = |name: &str| {
+            let mut b = tar::Builder::new(Vec::new());
+            let data = utc_tzif();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, name, data.as_slice()).unwrap();
+            b.into_inner().unwrap()
+        };
+        let gzip = |bytes: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(bytes).unwrap();
+            e.finish().unwrap()
+        };
+        let names = |bytes: &[u8]| -> Vec<String> {
+            tar_entries(bytes).unwrap().into_iter().map(|(p, _)| p.join("/")).collect()
+        };
+        // `cat a.tar b.tar`, and `cat a.tar.gz b.tar.gz`.
+        let plain = [one("UTC"), one("Etc/UTC")].concat();
+        let gzipped = [gzip(&one("UTC")), gzip(&one("Etc/UTC"))].concat();
+        assert_eq!(names(&plain), ["Etc/UTC", "UTC"]);
+        assert_eq!(names(&gzipped), ["Etc/UTC", "UTC"]);
     }
 
     #[test]
