@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use rustix::process::Signal;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -36,8 +38,12 @@ pub enum StreamError {
         #[source]
         source: io::Error,
     },
-    #[error("the stream is zstd-compressed, which tzscan cannot read yet; decompress it first")]
-    Zstd,
+    #[error("the stream holds no tar entries")]
+    Empty,
+    #[error("the stream is {0}-compressed, which tzscan cannot read; decompress it first")]
+    Compressed(Compression),
+    #[error("layer {layer} is {compression}-compressed, which tzscan cannot read yet")]
+    CompressedLayer { layer: String, compression: Compression },
     #[error("the image archive's manifest.json is not a docker-archive manifest: {0}")]
     Manifest(#[source] serde_json::Error),
     #[error("the image archive holds {0} images; save exactly one")]
@@ -115,14 +121,21 @@ pub fn from_tool(tool: Tool, reference: &str) -> Result<Tree, StreamError> {
         .spawn()
         .map_err(|source| StreamError::Spawn { tool, source })?;
     let stdout = child.stdout.take().expect("stdout is piped");
-    // Reading consumes and then drops the pipe, so a tool still writing when reading
-    // stops gets a broken pipe rather than blocking `wait`.
     let read = read_stream(stdout);
-    let status = child.wait().map_err(|source| StreamError::Spawn { tool, source })?;
-    if !status.success() {
-        return Err(StreamError::ToolFailed { tool, reference: reference.to_string(), status });
+    if read.is_err() {
+        // Reading stopped early: stop the tool too, rather than wait for it to finish
+        // writing to nobody. Killing a tool that has already exited does nothing.
+        let _ = child.kill();
     }
-    read
+    let status = child.wait().map_err(|source| StreamError::Spawn { tool, source })?;
+    // A tool that failed on its own explains the failure; one stopped by tzscan, or
+    // by the pipe tzscan closed, doesn't.
+    let stopped = status.signal().is_some_and(|s| [Signal::KILL, Signal::PIPE].iter().any(|k| k.as_raw() == s));
+    match read {
+        Err(e) if stopped || status.success() => Err(e),
+        _ if !status.success() => Err(StreamError::ToolFailed { tool, reference: reference.to_string(), status }),
+        read => read,
+    }
 }
 
 /// Read a tar file, or standard input for `-`.
@@ -135,14 +148,44 @@ pub fn from_path(path: &Path) -> Result<Tree, StreamError> {
 }
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// A compression tzscan recognizes but cannot read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    Zstd,
+    Xz,
+    Bzip2,
+}
+
+impl Compression {
+    /// The compression `head`, the start of a stream, has, by its magic number.
+    fn of(head: &[u8]) -> Option<Compression> {
+        [
+            (&[0x28, 0xb5, 0x2f, 0xfd][..], Compression::Zstd),
+            (&[0xfd, b'7', b'z', b'X', b'Z', 0], Compression::Xz),
+            (b"BZh", Compression::Bzip2),
+        ]
+        .into_iter()
+        .find_map(|(magic, c)| head.starts_with(magic).then_some(c))
+    }
+}
+
+impl fmt::Display for Compression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Compression::Zstd => "zstd",
+            Compression::Xz => "xz",
+            Compression::Bzip2 => "bzip2",
+        })
+    }
+}
 
 /// A reader that decompresses gzip if the stream starts with its magic number.
 fn decompressed<'a>(reader: impl Read + 'a) -> Result<Box<dyn Read + 'a>, StreamError> {
     let mut reader = BufReader::with_capacity(64 << 10, reader);
     let head = reader.fill_buf().map_err(StreamError::Read)?;
-    if head.starts_with(&ZSTD_MAGIC) {
-        return Err(StreamError::Zstd);
+    if let Some(c) = Compression::of(head) {
+        return Err(StreamError::Compressed(c));
     }
     Ok(if head.starts_with(&GZIP_MAGIC) {
         Box::new(flate2::read::MultiGzDecoder::new(reader))
@@ -196,10 +239,14 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     archive.set_ignore_zeros(true);
     let mut rootfs = Tree::default();
     let mut layers: BTreeMap<String, Tree> = BTreeMap::new();
+    // Layers tzscan can't decompress, an error only if the manifest lists them.
+    let mut compressed: BTreeMap<String, Compression> = BTreeMap::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut oci_layout = false;
+    let mut empty = true;
     for entry in archive.entries().map_err(StreamError::Read)? {
         let entry = entry.map_err(StreamError::Read)?;
+        empty = false;
         let raw_path = entry.path_bytes().into_owned();
         let path = tree_path(&raw_path);
         let archive_path = path.trim_start_matches('/').to_string();
@@ -218,6 +265,9 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
                 let layer =
                     read_layer(rest).map_err(|source| StreamError::Layer { layer: archive_path.clone(), source })?;
                 layers.insert(archive_path, layer);
+            } else if let Some(c) = Compression::of(&head) {
+                compressed.insert(archive_path, c);
+                rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
             } else {
                 // A config or manifest blob, or a filesystem's oddly named file.
                 rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
@@ -227,6 +277,9 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         add_entry(&mut rootfs, path, entry).map_err(StreamError::Read)?;
     }
 
+    if empty {
+        return Err(StreamError::Empty);
+    }
     let Some(manifest) = manifest else {
         if oci_layout && !layers.is_empty() {
             return Err(StreamError::OciWithoutManifest);
@@ -243,6 +296,9 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     let mut merged = Tree::default();
     // A layer can be listed more than once, as the empty layer often is.
     for layer in image.layers {
+        if let Some(&compression) = compressed.get(&layer) {
+            return Err(StreamError::CompressedLayer { layer, compression });
+        }
         let tree = layers.get(&layer).ok_or(StreamError::MissingLayer(layer))?;
         merged.apply_layer(tree.clone());
     }
@@ -458,8 +514,6 @@ mod tests {
 
     #[test]
     fn decides_by_the_whole_stream() {
-        // Empty.
-        assert!(paths(&read_stream(&tar(&[], &[])[..]).unwrap()).is_empty());
         // A filesystem with its own manifest.json, and a file named like a layer that isn't one.
         let t =
             read_stream(&tar(&[("manifest.json", b"{\"name\": \"app\"}"), (&format!("{HEX_A}.tar"), TZIF)], &[])[..])
@@ -484,6 +538,26 @@ mod tests {
         let whole = tar(&[("usr/share/zoneinfo/UTC", &[b'x'; 4096])], &[]);
         assert!(matches!(read_stream(&whole[..1024]), Err(StreamError::Read(_))));
         // zstd.
-        assert!(matches!(read_stream(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0][..]), Err(StreamError::Zstd)));
+        // Compressions tzscan can't read, of the stream and of a layer.
+        for (magic, c) in [
+            (&[0x28, 0xb5, 0x2f, 0xfd][..], Compression::Zstd),
+            (b"\xfd7zXZ\0", Compression::Xz),
+            (b"BZh9", Compression::Bzip2),
+        ] {
+            let stream = [magic, &[0; 64]].concat();
+            assert!(matches!(read_stream(&stream[..]), Err(StreamError::Compressed(x)) if x == c));
+            let blob = format!("blobs/sha256/{HEX_A}");
+            let manifest = format!(r#"[{{"Layers":["{blob}"]}}]"#);
+            let bytes = tar(&[(&blob, &stream), ("manifest.json", manifest.as_bytes())], &[]);
+            assert!(
+                matches!(read_stream(&bytes[..]), Err(StreamError::CompressedLayer { layer, compression }) if layer == blob && compression == c)
+            );
+            // Without a manifest listing it, it's a filesystem's file.
+            let bytes = tar(&[(&blob, &stream)], &[]);
+            assert!(read_stream(&bytes[..]).is_ok());
+        }
+        // Nothing at all, or nothing but the end of an archive.
+        assert!(matches!(read_stream(&[][..]), Err(StreamError::Empty)));
+        assert!(matches!(read_stream(&[0; 1024][..]), Err(StreamError::Empty)));
     }
 }

@@ -233,3 +233,45 @@ fn in_use_filter_and_fail_on() {
     let (code, _) = tzscan(&["--zone", "Asia/Kolkata", "--strict-partial", dir.path().to_str().unwrap()]);
     assert_eq!(code, 1);
 }
+
+/// Run tzscan --docker REF with a fake `docker` on PATH, a shell script; the exit code
+/// and what tzscan says on standard error.
+fn tzscan_with_fake_docker(script: &str) -> (i32, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let docker = bin.path().join("docker");
+    fs::write(&docker, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan"))
+        .args(["--docker", "img:1"])
+        .env("PATH", bin.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// A tool that fails explains the failure; a stream tzscan can't read is explained by
+/// tzscan, not by the broken pipe the tool then dies of.
+#[test]
+fn reports_why_a_tool_failed() {
+    let (code, err) = tzscan_with_fake_docker("echo 'no such image' >&2; exit 1");
+    assert_eq!((code, err.as_str()), (2, "no such image\ntzscan: docker save img:1 failed: exit status: 1\n"));
+    // zstd, then more for as long as anyone reads.
+    let (code, err) = tzscan_with_fake_docker(r"printf '\050\265\057\375'; while :; do printf 'xxxxxxxx'; done");
+    assert_eq!(code, 2);
+    assert!(err.contains("zstd-compressed"), "{err}");
+    // Output read to its end, then a failing exit status. (Shell builtins only: PATH
+    // holds nothing but the fake.)
+    let (code, err) = tzscan_with_fake_docker(r"i=0; while [ $i -lt 1024 ]; do printf '\0'; i=$((i+1)); done; exit 3");
+    assert_eq!((code, err.as_str()), (2, "tzscan: docker save img:1 failed: exit status: 3\n"));
+}
+
+/// A stream with no entries, like the output of a failed `docker save` piped in, is an
+/// error, not a clean scan.
+#[test]
+fn rejects_an_empty_stream() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--tar", "-"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "tzscan: the stream holds no tar entries\n");
+}

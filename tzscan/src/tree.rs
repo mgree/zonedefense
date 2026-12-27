@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tzdata_formats::jdk::{self, TzdbDatError, TzdbDatHeader};
-use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, PYTHON_VERSION_NAMES};
+use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES};
 use tzdata_formats::tzif;
 
 use crate::icu;
@@ -67,6 +67,9 @@ pub enum Unreadable {
     Io(Arc<io::Error>),
     #[error("zip archive: {0}")]
     Zip(#[source] Arc<zip::result::ZipError>),
+    /// An entry of an archive with no TZif entries that could be read.
+    #[error(transparent)]
+    Entry(EntryError),
 }
 
 impl From<io::Error> for Unreadable {
@@ -280,6 +283,7 @@ impl Tree {
     pub fn add_file(&mut self, path: String, wanted: Wanted, reader: impl Read, len: Option<u64>) {
         self.files_seen += 1;
         match read(wanted, reader, len) {
+            Ok(Some(File::Archive(kind, entries))) => self.add_archive(path, kind, entries),
             Ok(Some(file)) => {
                 self.files.insert(path, Arc::new(file));
             }
@@ -292,10 +296,25 @@ impl Tree {
     pub fn add_zip_file(&mut self, path: String, file: std::fs::File) {
         self.files_seen += 1;
         match source::zip_entries(file) {
-            Ok(entries) => {
-                self.files.insert(path, Arc::new(File::Archive(ArchiveKind::Zip, entries)));
-            }
+            Ok(entries) => self.add_archive(path, ArchiveKind::Zip, entries),
             Err(e) => self.unreadable.push((path, e.into())),
+        }
+    }
+
+    /// Record an archive's entries. Entries that couldn't be read are the problems of a
+    /// copy if the archive holds TZif entries too; otherwise there is no copy, only
+    /// unreadable files (`archive!/entry`), such as the encrypted entries of a zip
+    /// that has nothing to do with time zones.
+    fn add_archive(&mut self, path: String, kind: ArchiveKind, entries: Vec<ArchiveEntry>) {
+        if entries.iter().any(|(_, contents)| contents.is_ok()) {
+            self.files.insert(path, Arc::new(File::Archive(kind, entries)));
+            return;
+        }
+        for (components, contents) in entries {
+            if let Err(e) = contents {
+                let entry = components.join("/");
+                self.unreadable.push((format!("{path}!/{entry}"), Unreadable::Entry(e)));
+            }
         }
     }
 
@@ -505,5 +524,20 @@ mod tests {
             Some(File::Text(t)) => assert_eq!(t.len(), MAX_LINE as usize + 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// An archive whose only entries couldn't be read gives unreadable files, not a copy.
+    #[test]
+    fn unreadable_archives_are_not_copies() {
+        let error = || Err(EntryError::Io(Arc::new(io::Error::other("encrypted"))));
+        let mut t = Tree::default();
+        let entries = vec![(vec!["certs".into(), "a.pem".into()], error())];
+        t.add_archive("/x/certs.zip".into(), ArchiveKind::Zip, entries);
+        assert!(t.files.is_empty());
+        let unreadable: Vec<&str> = t.unreadable.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(unreadable, ["/x/certs.zip!/certs/a.pem"]);
+        let entries = vec![(vec!["UTC".into()], Ok(b"TZif2".to_vec())), (vec!["Bad".into()], error())];
+        t.add_archive("/x/zones.zip".into(), ArchiveKind::Zip, entries);
+        assert!(matches!(&*t.files["/x/zones.zip"], File::Archive(_, e) if e.len() == 2));
     }
 }
