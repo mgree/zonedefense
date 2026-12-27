@@ -42,3 +42,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = "s"
+
+# A release build perf can read: `cargo build --profile profiling`, then
+# `perf record -g target/profiling/tzscan /` and `perf report`.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

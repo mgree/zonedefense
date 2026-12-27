@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{ArgGroup, Parser};
 use itertools::Itertools as _;
@@ -20,13 +21,14 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs, Format};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
-use tzdata_formats::source::{LoadError, load_path, releases_disagree};
+use tzdata_formats::source::{EntryError, LoadError, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
 use crate::inuse::InUse;
 use crate::scan::{CopyKind, Scan};
 use crate::stream::{StreamError, Tool};
+use crate::tree::Unreadable;
 use crate::walk::SkippedMount;
 
 /// Find every copy of time zone data on a system and report where copies disagree.
@@ -85,8 +87,33 @@ struct Cli {
     /// Fail if a partial copy lacks a zone in use.
     #[arg(long)]
     strict_partial: bool,
+    /// Print how long each phase took to standard error, for finding bottlenecks.
+    #[arg(long, hide = true)]
+    timings: bool,
     #[command(flatten)]
     args: CompareArgs,
+}
+
+/// How long each phase of a run took, printed to standard error with `--timings`.
+struct Timings {
+    enabled: bool,
+    last: Instant,
+}
+
+impl Timings {
+    fn new(enabled: bool) -> Self {
+        Timings { enabled, last: Instant::now() }
+    }
+
+    /// Print how long the phase that just ended took.
+    fn done(&mut self, phase: &str) {
+        let now = Instant::now();
+        if self.enabled {
+            let took = now - self.last;
+            eprintln!("tzscan: {phase}: {took:.3?}");
+        }
+        self.last = now;
+    }
 }
 
 /// What was scanned.
@@ -140,8 +167,27 @@ struct CopyReport<'a> {
     label_differs: bool,
     /// Under half the reference's zones; see [`Coverage`].
     partial: bool,
-    problems: usize,
+    /// Entries that looked like zones but couldn't be read.
+    problems: Vec<ProblemReport<'a>>,
 }
+
+#[derive(Serialize)]
+struct ProblemReport<'a> {
+    name: &'a str,
+    #[serde(serialize_with = "display")]
+    error: &'a EntryError,
+}
+
+/// A file or directory that couldn't be read, so the scan may have missed what it holds.
+#[derive(Serialize)]
+struct UnreadableReport<'a> {
+    path: &'a str,
+    #[serde(serialize_with = "display")]
+    error: &'a Unreadable,
+}
+
+/// How many directories of unreadable paths text output lists.
+const UNREADABLE_SHOWN: usize = 10;
 
 /// What a partial copy covers. A copy with under half the reference's zones is a partial
 /// bundle: test data, or an application's own few zones. The zones it lacks are not
@@ -177,7 +223,7 @@ struct Report<'a> {
     #[serde(serialize_with = "display")]
     scanned: Scanned,
     files_seen: u64,
-    unreadable: usize,
+    unreadable: Vec<UnreadableReport<'a>>,
     /// Mounts below the root that a directory scan didn't walk.
     skipped_mounts: &'a [SkippedMount],
     window_start: UtcDate,
@@ -220,6 +266,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, Error> {
+    let mut timings = Timings::new(cli.timings);
     let window = cli.args.window()?;
     let opts = cli.args.options()?;
     let now = opts.now;
@@ -254,14 +301,17 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         let live = root == *"/";
         (tree, Scanned::Dir(root), live)
     };
+    timings.done("read");
     let mut tree = tree;
     tree.exclude(&excludes);
     let scan = scan::scan(&tree, window);
+    timings.done("scan");
 
     let external_reference = match &cli.reference {
         Some(p) => Some(load_path(p, window).map_err(Error::Reference)?),
         None => None,
     };
+    timings.done("load the reference");
     let reference_idx = if external_reference.is_some() { None } else { pick_reference(&scan) };
     let reference: Option<&TzdbInstance> = match &external_reference {
         Some(loaded) => Some(&loaded.tzdb),
@@ -306,7 +356,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             matches_reference: fp.zip(reference_fp).map(|(a, b)| a == b),
             label_differs,
             partial: false,
-            problems: copy.problems.len(),
+            problems: copy.problems.iter().map(|p| ProblemReport { name: &p.name, error: &p.error }).collect(),
         });
         let (Some(ds), Some(r)) = (&copy.tzdb, reference) else { continue };
         let partial = ds.zones().len() * 2 < r.zones().len();
@@ -360,10 +410,11 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         findings.push(Finding { copy: &copy.location, is_reference, partial: coverage, counts, reported, diff });
     }
 
+    timings.done("compare");
     let report = Report {
         scanned,
         files_seen: tree.files_seen,
-        unreadable: tree.unreadable.len(),
+        unreadable: tree.unreadable.iter().map(|(path, error)| UnreadableReport { path, error }).collect(),
         skipped_mounts: &skipped_mounts,
         window_start: window.start.date(),
         window_end: window.end.date(),
@@ -379,6 +430,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         Format::Text => print!("{}", text(&report, &cli, &in_use_names, reference)),
     }
+    timings.done("report");
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
 
@@ -403,7 +455,23 @@ fn pick_reference(scan: &Scan) -> Option<usize> {
 
 fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstance>) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable);
+    let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable.len());
+    if !r.unreadable.is_empty() {
+        // By directory, most first: which parts of the system the scan couldn't see.
+        let by_dir = r.unreadable.iter().counts_by(|u| u.path.rsplit_once('/').map_or("/", |(d, _)| d));
+        let by_dir: Vec<(&str, usize)> =
+            by_dir.into_iter().sorted_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0))).collect();
+        let shown = by_dir.iter().take(UNREADABLE_SHOWN).format_with(", ", |(dir, n), f| {
+            let dir = if dir.is_empty() { "/" } else { dir };
+            f(&format_args!("{dir} ({n})"))
+        });
+        let _ = write!(out, "unreadable, by directory: {shown}");
+        if by_dir.len() > UNREADABLE_SHOWN {
+            let more = by_dir.len() - UNREADABLE_SHOWN;
+            let _ = write!(out, ", and {more} more directories");
+        }
+        let _ = writeln!(out, " (see --format json)");
+    }
     if !r.skipped_mounts.is_empty() {
         let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type }, f| {
             let path = path.display();
