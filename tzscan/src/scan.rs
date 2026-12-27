@@ -1,5 +1,7 @@
 //! Finding the copies of time zone data in a [`Tree`].
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Group, Problem, Release, ReleaseSource};
 use tzdata_model::{TzdbInstance, Window};
@@ -71,13 +73,9 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
     for (path, file) in &tree.files {
         let name = tree::file_name(path);
         match &**file {
-            File::Bytes(bytes) if tzdata_formats::tzif::is_tzif(bytes) => {
-                tzif.push((components(path), Ok(bytes.clone())));
-            }
-            File::Bytes(bytes) if name == "postgresql.conf" => {
-                out.configured.extend(postgres_zones(&String::from_utf8_lossy(bytes), path));
-            }
-            File::Bytes(_) => {}
+            File::Tzif(bytes) => tzif.push((components(path), Ok(bytes.clone()))),
+            File::Text(text) if name == "postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
+            File::Text(_) | File::NotTzif => {}
             File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone())),
             File::Icu => {
                 let version = icu::data_file_major_version(name);
@@ -105,30 +103,33 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                     copy.location = location;
                     if *kind == ArchiveKind::Zip {
                         let update_bash = tree::join(path, "../update.bash");
-                        copy.releases =
-                            tree.text(&update_bash).and_then(|t| source::go_release(&t)).into_iter().collect();
+                        copy.releases = tree.text(&update_bash).and_then(source::go_release).into_iter().collect();
                     }
                     out.copies.push(copy);
                 }
             }
         }
     }
-    // A symlink to a TZif file is that zone under the link's name. Links to directories
-    // aren't followed: their files are found where they are.
+    // A symlink to a TZif file is that zone under the link's name, in a zoneinfo tree
+    // with TZif files of its own: elsewhere, such as `/etc/localtime`, a link is a
+    // setting, not a copy. Links to directories aren't followed: their files are found
+    // where they are.
+    let roots: HashSet<String> = tzif.iter().map(|(c, _)| source::split_zone_path(c).0).collect();
     for path in tree.symlinks.keys() {
         let Some(target) = tree.resolve(path) else { continue };
-        if let Some(file) = tree.files.get(&target)
-            && let File::Bytes(bytes) = &**file
-            && tzdata_formats::tzif::is_tzif(bytes)
+        let components = components(path);
+        if roots.contains(&source::split_zone_path(&components).0)
+            && let Some(file) = tree.files.get(&target)
+            && let File::Tzif(bytes) = &**file
         {
-            tzif.push((components(path), Ok(bytes.clone())));
+            tzif.push((components, Ok(bytes.clone())));
         }
     }
 
     for group in source::group_entries(tzif) {
         let dir = format!("/{}", group.root);
         let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
-        copy.releases = source::releases_from(|rel| tree.text(&tree::join(&dir, rel)));
+        copy.releases = source::releases_from(|rel| tree.text(&tree::join(&dir, rel)).map(str::to_string));
         copy.location = dir;
         out.copies.push(copy);
     }
@@ -196,5 +197,29 @@ mod tests {
         assert_eq!(z.len(), 2);
         assert_eq!(z[0].zone, "Europe/Kyiv");
         assert_eq!(z[1].source, "/p log_timezone");
+    }
+
+    /// Links into a zoneinfo tree from elsewhere are settings, not copies; links within
+    /// one are its aliases.
+    #[test]
+    fn links_count_within_zoneinfo_trees() {
+        use std::sync::Arc;
+        use tzdata_formats::tzif::{Tzif, Version};
+        let utc = tzdata_model::LocalTimeType { utoff: 0, is_dst: false, abbr: "UTC".into() };
+        let footer = Some(tzdata_model::PosixTz::parse("UTC0").unwrap());
+        let bytes = Tzif::new(Version::V2, vec![], vec![utc], vec![], footer).unwrap().to_bytes();
+        let mut tree = Tree::default();
+        tree.files.insert("/usr/share/zoneinfo/Etc/UTC".into(), Arc::new(File::Tzif(bytes)));
+        for (link, target) in [
+            ("/usr/share/zoneinfo/UTC", "Etc/UTC"),
+            ("/etc/localtime", "/etc/tz/current"),
+            ("/etc/tz/current", "/usr/share/zoneinfo/Etc/UTC"),
+            ("/opt/app/zones/UTC", "/usr/share/zoneinfo/Etc/UTC"),
+        ] {
+            tree.symlinks.insert(link.into(), target.into());
+        }
+        let copies = scan(&tree, Window::default()).copies;
+        let found: Vec<(&str, usize)> = copies.iter().map(|c| (c.location.as_str(), c.zone_count)).collect();
+        assert_eq!(found, [("/usr/share/zoneinfo", 2)]);
     }
 }

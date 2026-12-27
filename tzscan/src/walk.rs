@@ -157,7 +157,7 @@ fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>
                     Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => {
                         tree.add_zip_file(path, fs::File::from(file))
                     }
-                    Ok(file) => tree.add_file(path, wanted, fs::File::from(file)),
+                    Ok(file) => tree.add_file(path, wanted, fs::File::from(file), None),
                     Err(e) => {
                         tree.files_seen += 1;
                         tree.unreadable.push((path, io::Error::from(e).into()));

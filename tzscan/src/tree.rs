@@ -3,7 +3,7 @@
 //! and an image's layers all become a [`Tree`], so the scan never touches disk.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -13,19 +13,44 @@ use tzdata_formats::tzif;
 
 use crate::icu;
 
-/// Paths of configuration files read wherever they are found.
-const CONFIG_PATHS: [&str; 3] = ["/etc/localtime", "/etc/timezone", "/etc/sysconfig/clock"];
+/// Which lines of a text file tzscan keeps: the few it reads, never the whole file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lines {
+    /// The first line: a release label, or a zone name.
+    First,
+    /// Lines that start, after any indentation, with one of these.
+    Starting(&'static [&'static str]),
+}
 
-/// File names read as text wherever they are found: release labels, and configuration
-/// naming zones.
-const TEXT_NAMES: [&str; 4] = ["+VERSION", "tzdata.zi", "update.bash", "postgresql.conf"];
+/// Text files read by path, wherever they are found, and the lines kept of each.
+const TEXT_PATHS: [(&str, Lines); 2] =
+    [("/etc/timezone", Lines::First), ("/etc/sysconfig/clock", Lines::Starting(&["ZONE="]))];
+
+/// Text files read by name, wherever they are found, and the lines kept of each: release
+/// labels, and configuration naming zones.
+const TEXT_NAMES: [(&str, Lines); 4] = [
+    ("+VERSION", Lines::First),
+    ("tzdata.zi", Lines::First),
+    ("update.bash", Lines::Starting(&["DATA"])),
+    ("postgresql.conf", Lines::Starting(&["timezone", "log_timezone"])),
+];
+
+/// The most symlinks followed in resolving one path, as in Linux.
+pub const MAX_SYMLINKS: usize = 40;
+
+/// The longest line kept. Every line tzscan reads is short; a longer line is skipped
+/// without being held.
+pub const MAX_LINE: u64 = 64 << 10;
 
 /// What tzscan keeps of a file.
 #[derive(Debug)]
 pub enum File {
-    /// The whole file: a TZif file, `/etc/localtime` whatever it holds, or one of the
-    /// text files tzscan reads.
-    Bytes(Vec<u8>),
+    /// A TZif file, as [`tzif::read`] reads it.
+    Tzif(Vec<u8>),
+    /// `/etc/localtime`, read and found not to be TZif.
+    NotTzif,
+    /// The lines kept of a text file (see [`Lines`]), each ending in a newline.
+    Text(String),
     /// A JDK `tzdb.dat`: its header, or why it couldn't be read.
     Jdk(Result<TzdbDatHeader, TzdbDatError>),
     /// ICU data, recognized by name; not read yet.
@@ -79,11 +104,12 @@ pub struct Tree {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Nothing,
-    /// Keep the file if it starts like TZif.
+    /// Keep the file if it is TZif.
     MaybeTzif,
-    /// Keep the whole file.
-    Bytes,
-    /// Keep a Python `__init__.py` if it records a tz release.
+    /// `/etc/localtime`: keep it if it is TZif, and note it if not.
+    Localtime,
+    Text(Lines),
+    /// Keep the release assignments of a Python `__init__.py`, if it has any.
     PythonInit,
     Jdk,
     Icu,
@@ -109,8 +135,12 @@ pub fn wanted(path: &str) -> Wanted {
     if name.contains("zoneinfo") && is_tar_name(name) {
         return Wanted::Archive(ArchiveKind::Tar);
     }
-    if CONFIG_PATHS.contains(&path) || TEXT_NAMES.contains(&name) {
-        return Wanted::Bytes;
+    if path == "/etc/localtime" {
+        return Wanted::Localtime;
+    }
+    let by_path = TEXT_PATHS.iter().find(|(p, _)| *p == path);
+    if let Some(&(_, lines)) = by_path.or_else(|| TEXT_NAMES.iter().find(|(n, _)| *n == name)) {
+        return Wanted::Text(lines);
     }
     if name == "__init__.py" {
         return Wanted::PythonInit;
@@ -122,40 +152,106 @@ fn is_tar_name(name: &str) -> bool {
     name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar")
 }
 
-/// Read what [`wanted`] asked for; `None` if the file turns out not to be wanted.
-pub fn read(wanted: Wanted, mut reader: impl Read) -> Result<Option<File>, Unreadable> {
-    fn all(mut reader: impl Read) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    }
+/// Read what [`wanted`] asked for; `None` if the file turns out not to be wanted. Only
+/// zips from a stream are read whole, since a zip's directory is at its end; `len`, the
+/// stream's size for the file, if it has one, sizes the buffer for them.
+pub fn read(wanted: Wanted, reader: impl Read, len: Option<u64>) -> Result<Option<File>, Unreadable> {
     Ok(match wanted {
         Wanted::Nothing => None,
         Wanted::Icu => Some(File::Icu),
-        Wanted::Bytes => Some(File::Bytes(all(reader)?)),
-        Wanted::Jdk => Some(File::Jdk(jdk::read_header(&all(reader)?))),
+        Wanted::Text(lines) => Some(File::Text(read_lines(reader, lines)?)),
+        Wanted::Jdk => Some(File::Jdk(jdk::read_header_from(reader)?)),
         Wanted::PythonInit => {
-            let bytes = all(reader)?;
-            let text = String::from_utf8_lossy(&bytes);
-            PYTHON_VERSION_NAMES.iter().any(|n| text.contains(n)).then_some(File::Bytes(bytes))
+            let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
+            (!text.is_empty()).then_some(File::Text(text))
         }
         Wanted::MaybeTzif => {
-            let mut magic = Vec::with_capacity(4);
-            (&mut reader).take(4).read_to_end(&mut magic)?;
-            if !tzif::is_tzif(&magic) {
-                return Ok(None);
-            }
-            reader.read_to_end(&mut magic)?;
-            Some(File::Bytes(magic))
+            let bytes = tzif::read(reader)?;
+            tzif::is_tzif(&bytes).then_some(File::Tzif(bytes))
+        }
+        Wanted::Localtime => {
+            let bytes = tzif::read(reader)?;
+            Some(if tzif::is_tzif(&bytes) { File::Tzif(bytes) } else { File::NotTzif })
         }
         Wanted::Archive(ArchiveKind::Tar) => Some(File::Archive(ArchiveKind::Tar, source::tar_entries(reader)?)),
-        // A zip's directory is at its end, so a zip that can't be read in place (see
-        // `Tree::add_zip_file`) is held in memory while it is read.
         Wanted::Archive(ArchiveKind::Zip) => {
-            let entries = source::zip_entries(io::Cursor::new(all(reader)?))?;
-            Some(File::Archive(ArchiveKind::Zip, entries))
+            let mut bytes = Vec::new();
+            // A size the stream claims but doesn't back only costs a smaller buffer.
+            if let Some(len) = len.and_then(|n| usize::try_from(n).ok()) {
+                let _ = bytes.try_reserve_exact(len);
+            }
+            let mut reader = reader;
+            reader.read_to_end(&mut bytes)?;
+            Some(File::Archive(ArchiveKind::Zip, source::zip_entries(io::Cursor::new(bytes))?))
         }
     })
+}
+
+/// The lines of a text that `lines` keeps, each ending in a newline. A line longer than
+/// [`MAX_LINE`] is skipped as it is read.
+fn read_lines(reader: impl Read, lines: Lines) -> io::Result<String> {
+    let mut reader = BufReader::new(reader);
+    let mut out = String::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        // Shorter than the limit, the line ended at a newline or the end of the input.
+        let whole = (n as u64) < MAX_LINE
+            || line.ends_with(b"\n")
+            || match reader.fill_buf()?.first() {
+                None => true,
+                Some(b'\n') => {
+                    reader.consume(1);
+                    line.push(b'\n');
+                    true
+                }
+                Some(_) => {
+                    skip_line(&mut reader)?;
+                    false
+                }
+            };
+        let keep = whole
+            && match lines {
+                Lines::First => true,
+                Lines::Starting(starts) => {
+                    let text = line.trim_ascii_start();
+                    starts.iter().any(|s| text.starts_with(s.as_bytes()))
+                }
+            };
+        if keep {
+            out.push_str(&String::from_utf8_lossy(&line));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if lines == Lines::First {
+            return Ok(out);
+        }
+    }
+}
+
+/// Read past the rest of a line without holding it.
+fn skip_line(reader: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                reader.consume(i + 1);
+                return Ok(());
+            }
+            None => {
+                let n = buf.len();
+                reader.consume(n);
+            }
+        }
+    }
 }
 
 /// Remove `.` and `..` lexically from an absolute path; `..` at the root stays at the
@@ -181,9 +277,9 @@ pub fn join(dir: &str, rel: &str) -> String {
 
 impl Tree {
     /// Record a file found at `path`, by what [`wanted`] asks of it.
-    pub fn add_file(&mut self, path: String, wanted: Wanted, reader: impl Read) {
+    pub fn add_file(&mut self, path: String, wanted: Wanted, reader: impl Read, len: Option<u64>) {
         self.files_seen += 1;
-        match read(wanted, reader) {
+        match read(wanted, reader, len) {
             Ok(Some(file)) => {
                 self.files.insert(path, Arc::new(file));
             }
@@ -204,7 +300,7 @@ impl Tree {
     }
 
     /// Resolve every symlink in `path`, as if the tree's root were `/`. `None` for a loop
-    /// or a chain of more than 40 links.
+    /// or a chain of more than [`MAX_SYMLINKS`] links.
     pub fn resolve(&self, path: &str) -> Option<String> {
         let mut rest: Vec<String> = path.split('/').rev().map(str::to_string).collect();
         let mut done: Vec<String> = Vec::new();
@@ -221,7 +317,7 @@ impl Tree {
             let here = format!("/{}", done.join("/"));
             if let Some(target) = self.symlinks.get(&here) {
                 hops += 1;
-                if hops > 40 {
+                if hops > MAX_SYMLINKS {
                     return None;
                 }
                 done.pop();
@@ -234,10 +330,22 @@ impl Tree {
         Some(format!("/{}", done.join("/")))
     }
 
-    /// The text of the file at `path`, following symlinks.
-    pub fn text(&self, path: &str) -> Option<String> {
+    /// Where the file or link `path` names is: every symlink resolved but the last
+    /// component.
+    pub fn resolve_parent(&self, path: &str) -> Option<String> {
+        let path = normalize(path);
+        match path.rsplit_once('/') {
+            Some((dir, name)) if !name.is_empty() => {
+                Some(join(&self.resolve(if dir.is_empty() { "/" } else { dir })?, name))
+            }
+            _ => Some(path),
+        }
+    }
+
+    /// The lines kept of the text file at `path`, following symlinks.
+    pub fn text(&self, path: &str) -> Option<&str> {
         match &**self.files.get(&self.resolve(path)?)? {
-            File::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            File::Text(text) => Some(text),
             _ => None,
         }
     }
@@ -347,18 +455,55 @@ mod tests {
         assert_eq!(wanted("/usr/local/go/lib/time/zoneinfo.zip"), Wanted::Archive(ArchiveKind::Zip));
         assert_eq!(wanted("/x/dateutil-zoneinfo.tar.gz"), Wanted::Archive(ArchiveKind::Tar));
         assert_eq!(wanted("/x/backup.tar.gz"), Wanted::MaybeTzif);
-        assert_eq!(wanted("/etc/localtime"), Wanted::Bytes);
-        assert_eq!(wanted("/etc/timezone"), Wanted::Bytes);
-        assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi"), Wanted::Bytes);
+        assert_eq!(wanted("/etc/localtime"), Wanted::Localtime);
+        assert_eq!(wanted("/srv/etc/localtime"), Wanted::MaybeTzif);
+        assert_eq!(wanted("/etc/timezone"), Wanted::Text(Lines::First));
+        assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi"), Wanted::Text(Lines::First));
+        assert_eq!(wanted("/var/lib/pgsql/data/postgresql.conf"), Wanted::Text(TEXT_NAMES[3].1));
         assert_eq!(wanted("/usr/share/zoneinfo/UTC"), Wanted::MaybeTzif);
     }
 
     #[test]
     fn reads_only_what_is_wanted() {
-        let read = |w, b: &[u8]| read(w, b).unwrap();
-        assert!(matches!(read(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Bytes(b)) if b == b"TZif2rest"));
+        let read = |w, b: &[u8]| read(w, b, None).unwrap();
+        assert!(matches!(read(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Tzif(b)) if b == b"TZif2rest"));
         assert!(read(Wanted::MaybeTzif, b"#!/bin/sh").is_none());
-        assert!(read(Wanted::PythonInit, b"OLSON_VERSION = '2023c'").is_some());
+        assert!(matches!(read(Wanted::Localtime, b"#!/bin/sh"), Some(File::NotTzif)));
         assert!(read(Wanted::PythonInit, b"import os").is_none());
+        let text = |w, b: &[u8]| match read(w, b) {
+            Some(File::Text(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text(Wanted::PythonInit, b"import os\n    OLSON_VERSION = '2023c'"),
+            "    OLSON_VERSION = '2023c'\n"
+        );
+        assert_eq!(text(Wanted::Text(Lines::First), b"2024a\nmore\n"), "2024a\n");
+        assert_eq!(text(Wanted::Text(Lines::First), b""), "");
+        let pg = Wanted::Text(Lines::Starting(&["timezone"]));
+        assert_eq!(
+            text(pg, b"# timezone = 'UTC'\nmax_connections = 9\n timezone = 'Asia/Tokyo'\n"),
+            " timezone = 'Asia/Tokyo'\n"
+        );
+    }
+
+    /// Lines too long to hold anything tzscan reads are passed over, not kept, and the
+    /// lines after them still count; a long first line means no first line.
+    #[test]
+    fn skips_long_lines() {
+        let long = vec![b'x'; MAX_LINE as usize * 3];
+        let input = [&long[..], b"\nDATA=2024a\n", &long[..], b"DATA=no newline after a long line"].concat();
+        let read = |lines| match super::read(Wanted::Text(lines), &input[..], None).unwrap() {
+            Some(File::Text(t)) => t,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(read(Lines::Starting(&["DATA"])), "DATA=2024a\n");
+        assert_eq!(read(Lines::First), "");
+        // A line exactly as long as the limit, without a newline, is whole.
+        let exact = [b"DATA=".as_slice(), &vec![b'1'; MAX_LINE as usize - 5]].concat();
+        match super::read(Wanted::Text(Lines::Starting(&["DATA"])), &exact[..], None).unwrap() {
+            Some(File::Text(t)) => assert_eq!(t.len(), MAX_LINE as usize + 1),
+            other => panic!("{other:?}"),
+        }
     }
 }

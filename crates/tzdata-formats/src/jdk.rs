@@ -3,6 +3,8 @@
 //! Only the header is read for now: the format version, the tzdb release labels and
 //! the zone IDs. Decoding the serialized `ZoneRules` comes later.
 
+use std::io::{self, Read};
+
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -25,47 +27,83 @@ pub struct TzdbDatHeader {
     pub region_ids: Vec<String>,
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    i: usize,
+/// A header field, or why it couldn't be read.
+enum ReadError {
+    Format(TzdbDatError),
+    Io(io::Error),
 }
 
-impl Reader<'_> {
-    fn u8(&mut self) -> Result<u8, TzdbDatError> {
-        let v = *self.b.get(self.i).ok_or(TzdbDatError::Truncated)?;
-        self.i += 1;
-        Ok(v)
+impl From<TzdbDatError> for ReadError {
+    fn from(e: TzdbDatError) -> Self {
+        ReadError::Format(e)
+    }
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::UnexpectedEof => ReadError::Format(TzdbDatError::Truncated),
+            _ => ReadError::Io(e),
+        }
+    }
+}
+
+struct Reader<R> {
+    r: R,
+}
+
+impl<R: Read> Reader<R> {
+    fn u8(&mut self) -> Result<u8, ReadError> {
+        let mut b = [0];
+        self.r.read_exact(&mut b)?;
+        Ok(b[0])
     }
 
-    fn u16(&mut self) -> Result<usize, TzdbDatError> {
-        Ok(((self.u8()? as usize) << 8) | self.u8()? as usize)
+    fn u16(&mut self) -> Result<usize, ReadError> {
+        let mut b = [0; 2];
+        self.r.read_exact(&mut b)?;
+        Ok(u16::from_be_bytes(b) as usize)
     }
 
     /// Java's `writeUTF`: a length, then modified UTF-8, which is UTF-8 for every
     /// string without NUL or characters outside the BMP. Zone IDs and release labels
     /// are ASCII.
-    fn utf(&mut self) -> Result<String, TzdbDatError> {
-        let n = self.u16()?;
-        let s = self.b.get(self.i..self.i + n).ok_or(TzdbDatError::Truncated)?;
-        self.i += n;
-        String::from_utf8(s.to_vec()).map_err(|_| TzdbDatError::NotUtf8)
+    fn utf(&mut self) -> Result<String, ReadError> {
+        let mut s = vec![0; self.u16()?];
+        self.r.read_exact(&mut s)?;
+        Ok(String::from_utf8(s).map_err(|_| TzdbDatError::NotUtf8)?)
+    }
+
+    fn header(&mut self) -> Result<TzdbDatHeader, ReadError> {
+        let format = self.u8()?;
+        match self.utf() {
+            Ok(magic) if magic == "TZDB" => {}
+            Err(ReadError::Io(e)) => return Err(ReadError::Io(e)),
+            _ => return Err(TzdbDatError::BadMagic.into()),
+        }
+        if format != 1 {
+            return Err(TzdbDatError::UnsupportedVersion(format).into());
+        }
+        let releases = (0..self.u16()?).map(|_| self.utf()).collect::<Result<_, _>>()?;
+        let region_ids = (0..self.u16()?).map(|_| self.utf()).collect::<Result<_, _>>()?;
+        Ok(TzdbDatHeader { releases, region_ids })
     }
 }
 
 /// Read the header: a format version byte (1), `TZDB`, the release labels and the
 /// region IDs, as `TzdbZoneRulesProvider` reads them.
 pub fn read_header(bytes: &[u8]) -> Result<TzdbDatHeader, TzdbDatError> {
-    let mut r = Reader { b: bytes, i: 0 };
-    let format = r.u8()?;
-    if r.utf().ok().as_deref() != Some("TZDB") {
-        return Err(TzdbDatError::BadMagic);
+    read_header_from(bytes).expect("reading a slice fails only at its end")
+}
+
+/// [`read_header`] from a stream, reading no further than the header: the I/O error
+/// that stopped it, or the header or what is wrong with it.
+pub fn read_header_from(reader: impl Read) -> io::Result<Result<TzdbDatHeader, TzdbDatError>> {
+    match (Reader { r: io::BufReader::new(reader) }).header() {
+        Ok(header) => Ok(Ok(header)),
+        Err(ReadError::Format(e)) => Ok(Err(e)),
+        Err(ReadError::Io(e)) => Err(e),
     }
-    if format != 1 {
-        return Err(TzdbDatError::UnsupportedVersion(format));
-    }
-    let releases = (0..r.u16()?).map(|_| r.utf()).collect::<Result<_, _>>()?;
-    let region_ids = (0..r.u16()?).map(|_| r.utf()).collect::<Result<_, _>>()?;
-    Ok(TzdbDatHeader { releases, region_ids })
 }
 
 #[cfg(test)]

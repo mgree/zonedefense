@@ -85,7 +85,7 @@ impl fmt::Display for JdkReleases {
 /// Split a TZif file's path into its zoneinfo root and its zone name:
 /// `usr/share/zoneinfo/America/Argentina/Salta` gives `usr/share/zoneinfo` and
 /// `America/Argentina/Salta`.
-fn split_zone_path(components: &[String]) -> (String, String) {
+pub fn split_zone_path(components: &[String]) -> (String, String) {
     let mut i = components.len().checked_sub(1).expect("a path has a file name");
     while i > 0 && AREAS.contains(&components[i - 1].as_str()) {
         i -= 1;
@@ -230,17 +230,12 @@ pub fn tzdb_from_entries(
 
 /// Read a file if it starts with the TZif magic.
 pub fn try_read_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let mut f = File::open(path)?;
+    let f = File::open(path)?;
     if !f.metadata()?.is_file() {
         return Ok(None);
     }
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() || !tzif::is_tzif(&magic) {
-        return Ok(None);
-    }
-    let mut bytes = magic.to_vec();
-    f.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    let bytes = tzif::read(f)?;
+    Ok(tzif::is_tzif(&bytes).then_some(bytes))
 }
 
 /// Load a zoneinfo tree rooted at `dir`. Zone names are paths relative to `dir`. The
@@ -284,8 +279,9 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
-/// returned with their errors. Only the start of each entry is read unless it is TZif, so
-/// a large archive of other files costs little more than its directory.
+/// returned with their errors. Each entry is read only as far as TZif could go (see
+/// [`tzif::read`]), so a large archive of other files costs little more than its
+/// directory.
 pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
     let mut zip = zip::ZipArchive::new(archive)?;
     let mut out = Vec::new();
@@ -294,21 +290,16 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
             Some(Ok(name)) => name.into_owned(),
             _ => format!("entry {i}"),
         };
-        let mut data = Vec::new();
-        let read = zip.by_index(i).and_then(|mut f| {
+        let read = zip.by_index(i).and_then(|f| {
             if !f.is_file() {
-                return Ok(false);
+                return Ok(None);
             }
-            (&mut f).take(4).read_to_end(&mut data)?;
-            if !tzif::is_tzif(&data) {
-                return Ok(false);
-            }
-            f.read_to_end(&mut data)?;
-            Ok(true)
+            let data = tzif::read(f)?;
+            Ok(tzif::is_tzif(&data).then_some(data))
         });
         match read {
-            Ok(true) => out.push((split_archive_path(&name), Ok(data))),
-            Ok(false) => {}
+            Ok(Some(data)) => out.push((split_archive_path(&name), Ok(data))),
+            Ok(None) => {}
             Err(e) => out.push((split_archive_path(&name), Err(e.into()))),
         }
     }
@@ -317,8 +308,7 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
 
 /// TZif entries of a tar archive, gzipped or not, as path components. Hard and symbolic
 /// links to TZif entries (zoneinfo tarballs use them for aliases) are followed within the
-/// archive. The archive is read as a stream, and only the start of each entry is kept
-/// unless it is TZif.
+/// archive. The archive is read as a stream, and each entry only as far as TZif could go.
 pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
     let mut archive = io::BufReader::new(archive);
     let gzipped = archive.fill_buf()?.starts_with(&[0x1f, 0x8b]);
@@ -329,7 +319,7 @@ pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
     let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
     let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let path = split_archive_path(&entry.path()?.to_string_lossy());
         let ty = entry.header().entry_type();
         if ty.is_hard_link() || ty.is_symlink() {
@@ -356,10 +346,8 @@ pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
         if !ty.is_file() {
             continue;
         }
-        let mut data = Vec::new();
-        (&mut entry).take(4).read_to_end(&mut data)?;
+        let data = tzif::read(entry)?;
         if tzif::is_tzif(&data) {
-            entry.read_to_end(&mut data)?;
             files.insert(path, data);
         }
     }

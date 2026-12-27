@@ -212,6 +212,7 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
             oci_layout = true;
         }
         if ty.is_file() && layer_path(&archive_path) {
+            let len = entry.size();
             let (head, rest) = peek(entry, 512).map_err(StreamError::Read)?;
             if head.starts_with(&GZIP_MAGIC) || is_tar_start(&head) {
                 let layer =
@@ -219,7 +220,7 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
                 layers.insert(archive_path, layer);
             } else {
                 // A config or manifest blob, or a filesystem's oddly named file.
-                rootfs.add_file(path.clone(), tree::wanted(&path), rest);
+                rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
             }
             continue;
         }
@@ -298,7 +299,8 @@ fn add_entry<R: Read>(tree: &mut Tree, path: String, entry: tar::Entry<'_, R>) -
             tree.files.insert(path, file);
         }
     } else if ty.is_file() {
-        tree.add_file(path.clone(), tree::wanted(&path), entry);
+        let len = entry.size();
+        tree.add_file(path.clone(), tree::wanted(&path), entry, Some(len));
     }
     Ok(())
 }
@@ -420,7 +422,7 @@ mod tests {
         for bytes in [rootfs.clone(), gzip(&rootfs)] {
             let t = read_stream(&bytes[..]).unwrap();
             assert_eq!(paths(&t), ["/usr/share/zoneinfo/UTC", "/etc/localtime"]);
-            assert!(matches!(&*t.files["/usr/share/zoneinfo/UTC"], File::Bytes(b) if b == TZIF));
+            assert!(matches!(&*t.files["/usr/share/zoneinfo/UTC"], File::Tzif(b) if b == TZIF));
             assert_eq!(t.files_seen, 3);
         }
     }
