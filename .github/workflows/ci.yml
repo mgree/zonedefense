@@ -18,11 +18,21 @@ jobs:
       - run: cargo test
 
   # The checks against other readers, run live: glibc (zdump, zic), CPython's zoneinfo
-  # and the JDK. They fail rather than skip when a reader is missing.
+  # and the JDK; and tzscan's scans of real images through crane, docker and podman
+  # (the runner has docker and podman). They fail rather than skip when a tool is missing.
   live:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y tzdata libc-bin python3 openjdk-21-jdk-headless
+      - name: Install crane
+        env:
+          VERSION: v0.22.1
+          SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          curl -fsSLo crane.tar.gz "https://github.com/google/go-containerregistry/releases/download/$VERSION/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "$SHA256  crane.tar.gz" | sha256sum -c -
+          sudo tar -xzf crane.tar.gz -C /usr/local/bin crane
+          rm crane.tar.gz
       - run: cargo test -- --ignored

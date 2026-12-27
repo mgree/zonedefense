@@ -25,6 +25,14 @@ const TEMURIN: Image = Image {
     reference: "docker.io/library/eclipse-temurin:21-jre@sha256:29a28010cbba870b62ada5c495c258393aef8476c9ba886059de4901024bbd6b",
     expect: &[("/opt/java/openjdk/lib/tzdb.dat", "jdk")],
 };
+const AMAZONLINUX_2027: Image = Image {
+    reference: "public.ecr.aws/amazonlinux/amazonlinux:2027@sha256:203c725c5d6cb7a883fbac7dab13ceaa5b738eb4e9bb884353b8abb064f7b52f",
+    expect: &[],
+};
+const AMAZONLINUX_2027_MINIMAL: Image = Image {
+    reference: "public.ecr.aws/amazonlinux/amazonlinux:2027-minimal@sha256:21c2cc24ccb6ffc74bf134bf53db08b23f16c38bc8d95b070e47e94a666b06cd",
+    expect: &[],
+};
 const AMAZONLINUX_2023: Image = Image {
     reference: "public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:9e9af0f7601231ecd771b27e649d6a6e857f3b527d269950c648cc5eaf4cfa1f",
     expect: &[],
@@ -128,6 +136,8 @@ live! {
     debian: DEBIAN;
     golang: GOLANG;
     temurin: TEMURIN;
+    amazonlinux_2027: AMAZONLINUX_2027;
+    amazonlinux_2027_minimal: AMAZONLINUX_2027_MINIMAL;
     amazonlinux_2023: AMAZONLINUX_2023;
     amazonlinux_2: AMAZONLINUX_2;
     lambda_python: LAMBDA_PYTHON;
