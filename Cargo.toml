@@ -4,6 +4,7 @@ members = [
     "crates/tzdata-model",
     "crates/tzdata-formats",
     "crates/tzdata-compare",
+    "crates/tzdata-cli",
     "tzscan",
     "tzdiff",
 ]
@@ -18,6 +19,7 @@ repository = "https://github.com/mgree/zonedefense"
 tzdata-model = { path = "crates/tzdata-model" }
 tzdata-formats = { path = "crates/tzdata-formats" }
 tzdata-compare = { path = "crates/tzdata-compare" }
+tzdata-cli = { path = "crates/tzdata-cli" }
 thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

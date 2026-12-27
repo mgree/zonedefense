@@ -6,18 +6,18 @@ mod image;
 mod inuse;
 mod scan;
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_compare::{DifferenceSeverity, Options, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
+use tzdata_cli::{ArgsError, CompareArgs, Format};
+use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
 use tzdata_formats::source::{LoadError, load_path, releases_disagree};
-use tzdata_model::civil::{UtcDate, parse_time};
-use tzdata_model::{ContentHash, Timestamp, TzdbInstance, Window};
+use tzdata_model::civil::UtcDate;
+use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
 use crate::inuse::InUse;
 use crate::scan::{CopyKind, Scan};
@@ -59,60 +59,39 @@ struct Cli {
     /// Skip this path (as seen inside the root); repeatable.
     #[arg(long, value_name = "PATH")]
     exclude: Vec<PathBuf>,
-    #[arg(long, default_value_t = 1970)]
-    from_year: i64,
-    #[arg(long, default_value_t = 2100)]
-    to_year: i64,
-    /// Classify relative to this time instead of the clock.
-    #[arg(long, allow_hyphen_values = true)]
-    now: Option<String>,
-    #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
-    recent_years: u32,
-    #[arg(long, value_enum, default_value_t = Format::Text)]
-    format: Format,
-    /// Exit 1 if a reported difference is at least this severe.
-    #[arg(long, value_enum, default_value_t = FailOn::Actionable)]
-    fail_on: FailOn,
-    /// Show non-actionable differences too.
-    #[arg(long)]
-    all: bool,
-    /// Count zones in use that a partial copy lacks against --fail-on.
+    /// Fail if a partial copy lacks a zone in use.
     #[arg(long)]
     strict_partial: bool,
-    /// Divergent intervals to show per zone in text output.
-    #[arg(long, default_value_t = 2)]
-    max_intervals: usize,
+    #[command(flatten)]
+    args: CompareArgs,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Format {
-    Text,
-    Json,
+/// What was scanned.
+enum Scanned {
+    Image(String),
+    RootfsTar(PathBuf),
+    Dir(PathBuf),
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum FailOn {
-    Never,
-    Current,
-    Future,
-    Actionable,
-    Recent,
-    Past,
-    Any,
-}
-
-impl FailOn {
-    fn threshold(self) -> Option<DifferenceSeverity> {
+impl fmt::Display for Scanned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FailOn::Never => None,
-            FailOn::Current => Some(DifferenceSeverity::Current),
-            FailOn::Future => Some(DifferenceSeverity::Limit2038),
-            FailOn::Actionable => Some(DifferenceSeverity::Alias),
-            FailOn::Recent => Some(DifferenceSeverity::Recent),
-            FailOn::Past => Some(DifferenceSeverity::Past),
-            FailOn::Any => Some(DifferenceSeverity::Metadata),
+            Scanned::Image(image) => write!(f, "image {image}"),
+            Scanned::RootfsTar(tar) => {
+                let tar = tar.display();
+                write!(f, "root filesystem tar {tar}")
+            }
+            Scanned::Dir(dir) => {
+                let dir = dir.display();
+                write!(f, "{dir}")
+            }
         }
     }
+}
+
+/// Serialize a value as the string its `Display` gives.
+fn display<T: fmt::Display, S: serde::Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(value)
 }
 
 #[derive(Serialize)]
@@ -171,7 +150,8 @@ struct Finding<'a> {
 
 #[derive(Serialize)]
 struct Report<'a> {
-    scanned: String,
+    #[serde(serialize_with = "display")]
+    scanned: Scanned,
     files_seen: u64,
     unreadable: u64,
     window_start: UtcDate,
@@ -187,12 +167,8 @@ struct Report<'a> {
 
 #[derive(Debug, Error)]
 enum Error {
-    #[error("--from-year {from} must be before --to-year {to}")]
-    BadWindow { from: i64, to: i64 },
-    #[error("cannot parse --now {0:?}: expected YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ or Unix seconds")]
-    BadNow(String),
-    #[error("the system clock is set before 1970; pass --now")]
-    ClockBeforeEpoch,
+    #[error(transparent)]
+    Args(#[from] ArgsError),
     #[error("cannot open the scan root {path}: {source}")]
     Root {
         path: PathBuf,
@@ -220,40 +196,26 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, Error> {
-    if cli.from_year >= cli.to_year {
-        return Err(Error::BadWindow { from: cli.from_year, to: cli.to_year });
-    }
-    let window = Window::years(cli.from_year, cli.to_year);
-    let now = match &cli.now {
-        Some(s) => parse_time(s).ok_or_else(|| Error::BadNow(s.clone()))?,
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::ClockBeforeEpoch)
-            .map(|d| Timestamp::from_unix_secs(d.as_secs() as i64))?,
-    };
-    let opts = Options::new(now, cli.recent_years);
+    let window = cli.args.window()?;
+    let opts = cli.args.options()?;
+    let now = opts.now;
 
-    // Keep the extraction directory alive until the scan is done.
-    let mut _tmp = None;
-    let (root, scanned, live) = if let Some(image) = &cli.image {
+    // `_tmp` keeps an extraction directory alive until the scan is done.
+    let (root, scanned, live, _tmp) = if let Some(image) = &cli.image {
         let tmp = tempfile::tempdir().map_err(Error::TempDir)?;
         let rootfs = tmp.path().join("rootfs");
         std::fs::create_dir(&rootfs).map_err(Error::TempDir)?;
         image::export_image(image, &rootfs)?;
-        _tmp = Some(tmp);
-        (rootfs, format!("image {image}"), false)
+        (rootfs, Scanned::Image(image.clone()), false, Some(tmp))
     } else if let Some(tar) = &cli.rootfs_tar {
         let tmp = tempfile::tempdir().map_err(Error::TempDir)?;
         image::extract_rootfs_file(tar, tmp.path())?;
-        let root = tmp.path().to_path_buf();
-        _tmp = Some(tmp);
-        (root, format!("root filesystem tar {}", tar.display()), false)
+        (tmp.path().to_path_buf(), Scanned::RootfsTar(tar.clone()), false, Some(tmp))
     } else {
         let root = cli.root.clone().unwrap_or_else(|| PathBuf::from("/"));
         let root = root.canonicalize().map_err(|source| Error::Root { path: root.clone(), source })?;
         let live = root == *"/";
-        let shown = root.display().to_string();
-        (root, shown, live)
+        (root.clone(), Scanned::Dir(root), live, None)
     };
 
     let mut excludes: Vec<PathBuf> = cli.exclude.iter().map(|x| root.join(x.strip_prefix("/").unwrap_or(x))).collect();
@@ -289,7 +251,6 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let mut copies = Vec::new();
     let mut findings = Vec::new();
     let mut failed = false;
-    let threshold = cli.fail_on.threshold();
     for (i, copy) in scan.copies.iter().enumerate() {
         let fp = copy.tzdb.as_ref().map(|d| d.fingerprint());
         let is_reference = reference_idx == Some(i);
@@ -358,7 +319,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         diff.diffs.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
         reported.sort_by(|x, y| (x.severity, &x.name).cmp(&(y.severity, &y.name)));
         let counts = DifferenceSeverity::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect();
-        if threshold.is_some_and(|t| reported.iter().any(|d| d.severity <= t)) {
+        if reported.iter().any(|d| cli.args.fails(d.severity)) {
             failed = true;
         }
         findings.push(Finding { copy: &copy.location, is_reference, partial: coverage, counts, reported, diff });
@@ -378,7 +339,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         copies,
         findings,
     };
-    match cli.format {
+    match cli.args.format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         Format::Text => print!("{}", text(&report, &cli, &in_use_names, reference)),
     }
@@ -482,7 +443,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         return out;
     }
     out.push_str("\nFindings:\n");
-    let through = if cli.all { DifferenceSeverity::Metadata } else { DifferenceSeverity::Recent };
+    let through = cli.args.detail_through();
     for f in &r.findings {
         if f.is_reference {
             let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::SeverityCounts(&f.diff));
@@ -515,8 +476,12 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 let _ = writeln!(out, "  zones in use:");
             }
             let sides = render::Sides { left: "this copy", right: "reference" };
-            let zones =
-                render::ZoneDiffs { diff: &shown, sides, detail_through: through, max_intervals: cli.max_intervals };
+            let zones = render::ZoneDiffs {
+                diff: &shown,
+                sides,
+                detail_through: through,
+                max_intervals: cli.args.max_intervals,
+            };
             let _ = write!(out, "{zones}");
         }
         if !cli.all_zones {

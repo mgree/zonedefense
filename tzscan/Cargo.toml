@@ -10,6 +10,7 @@ repository.workspace = true
 tzdata-model.workspace = true
 tzdata-formats.workspace = true
 tzdata-compare.workspace = true
+tzdata-cli.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 serde.workspace = true
