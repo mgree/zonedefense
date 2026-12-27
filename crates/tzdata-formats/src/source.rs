@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -317,10 +317,13 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
 
 /// TZif entries of a tar archive, gzipped or not, as path components. Hard and symbolic
 /// links to TZif entries (zoneinfo tarballs use them for aliases) are followed within the
-/// archive.
-pub fn tar_entries(bytes: &[u8]) -> io::Result<Vec<ArchiveEntry>> {
+/// archive. The archive is read as a stream, and only the start of each entry is kept
+/// unless it is TZif.
+pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
+    let mut archive = io::BufReader::new(archive);
+    let gzipped = archive.fill_buf()?.starts_with(&[0x1f, 0x8b]);
     let reader: Box<dyn Read + '_> =
-        if bytes.starts_with(&[0x1f, 0x8b]) { Box::new(flate2::read::GzDecoder::new(bytes)) } else { Box::new(bytes) };
+        if gzipped { Box::new(flate2::read::MultiGzDecoder::new(archive)) } else { Box::new(archive) };
     let mut archive = tar::Archive::new(reader);
     let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
     let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
@@ -353,8 +356,9 @@ pub fn tar_entries(bytes: &[u8]) -> io::Result<Vec<ArchiveEntry>> {
             continue;
         }
         let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
+        (&mut entry).take(4).read_to_end(&mut data)?;
         if tzif::is_tzif(&data) {
+            entry.read_to_end(&mut data)?;
             files.insert(path, data);
         }
     }
@@ -523,7 +527,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     let (kind, entries) = if is_zip(&bytes) {
         (ArchiveKind::Zip, zip_entries(io::Cursor::new(&bytes)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
     } else if is_tar(&bytes) {
-        (ArchiveKind::Tar, tar_entries(&bytes).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
+        (ArchiveKind::Tar, tar_entries(&bytes[..]).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
     } else {
         return Err(LoadError::UnknownFormat(path.to_path_buf()));
     };
@@ -780,7 +784,7 @@ mod tests {
             b.append_link(&mut h, name, target).unwrap();
         }
         let bytes = b.into_inner().unwrap();
-        let names: Vec<String> = tar_entries(&bytes).unwrap().into_iter().map(|(p, _)| p.join("/")).collect();
+        let names: Vec<String> = tar_entries(&bytes[..]).unwrap().into_iter().map(|(p, _)| p.join("/")).collect();
         assert_eq!(names, vec!["Etc/UTC", "Etc/Zulu", "UTC", "Zulu"]);
     }
 

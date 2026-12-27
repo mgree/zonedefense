@@ -13,13 +13,6 @@ use tzdata_formats::tzif;
 
 use crate::icu;
 
-/// Files larger than this are not read as candidate TZif or text files. Real TZif files
-/// are under 4 KB; this only skips files that can't be zones.
-pub const SMALL_FILE_LEN: u64 = 1 << 20;
-
-/// Archives larger than this are not opened.
-pub const MAX_ARCHIVE_LEN: u64 = 64 << 20;
-
 /// Paths of configuration files read wherever they are found.
 const CONFIG_PATHS: [&str; 3] = ["/etc/localtime", "/etc/timezone", "/etc/sysconfig/clock"];
 
@@ -110,15 +103,11 @@ pub fn wanted(path: &str, len: u64) -> Wanted {
     if icu::is_data_file(name) || name == "zoneinfo64.res" {
         return Wanted::Icu;
     }
-    if name.ends_with(".zip") || (name.contains("zoneinfo") && is_tar_name(name)) {
-        return if len <= MAX_ARCHIVE_LEN {
-            Wanted::Archive(if name.ends_with(".zip") { ArchiveKind::Zip } else { ArchiveKind::Tar })
-        } else {
-            Wanted::Nothing
-        };
+    if name.ends_with(".zip") {
+        return Wanted::Archive(ArchiveKind::Zip);
     }
-    if len > SMALL_FILE_LEN {
-        return Wanted::Nothing;
+    if name.contains("zoneinfo") && is_tar_name(name) {
+        return Wanted::Archive(ArchiveKind::Tar);
     }
     if CONFIG_PATHS.contains(&path) || TEXT_NAMES.contains(&name) {
         return Wanted::Bytes;
@@ -160,13 +149,12 @@ pub fn read(wanted: Wanted, mut reader: impl Read) -> Result<Option<File>, Unrea
             reader.read_to_end(&mut magic)?;
             Some(File::Bytes(magic))
         }
-        Wanted::Archive(kind) => {
-            let bytes = all(reader)?;
-            let entries = match kind {
-                ArchiveKind::Zip => source::zip_entries(io::Cursor::new(bytes))?,
-                ArchiveKind::Tar => source::tar_entries(&bytes)?,
-            };
-            Some(File::Archive(kind, entries))
+        Wanted::Archive(ArchiveKind::Tar) => Some(File::Archive(ArchiveKind::Tar, source::tar_entries(reader)?)),
+        // A zip's directory is at its end, so a zip that can't be read in place (see
+        // `Tree::add_zip_file`) is held in memory while it is read.
+        Wanted::Archive(ArchiveKind::Zip) => {
+            let entries = source::zip_entries(io::Cursor::new(all(reader)?))?;
+            Some(File::Archive(ArchiveKind::Zip, entries))
         }
     })
 }
@@ -360,13 +348,13 @@ mod tests {
         assert_eq!(wanted("/usr/local/go/lib/time/zoneinfo.zip", 400_000), Wanted::Archive(ArchiveKind::Zip));
         assert_eq!(wanted("/x/dateutil-zoneinfo.tar.gz", 200_000), Wanted::Archive(ArchiveKind::Tar));
         assert_eq!(wanted("/x/backup.tar.gz", 200_000), Wanted::MaybeTzif);
-        assert_eq!(wanted("/x/big.zip", MAX_ARCHIVE_LEN + 1), Wanted::Nothing);
+        assert_eq!(wanted("/x/big.zip", 1 << 40), Wanted::Archive(ArchiveKind::Zip));
         assert_eq!(wanted("/etc/localtime", 3), Wanted::Bytes);
         assert_eq!(wanted("/etc/timezone", 14), Wanted::Bytes);
         assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi", 110_000), Wanted::Bytes);
         assert_eq!(wanted("/usr/share/zoneinfo/UTC", 3), Wanted::Nothing);
         assert_eq!(wanted("/usr/share/zoneinfo/UTC", 114), Wanted::MaybeTzif);
-        assert_eq!(wanted("/var/log/huge", SMALL_FILE_LEN + 1), Wanted::Nothing);
+        assert_eq!(wanted("/var/log/huge", 1 << 40), Wanted::MaybeTzif);
     }
 
     #[test]

@@ -224,6 +224,10 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         add_entry(&mut rootfs, path, entry).map_err(StreamError::Read)?;
     }
 
+    // Tar writers pad past the end-of-archive marker: read to the true end, so that a
+    // tool writing the padding finishes rather than dying of a broken pipe.
+    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(StreamError::Read)?;
+
     let Some(manifest) = manifest else {
         if oci_layout && !layers.is_empty() {
             return Err(StreamError::OciWithoutManifest);
@@ -421,6 +425,17 @@ mod tests {
             assert!(matches!(&*t.files["/usr/share/zoneinfo/UTC"], File::Bytes(b) if b == TZIF));
             assert_eq!(t.files_seen, 3);
         }
+    }
+
+    /// What follows the end-of-archive marker is read too: a tool writing a tar must
+    /// not be cut off while it pads.
+    #[test]
+    fn reads_past_the_end_marker() {
+        let mut bytes = tar(&[("usr/share/zoneinfo/UTC", TZIF)], &[]);
+        bytes.extend([0; 10240]);
+        let mut reader = &bytes[..];
+        read_stream(&mut reader).unwrap();
+        assert!(reader.is_empty(), "{} bytes left unread", reader.len());
     }
 
     #[test]
