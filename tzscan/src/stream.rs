@@ -274,7 +274,7 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
             }
             continue;
         }
-        add_entry(&mut rootfs, path, entry).map_err(StreamError::Read)?;
+        add_entry(&mut rootfs, path, entry, Dirs::Skip).map_err(StreamError::Read)?;
     }
 
     if empty {
@@ -294,13 +294,15 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     };
     let [image] = <[ManifestEntry; 1]>::try_from(entries).map_err(|e| StreamError::ImageCount(e.len()))?;
     let mut merged = Tree::default();
-    // A layer can be listed more than once, as the empty layer often is.
-    for layer in image.layers {
-        if let Some(&compression) = compressed.get(&layer) {
-            return Err(StreamError::CompressedLayer { layer, compression });
+    // A layer can be listed more than once, as the empty layer often is: it is copied
+    // for all but its last use.
+    for (i, layer) in image.layers.iter().enumerate() {
+        if let Some(&compression) = compressed.get(layer) {
+            return Err(StreamError::CompressedLayer { layer: layer.clone(), compression });
         }
-        let tree = layers.get(&layer).ok_or(StreamError::MissingLayer(layer))?;
-        merged.apply_layer(tree.clone());
+        let tree =
+            if image.layers[i + 1..].contains(layer) { layers.get(layer).cloned() } else { layers.remove(layer) };
+        merged.apply_layer(tree.ok_or_else(|| StreamError::MissingLayer(layer.clone()))?);
     }
     Ok(merged)
 }
@@ -329,20 +331,30 @@ fn read_layer(reader: impl Read) -> io::Result<Tree> {
         } else if let Some(hidden) = name.strip_prefix(".wh.") {
             tree.whiteouts.push(tree::join(dir, hidden));
         } else {
-            add_entry(&mut tree, path, entry)?;
+            add_entry(&mut tree, path, entry, Dirs::Keep)?;
         }
     }
     Ok(tree)
 }
 
+/// Whether to record directories: a layer needs them, to tell when a directory replaces
+/// a lower layer's file; a filesystem doesn't.
+#[derive(PartialEq, Eq)]
+enum Dirs {
+    Keep,
+    Skip,
+}
+
 /// Record one tar entry in `tree`.
-fn add_entry<R: Read>(tree: &mut Tree, path: String, entry: tar::Entry<'_, R>) -> io::Result<()> {
+fn add_entry<R: Read>(tree: &mut Tree, path: String, entry: tar::Entry<'_, R>, dirs: Dirs) -> io::Result<()> {
     let ty = entry.header().entry_type();
     if path == "/" {
         return Ok(());
     }
     if ty.is_dir() {
-        tree.dirs.insert(path);
+        if dirs == Dirs::Keep {
+            tree.dirs.insert(path);
+        }
     } else if ty.is_symlink() {
         tree.files_seen += 1;
         let target = entry.link_name_bytes().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();

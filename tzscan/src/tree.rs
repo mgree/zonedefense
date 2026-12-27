@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -401,13 +402,23 @@ impl Tree {
         self.dirs.remove(path);
     }
 
-    /// Remove everything below the directory `dir`.
+    /// Remove everything below the directory `dir`. Paths below it sort together, so
+    /// finding them takes a range query, not a pass over the tree.
     fn remove_under(&mut self, dir: &str) {
         let prefix = if dir == "/" { "/".to_string() } else { format!("{dir}/") };
-        let under = |p: &String| !p.starts_with(&prefix);
-        self.files.retain(|p, _| under(p));
-        self.symlinks.retain(|p, _| under(p));
-        self.dirs.retain(under);
+        let under = |keys: &mut dyn Iterator<Item = &String>| -> Vec<String> {
+            keys.take_while(|p| p.starts_with(&prefix)).cloned().collect()
+        };
+        let from = (Bound::Included(prefix.as_str()), Bound::Unbounded);
+        for p in under(&mut self.files.range::<str, _>(from).map(|(p, _)| p)) {
+            self.files.remove(&p);
+        }
+        for p in under(&mut self.symlinks.range::<str, _>(from).map(|(p, _)| p)) {
+            self.symlinks.remove(&p);
+        }
+        for p in under(&mut self.dirs.range::<str, _>(from)) {
+            self.dirs.remove(&p);
+        }
     }
 
     /// Drop everything at or below each of `excludes`.
@@ -457,14 +468,15 @@ mod tests {
 
     #[test]
     fn layers_hide_and_replace() {
-        let mut lower = tree(&[("/link", "/a")], &["/a", "/gone", "/dir/x", "/opaque/old", "/became-dir"]);
+        let mut lower =
+            tree(&[("/link", "/a")], &["/a", "/gone", "/dir/x", "/dir/y/z", "/dirx", "/opaque/old", "/became-dir"]);
         let mut upper = tree(&[], &["/opaque/new", "/became-dir/inner", "/link"]);
         upper.whiteouts = vec!["/gone".into(), "/dir".into()];
         upper.opaque = vec!["/opaque".into()];
         upper.dirs.insert("/became-dir".into());
         lower.apply_layer(upper);
         let files: Vec<&str> = lower.files.keys().map(String::as_str).collect();
-        assert_eq!(files, ["/a", "/became-dir/inner", "/link", "/opaque/new"]);
+        assert_eq!(files, ["/a", "/became-dir/inner", "/dirx", "/link", "/opaque/new"]);
         assert!(lower.symlinks.is_empty());
     }
 

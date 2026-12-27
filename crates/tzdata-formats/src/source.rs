@@ -93,24 +93,25 @@ pub fn split_zone_path(components: &[String]) -> (String, String) {
     (components[..i].join("/"), components[i..].join("/"))
 }
 
-/// A file's TZif bytes, or why it could not be read.
-pub type Contents = Result<Vec<u8>, EntryError>;
+/// A file's TZif bytes, owned or lent, or why it could not be read.
+pub type Contents<B = Vec<u8>> = Result<B, EntryError>;
 
 /// A file's path components and contents.
-pub type ArchiveEntry = (Vec<String>, Contents);
+pub type ArchiveEntry<B = Vec<u8>> = (Vec<String>, Contents<B>);
 
-/// TZif entries that share a zoneinfo root.
+/// TZif entries that share a zoneinfo root, their contents owned (`Vec<u8>`) or lent
+/// (`&[u8]`).
 #[derive(Debug, Default)]
-pub struct Group {
+pub struct Group<B = Vec<u8>> {
     /// The root's path components joined with `/`; empty for an archive's top level.
     pub root: String,
     /// Zone name and contents.
-    pub entries: Vec<(String, Contents)>,
+    pub entries: Vec<(String, Contents<B>)>,
 }
 
 /// Group entries, given by path components, by zoneinfo root.
-pub fn group_entries(entries: impl IntoIterator<Item = ArchiveEntry>) -> Vec<Group> {
-    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+pub fn group_entries<B>(entries: impl IntoIterator<Item = ArchiveEntry<B>>) -> Vec<Group<B>> {
+    let mut groups: BTreeMap<String, Group<B>> = BTreeMap::new();
     for (components, bytes) in entries {
         let (root, name) = split_zone_path(&components);
         let g = groups.entry(root.clone()).or_insert_with(|| Group { root, entries: Vec::new() });
@@ -207,8 +208,8 @@ pub struct Problem {
 /// Parse the entries of a zoneinfo tree, by zone name, and expand them into an instance:
 /// [`DEFAULTS`] as defaults, the rest as zones. Entries that can't be read are returned
 /// as problems.
-pub fn tzdb_from_entries(
-    entries: impl IntoIterator<Item = (String, Contents)>,
+pub fn tzdb_from_entries<B: AsRef<[u8]>>(
+    entries: impl IntoIterator<Item = (String, Contents<B>)>,
     window: Window,
 ) -> (TzdbInstance, Vec<Problem>) {
     let mut tzdb = TzdbInstance::new(window);
@@ -219,7 +220,7 @@ pub fn tzdb_from_entries(
             problems.push(Problem { name, error: EntryError::NotAZone(why) });
             continue;
         }
-        match contents.and_then(|bytes| Ok(tzif::parse_raw(&bytes)?)) {
+        match contents.and_then(|bytes| Ok(tzif::parse_raw(bytes.as_ref())?)) {
             Ok(raw) if DEFAULTS.contains(&name.as_str()) => tzdb.insert_default(name, &raw),
             Ok(raw) => tzdb.insert(name, &raw),
             Err(error) => problems.push(Problem { name, error }),

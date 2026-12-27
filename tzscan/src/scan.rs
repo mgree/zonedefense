@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
-use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Group, Problem, Release, ReleaseSource};
+use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Contents, Group, Problem, Release, ReleaseSource};
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::icu;
@@ -68,12 +68,13 @@ pub struct Scan {
 
 pub fn scan(tree: &Tree, window: Window) -> Scan {
     let mut out = Scan::default();
-    let mut tzif: Vec<ArchiveEntry> = Vec::new();
+    // Contents lent by the tree, not copied.
+    let mut tzif: Vec<ArchiveEntry<&[u8]>> = Vec::new();
     let components = |path: &str| -> Vec<String> { path.split('/').skip(1).map(str::to_string).collect() };
     for (path, file) in &tree.files {
         let name = tree::file_name(path);
         match &**file {
-            File::Tzif(bytes) => tzif.push((components(path), Ok(bytes.clone()))),
+            File::Tzif(bytes) => tzif.push((components(path), Ok(bytes))),
             File::Text(text) if name == "postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
             File::Text(_) | File::NotTzif => {}
             File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone())),
@@ -97,7 +98,8 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                     ArchiveKind::Zip => CopyKind::Zip,
                     ArchiveKind::Tar => CopyKind::Tar,
                 };
-                for group in source::group_entries(entries.iter().cloned()) {
+                let lent = entries.iter().map(|(path, contents)| (path.clone(), lend(contents)));
+                for group in source::group_entries(lent) {
                     let location = if group.root.is_empty() { path.clone() } else { format!("{path}!/{}", group.root) };
                     let Some(mut copy) = tree_copy(group, copy_kind, window) else { continue };
                     copy.location = location;
@@ -122,7 +124,7 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
             && let Some(file) = tree.files.get(&target)
             && let File::Tzif(bytes) = &**file
         {
-            tzif.push((components, Ok(bytes.clone())));
+            tzif.push((components, Ok(bytes)));
         }
     }
 
@@ -139,7 +141,12 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
 
 /// A copy for a group of TZif files, unless it holds no zones and nothing went wrong: a
 /// lone `/etc/localtime`, say, is a default, not a copy.
-fn tree_copy(group: Group, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
+/// An archive entry's contents, lent; errors are shared, so cloning them is cheap.
+fn lend(contents: &Contents) -> Contents<&[u8]> {
+    contents.as_ref().map(Vec::as_slice).map_err(Clone::clone)
+}
+
+fn tree_copy(group: Group<&[u8]>, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
     let (tzdb, problems) = source::tzdb_from_entries(group.entries, window);
     let zone_count = tzdb.zones().len();
     if zone_count == 0 && problems.is_empty() {
