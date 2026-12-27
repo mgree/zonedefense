@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -58,11 +59,24 @@ fn make_rootfs(root: &Path) {
 }
 
 fn tzscan(args: &[&str]) -> (i32, Value) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tzscan"))
+    tzscan_with_input(args, &[])
+}
+
+/// Run tzscan with `input` on standard input.
+fn tzscan_with_input(args: &[&str], input: &[u8]) -> (i32, Value) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tzscan"))
         .args(["--now", "2026-12-21", "--format", "json"])
         .args(args)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
         .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let report = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     (out.status.code().unwrap(), report)
@@ -143,7 +157,62 @@ fn scans_rootfs_tar() {
     b.follow_symlinks(false);
     b.append_dir_all(".", &root).unwrap();
     b.finish().unwrap();
-    let (code, r) = tzscan(&["--rootfs-tar", tar_path.to_str().unwrap()]);
+    let (code, r) = tzscan(&["--tar", tar_path.to_str().unwrap()]);
+    check(code, &r);
+}
+
+/// A tar of the directory `root`, symlinks kept.
+fn tar_of(root: &Path) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    b.follow_symlinks(false);
+    b.append_dir_all(".", root).unwrap();
+    b.into_inner().unwrap()
+}
+
+#[test]
+fn scans_gzipped_tar_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    make_rootfs(dir.path());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&tar_of(dir.path())).unwrap();
+    let (code, r) = tzscan_with_input(&["--tar", "-"], &gz.finish().unwrap());
+    check(code, &r);
+    assert_eq!(r["scanned"], "tar from standard input");
+}
+
+/// A docker save archive of two layers: the root filesystem plus a stray old copy, then a
+/// layer that deletes the stray copy. Only the merged filesystem gives `check`'s findings.
+#[test]
+fn scans_image_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("lower");
+    make_rootfs(&root);
+    let stray = root.join("srv/old/zoneinfo/Europe");
+    fs::create_dir_all(&stray).unwrap();
+    fs::copy(testdata("pytz-2023c/Europe/Kiev"), stray.join("Kiev")).unwrap();
+    let lower = tar_of(&root);
+
+    let mut upper = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(0);
+    upper.append_data(&mut h, "srv/.wh.old", &[][..]).unwrap();
+    let upper = upper.into_inner().unwrap();
+
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let manifest = format!(r#"[{{"Config":"c.json","Layers":["blobs/sha256/{a}","blobs/sha256/{b}"]}}]"#);
+    let mut image = tar::Builder::new(Vec::new());
+    for (path, data) in [
+        (format!("blobs/sha256/{a}"), &lower[..]),
+        (format!("blobs/sha256/{b}"), &upper[..]),
+        ("manifest.json".to_string(), manifest.as_bytes()),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        image.append_data(&mut h, path, data).unwrap();
+    }
+    let image_path = dir.path().join("image.tar");
+    fs::write(&image_path, image.into_inner().unwrap()).unwrap();
+    let (code, r) = tzscan(&["--tar", image_path.to_str().unwrap()]);
     check(code, &r);
 }
 

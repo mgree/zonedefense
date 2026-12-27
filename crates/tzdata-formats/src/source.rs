@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use itertools::Itertools as _;
 use serde::Serialize;
@@ -170,17 +171,30 @@ pub fn releases_disagree(releases: &[Release]) -> bool {
     known.next().is_some_and(|first| known.any(|r| r.label != first.label))
 }
 
-/// Why an entry was not read as a zone or default.
-#[derive(Debug, Error)]
+/// Why an entry was not read as a zone or default. Cloneable, so that a scanner can keep
+/// an archive's entries and still make a copy's instance from them.
+#[derive(Clone, Debug, Error)]
 pub enum EntryError {
     #[error(transparent)]
     Tzif(#[from] TzifError),
     #[error("skipped: {0}")]
     NotAZone(&'static str),
     #[error("unreadable: {0}")]
-    Io(#[from] io::Error),
+    Io(#[source] Arc<io::Error>),
     #[error("unreadable: {0}")]
-    Zip(#[from] zip::result::ZipError),
+    Zip(#[source] Arc<zip::result::ZipError>),
+}
+
+impl From<io::Error> for EntryError {
+    fn from(e: io::Error) -> Self {
+        EntryError::Io(Arc::new(e))
+    }
+}
+
+impl From<zip::result::ZipError> for EntryError {
+    fn from(e: zip::result::ZipError) -> Self {
+        EntryError::Zip(Arc::new(e))
+    }
 }
 
 /// An entry that could not be read as a zone or default.
@@ -270,9 +284,10 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
-/// returned with their errors.
-pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
-    let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes))?;
+/// returned with their errors. Only the start of each entry is read unless it is TZif, so
+/// a large archive of other files costs little more than its directory.
+pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
+    let mut zip = zip::ZipArchive::new(archive)?;
     let mut out = Vec::new();
     for i in 0..zip.len() {
         let name = match zip.name_for_index(i) {
@@ -284,12 +299,16 @@ pub fn zip_entries(bytes: &[u8]) -> Result<Vec<ArchiveEntry>, zip::result::ZipEr
             if !f.is_file() {
                 return Ok(false);
             }
+            (&mut f).take(4).read_to_end(&mut data)?;
+            if !tzif::is_tzif(&data) {
+                return Ok(false);
+            }
             f.read_to_end(&mut data)?;
             Ok(true)
         });
         match read {
-            Ok(true) if tzif::is_tzif(&data) => out.push((split_archive_path(&name), Ok(data))),
-            Ok(_) => {}
+            Ok(true) => out.push((split_archive_path(&name), Ok(data))),
+            Ok(false) => {}
             Err(e) => out.push((split_archive_path(&name), Err(e.into()))),
         }
     }
@@ -502,7 +521,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
     }
     let (kind, entries) = if is_zip(&bytes) {
-        (ArchiveKind::Zip, zip_entries(&bytes).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
+        (ArchiveKind::Zip, zip_entries(io::Cursor::new(&bytes)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
     } else if is_tar(&bytes) {
         (ArchiveKind::Tar, tar_entries(&bytes).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
     } else {
@@ -545,18 +564,24 @@ fn assignment(text: &str, name: &str) -> Option<String> {
 /// More than one label means the sources can be checked against each other; see
 /// [`releases_disagree`].
 pub fn detect_dir_releases(dir: &Path) -> Vec<Release> {
-    let read = |p: PathBuf| fs::read_to_string(p).ok();
+    releases_from(|rel| fs::read_to_string(dir.join(rel)).ok())
+}
+
+/// [`detect_dir_releases`] for a tree that isn't on disk: `read` gives the text of a file
+/// by its path relative to the zoneinfo directory, such as `+VERSION` or
+/// `../__init__.py`.
+pub fn releases_from(read: impl Fn(&str) -> Option<String>) -> Vec<Release> {
     let mut found = Vec::new();
-    if let Some(v) = read(dir.join("+VERSION")).map(|v| v.trim().to_string())
+    if let Some(v) = read("+VERSION").map(|v| v.trim().to_string())
         && !v.is_empty()
     {
         found.push(Release::new(v, ReleaseSource::VersionFile));
     }
-    if let Some(v) = read(dir.join("tzdata.zi")).and_then(|t| version_from_tzdata_zi(&t)) {
+    if let Some(v) = read("tzdata.zi").and_then(|t| version_from_tzdata_zi(&t)) {
         found.push(Release::new(v, ReleaseSource::TzdataZi));
     }
-    if let Some(init) = dir.parent().and_then(|p| read(p.join("__init__.py"))) {
-        for name in ["IANA_VERSION", "OLSON_VERSION"] {
+    if let Some(init) = read("../__init__.py") {
+        for name in PYTHON_VERSION_NAMES {
             if let Some(v) = assignment(&init, name) {
                 found.push(Release::new(v, ReleaseSource::PythonInit(name)));
             }
@@ -566,13 +591,18 @@ pub fn detect_dir_releases(dir: &Path) -> Vec<Release> {
     found
 }
 
+/// The variables Python's `tzdata` and `pytz` packages record their release in.
+pub const PYTHON_VERSION_NAMES: [&str; 2] = ["IANA_VERSION", "OLSON_VERSION"];
+
 /// Go ships `lib/time/zoneinfo.zip` next to `update.bash`, which records `DATA=2024a`.
 pub fn detect_zip_releases(zip: &Path) -> Vec<Release> {
     let text = zip.parent().and_then(|d| fs::read_to_string(d.join("update.bash")).ok());
-    text.and_then(|t| assignment(&t, "DATA"))
-        .map(|v| Release::new(v, ReleaseSource::GoUpdateBash))
-        .into_iter()
-        .collect()
+    text.and_then(|t| go_release(&t)).into_iter().collect()
+}
+
+/// The release in the text of Go's `update.bash`.
+pub fn go_release(update_bash: &str) -> Option<Release> {
+    assignment(update_bash, "DATA").map(|v| Release::new(v, ReleaseSource::GoUpdateBash))
 }
 
 #[cfg(test)]
@@ -712,7 +742,7 @@ mod tests {
         // Corrupt the second entry's data, so its checksum fails.
         let second = bytes.windows(4).enumerate().filter(|(_, w)| w == b"TZif").nth(2).unwrap().0;
         bytes[second + 30] ^= 1;
-        let entries = zip_entries(&bytes).unwrap();
+        let entries = zip_entries(io::Cursor::new(&bytes)).unwrap();
         assert!(entries[0].1.is_ok());
         assert_eq!(entries[1].0, ["Etc", "UTC"]);
         assert!(matches!(entries[1].1, Err(EntryError::Zip(_))), "{:?}", entries[1].1);

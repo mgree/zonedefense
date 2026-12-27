@@ -6,7 +6,7 @@ use thiserror::Error;
 use tzdata_model::posix::ParseError;
 use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum TzifError {
     #[error("not a TZif file")]
     BadMagic,

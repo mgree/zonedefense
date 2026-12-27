@@ -2,15 +2,18 @@
 //! where copies disagree, zones in use first.
 
 mod icu;
-mod image;
 mod inuse;
 mod scan;
+mod stream;
+mod tree;
+mod walk;
 
 use std::fmt::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{ArgGroup, Parser};
+use itertools::Itertools as _;
 use serde::Serialize;
 use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs, Format};
@@ -21,11 +24,14 @@ use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
 use crate::inuse::InUse;
 use crate::scan::{CopyKind, Scan};
+use crate::stream::{StreamError, Tool};
+use crate::walk::SkippedMount;
 
 /// Find every copy of time zone data on a system and report where copies disagree.
 ///
-/// Scans a directory tree (by default the running system's root), a root filesystem tar,
-/// or a container image. Each copy is fingerprinted by content, and each copy whose
+/// Scans a directory tree (by default the running system's root), a tar, or a container
+/// image from a registry, the Docker daemon or podman. Tars and images are streamed, not
+/// unpacked to disk. Each copy is fingerprinted by content, and each copy whose
 /// content differs from the reference is compared zone by zone. Zones the system uses
 /// (from /etc/localtime, /etc/timezone, TZ, postgresql.conf and --zone) are reported in
 /// detail; other zones are counted unless --all-zones is given.
@@ -36,17 +42,24 @@ use crate::scan::{CopyKind, Scan};
 ///
 /// Exit status: 0 if no reported difference reaches --fail-on, 1 if one does, 2 on error.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, group(ArgGroup::new("source").args(["root", "tar", "registry", "docker", "podman"])))]
 struct Cli {
-    /// Directory to scan as a filesystem root.
-    #[arg(conflicts_with_all = ["image", "rootfs_tar"])]
+    /// Directory to scan as a filesystem root (default /).
     root: Option<PathBuf>,
-    /// Container image to pull and scan (uses crane, or skopeo and umoci).
-    #[arg(long, value_name = "REF", conflicts_with = "rootfs_tar")]
-    image: Option<String>,
-    /// Flat root filesystem tar to scan, such as `crane export` output.
+    /// Tar to scan, or - for standard input: a root filesystem (such as `crane export`
+    /// output) or an image archive of layers (`docker save`, `podman save`), gzipped or
+    /// not.
     #[arg(long, value_name = "FILE")]
-    rootfs_tar: Option<PathBuf>,
+    tar: Option<PathBuf>,
+    /// Image in a registry to scan, streamed with `crane export`.
+    #[arg(long, value_name = "REF")]
+    registry: Option<String>,
+    /// Image in the local Docker daemon to scan, streamed with `docker save`.
+    #[arg(long, value_name = "REF")]
+    docker: Option<String>,
+    /// Image in local podman storage to scan, streamed with `podman save`.
+    #[arg(long, value_name = "REF")]
+    podman: Option<String>,
     /// Copy of time zone data to compare every copy against, on the host running tzscan.
     #[arg(long, value_name = "PATH")]
     reference: Option<PathBuf>,
@@ -59,6 +72,14 @@ struct Cli {
     /// Skip this path (as seen inside the root); repeatable.
     #[arg(long, value_name = "PATH")]
     exclude: Vec<PathBuf>,
+    /// Walk mounts of this filesystem type, which a directory scan skips by default
+    /// (tmpfs, network filesystems, and the kernel's proc, sysfs and the like);
+    /// repeatable.
+    #[arg(long, value_name = "TYPE")]
+    include_fs: Vec<String>,
+    /// Threads reading a directory scan [default: twice the cores, from 4 to 32].
+    #[arg(long, value_name = "N")]
+    jobs: Option<usize>,
     /// Fail if a partial copy lacks a zone in use.
     #[arg(long)]
     strict_partial: bool,
@@ -68,23 +89,24 @@ struct Cli {
 
 /// What was scanned.
 enum Scanned {
-    Image(String),
-    RootfsTar(PathBuf),
     Dir(PathBuf),
+    Tar(PathBuf),
+    Image(Tool, String),
 }
 
 impl fmt::Display for Scanned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Scanned::Image(image) => write!(f, "image {image}"),
-            Scanned::RootfsTar(tar) => {
-                let tar = tar.display();
-                write!(f, "root filesystem tar {tar}")
-            }
             Scanned::Dir(dir) => {
                 let dir = dir.display();
                 write!(f, "{dir}")
             }
+            Scanned::Tar(tar) if tar == Path::new("-") => f.write_str("tar from standard input"),
+            Scanned::Tar(tar) => {
+                let tar = tar.display();
+                write!(f, "tar {tar}")
+            }
+            Scanned::Image(tool, image) => write!(f, "image {image} ({tool})"),
         }
     }
 }
@@ -153,7 +175,9 @@ struct Report<'a> {
     #[serde(serialize_with = "display")]
     scanned: Scanned,
     files_seen: u64,
-    unreadable: u64,
+    unreadable: usize,
+    /// Mounts below the root that a directory scan didn't walk.
+    skipped_mounts: &'a [SkippedMount],
     window_start: UtcDate,
     window_end: UtcDate,
     now: Timestamp,
@@ -175,12 +199,10 @@ enum Error {
         #[source]
         source: std::io::Error,
     },
-    #[error("cannot create a temporary directory: {0}")]
-    TempDir(#[source] std::io::Error),
     #[error("cannot load the reference: {0}")]
     Reference(#[source] LoadError),
     #[error(transparent)]
-    Image(#[from] image::ImageError),
+    Stream(#[from] StreamError),
     #[error("cannot write the JSON report: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -200,29 +222,39 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let opts = cli.args.options()?;
     let now = opts.now;
 
-    // `_tmp` keeps an extraction directory alive until the scan is done.
-    let (root, scanned, live, _tmp) = if let Some(image) = &cli.image {
-        let tmp = tempfile::tempdir().map_err(Error::TempDir)?;
-        let rootfs = tmp.path().join("rootfs");
-        std::fs::create_dir(&rootfs).map_err(Error::TempDir)?;
-        image::export_image(image, &rootfs)?;
-        (rootfs, Scanned::Image(image.clone()), false, Some(tmp))
-    } else if let Some(tar) = &cli.rootfs_tar {
-        let tmp = tempfile::tempdir().map_err(Error::TempDir)?;
-        image::extract_rootfs_file(tar, tmp.path())?;
-        (tmp.path().to_path_buf(), Scanned::RootfsTar(tar.clone()), false, Some(tmp))
+    // Excluded paths as the tree sees them: absolute within the root.
+    let excludes: Vec<String> = cli.exclude.iter().map(|x| tree::normalize(&x.to_string_lossy())).collect();
+    let mut notes = Vec::new();
+    let mut skipped_mounts = Vec::new();
+    let image =
+        |tool, reference: &String| (stream::from_tool(tool, reference), Scanned::Image(tool, reference.clone()));
+    let (tree, scanned, live) = if let Some(tar) = &cli.tar {
+        (stream::from_path(tar)?, Scanned::Tar(tar.clone()), false)
+    } else if let Some(reference) = &cli.registry {
+        let (tree, scanned) = image(Tool::CraneExport, reference);
+        (tree?, scanned, false)
+    } else if let Some(reference) = &cli.docker {
+        let (tree, scanned) = image(Tool::DockerSave, reference);
+        (tree?, scanned, false)
+    } else if let Some(reference) = &cli.podman {
+        let (tree, scanned) = image(Tool::PodmanSave, reference);
+        (tree?, scanned, false)
     } else {
         let root = cli.root.clone().unwrap_or_else(|| PathBuf::from("/"));
         let root = root.canonicalize().map_err(|source| Error::Root { path: root.clone(), source })?;
+        let mut skip: Vec<PathBuf> = excludes.iter().map(|x| root.join(x.trim_start_matches('/'))).collect();
+        match walk::skipped_mounts(&root, &cli.include_fs) {
+            Ok(mounts) => skipped_mounts = mounts,
+            Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
+        }
+        skip.extend(skipped_mounts.iter().map(|m| m.path.clone()));
+        let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
-        (root.clone(), Scanned::Dir(root), live, None)
+        (tree, Scanned::Dir(root), live)
     };
-
-    let mut excludes: Vec<PathBuf> = cli.exclude.iter().map(|x| root.join(x.strip_prefix("/").unwrap_or(x))).collect();
-    if live {
-        excludes.extend(scan::LIVE_EXCLUDES.iter().map(PathBuf::from));
-    }
-    let scan = scan::scan(&root, &excludes, window);
+    let mut tree = tree;
+    tree.exclude(&excludes);
+    let scan = scan::scan(&tree, window);
 
     let external_reference = match &cli.reference {
         Some(p) => Some(load_path(p, window).map_err(Error::Reference)?),
@@ -244,7 +276,8 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         _ => None,
     };
 
-    let (in_use, notes) = inuse::detect(&root, live, reference, &scan.configured, &cli.zones);
+    let (in_use, in_use_notes) = inuse::detect(&tree, live, reference, &scan.configured, &cli.zones);
+    notes.extend(in_use_notes);
     let in_use_names: Vec<String> = in_use.iter().map(|u| u.zone.clone()).collect();
     let reference_fp = reference.map(|r| r.fingerprint());
 
@@ -327,8 +360,9 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 
     let report = Report {
         scanned,
-        files_seen: scan.files_seen,
-        unreadable: scan.unreadable,
+        files_seen: tree.files_seen,
+        unreadable: tree.unreadable.len(),
+        skipped_mounts: &skipped_mounts,
         window_start: window.start.date(),
         window_end: window.end.date(),
         now,
@@ -368,6 +402,13 @@ fn pick_reference(scan: &Scan) -> Option<usize> {
 fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstance>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable);
+    if !r.skipped_mounts.is_empty() {
+        let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type }, f| {
+            let path = path.display();
+            f(&format_args!("{path} ({fs_type})"))
+        });
+        let _ = writeln!(out, "skipped mounts: {mounts} (see --include-fs)");
+    }
     let _ = writeln!(out, "window {} to {}, now {}", r.window_start, r.window_end, r.now);
     match (&r.reference, r.reference_version) {
         (Some(name), Some(v)) => {

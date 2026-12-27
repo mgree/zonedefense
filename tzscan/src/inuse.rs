@@ -1,14 +1,13 @@
 //! Which zones the scanned system uses.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 use serde::Serialize;
 use tzdata_formats::tzif;
 use tzdata_model::{PosixTz, TzdbInstance};
 
 use crate::scan::ConfiguredZone;
+use crate::tree::{File, Tree};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InUse {
@@ -28,7 +27,7 @@ pub fn zone_from_path(p: &str) -> Option<String> {
 /// `TZ` (for a live system), application configuration, and the command line. Returns
 /// the zones and notes about settings that name no zone.
 pub fn detect(
-    root: &Path,
+    tree: &Tree,
     live: bool,
     reference: Option<&TzdbInstance>,
     configured: &[ConfiguredZone],
@@ -37,36 +36,32 @@ pub fn detect(
     let mut found: Vec<(String, String)> = Vec::new();
     let mut notes = Vec::new();
 
-    let localtime = root.join("etc/localtime");
-    if let Ok(meta) = fs::symlink_metadata(&localtime) {
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(&localtime) {
-                let t = target.to_string_lossy();
-                match zone_from_path(&t) {
-                    Some(z) => found.push((z, format!("/etc/localtime -> {t}"))),
-                    None => notes.push(format!("/etc/localtime links to {t}, which names no zone")),
+    if let Some(t) = tree.symlinks.get("/etc/localtime") {
+        match zone_from_path(t) {
+            Some(z) => found.push((z, format!("/etc/localtime -> {t}"))),
+            None => notes.push(format!("/etc/localtime links to {t}, which names no zone")),
+        }
+    } else if let Some(file) = tree.files.get("/etc/localtime")
+        && let File::Bytes(bytes) = &**file
+    {
+        match (reference, tzif::parse_raw(bytes)) {
+            (Some(r), Ok(raw)) => {
+                let hash = raw.expand(r.window()).content_hash();
+                match r.zones_matching(hash).first() {
+                    Some(z) => found.push((z.to_string(), "/etc/localtime (content match)".into())),
+                    None => notes.push("/etc/localtime matches no zone in the reference copy".into()),
                 }
             }
-        } else if let Ok(bytes) = fs::read(&localtime) {
-            match (reference, tzif::parse_raw(&bytes)) {
-                (Some(r), Ok(raw)) => {
-                    let hash = raw.expand(r.window()).content_hash();
-                    match r.zones_matching(hash).first() {
-                        Some(z) => found.push((z.to_string(), "/etc/localtime (content match)".into())),
-                        None => notes.push("/etc/localtime matches no zone in the reference copy".into()),
-                    }
-                }
-                (None, Ok(_)) => notes.push("/etc/localtime is a copy; no reference to identify it".into()),
-                (_, Err(e)) => notes.push(format!("/etc/localtime: {e}")),
-            }
+            (None, Ok(_)) => notes.push("/etc/localtime is a copy; no reference to identify it".into()),
+            (_, Err(e)) => notes.push(format!("/etc/localtime: {e}")),
         }
     }
-    if let Ok(text) = fs::read_to_string(root.join("etc/timezone"))
+    if let Some(text) = tree.text("/etc/timezone")
         && let Some(z) = text.lines().next().map(str::trim).filter(|z| !z.is_empty())
     {
         found.push((z.to_string(), "/etc/timezone".into()));
     }
-    if let Ok(text) = fs::read_to_string(root.join("etc/sysconfig/clock")) {
+    if let Some(text) = tree.text("/etc/sysconfig/clock") {
         for line in text.lines() {
             if let Some(v) = line.trim().strip_prefix("ZONE=") {
                 found.push((v.trim_matches('"').to_string(), "/etc/sysconfig/clock ZONE".into()));
