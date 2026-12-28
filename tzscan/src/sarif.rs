@@ -33,7 +33,7 @@ use crate::inuse::InUse;
 use crate::walk::SkippedMount;
 use crate::{Cli, CopyReport, Coverage, ProblemReport, ReleaseReport, Report, Scanned};
 
-const SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+const SCHEMA: &str = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 const SCANROOT: &str = "SCANROOT";
 
 #[derive(Serialize)]

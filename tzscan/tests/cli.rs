@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -80,6 +82,7 @@ fn tzscan_with_input(args: &[&str], input: &[u8]) -> (i32, Value) {
     writer.join().unwrap().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let report = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    common::check_sarif(&report);
     (out.status.code().unwrap(), report)
 }
 
@@ -333,4 +336,22 @@ fn rejects_an_empty_stream() {
     let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--tar", "-"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(String::from_utf8(out.stderr).unwrap(), "tzscan: the stream holds no tar entries\n");
+}
+
+/// The schema check rejects what isn't SARIF, so the reports it passes are.
+#[test]
+fn schema_check_rejects_invalid_sarif() {
+    let dir = tempfile::tempdir().unwrap();
+    make_rootfs(dir.path());
+    let (_, report) = tzscan(&[dir.path().to_str().unwrap()]);
+    for (pointer, bad) in [
+        ("/version", serde_json::json!("2.0.0")),
+        ("/runs/0/results/0/level", serde_json::json!("fatal")),
+        ("/runs/0/artifacts/0/location/uri", serde_json::json!(7)),
+    ] {
+        let mut broken = report.clone();
+        *broken.pointer_mut(pointer).unwrap() = bad;
+        let checked = std::panic::catch_unwind(|| common::check_sarif(&broken));
+        assert!(checked.is_err(), "{pointer} accepted");
+    }
 }

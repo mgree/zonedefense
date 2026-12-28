@@ -34,6 +34,8 @@ jiff = "1.1"
 itertools = "0.16"
 rustix = { version = "1", features = ["fs", "process"] }
 loom = "0.7"
+# Only the validator: no fetching schemas over the network.
+jsonschema = { version = "0.68", default-features = false }
 
 # Small binaries, to ship and copy into containers. Dev and test builds still unwind.
 [profile.release]

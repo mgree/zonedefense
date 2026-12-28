@@ -2,6 +2,8 @@
 //! or `podman`, so they are ignored by default; run them with `cargo test -p tzscan
 //! --test live -- --ignored`. A missing tool fails the test rather than skipping it.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
@@ -64,7 +66,9 @@ fn tzscan(args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--format", "sarif"]).args(args).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(matches!(out.status.code(), Some(0 | 1)), "tzscan {args:?} failed: {stderr}");
-    serde_json::from_slice(&out.stdout).unwrap()
+    let report = serde_json::from_slice(&out.stdout).unwrap();
+    common::check_sarif(&report);
+    report
 }
 
 /// Every copy found: location to kind, content and release label.
