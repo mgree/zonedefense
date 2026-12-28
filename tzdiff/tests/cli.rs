@@ -20,30 +20,65 @@ fn tzdiff_error(args: &[&str]) -> (i32, String) {
     (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
 }
 
-fn severity_of(report: &Value, zone: &str) -> String {
-    report["result"]["diffs"]
-        .as_array()
-        .unwrap()
+#[path = "../../tzscan/tests/common/mod.rs"]
+mod common;
+
+/// The exit status and the SARIF log, checked against the schema.
+fn tzdiff_sarif(args: &[&str]) -> (i32, Value) {
+    let (code, out) = tzdiff(&[&["--format", "sarif"], args].concat());
+    let report: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    common::check_sarif(&report);
+    (code, report)
+}
+
+fn run(report: &Value) -> &Value {
+    &report["runs"][0]
+}
+
+/// The properties of the reference's artifact (0) or the copy's (1).
+fn source(report: &Value, index: usize) -> &Value {
+    &run(report)["artifacts"][index]["properties"]
+}
+
+fn results(report: &Value) -> &[Value] {
+    run(report)["results"].as_array().unwrap()
+}
+
+/// The result about `zone` (a zone or a default) under a difference rule.
+fn difference<'a>(report: &'a Value, zone: &str) -> &'a Value {
+    results(report)
         .iter()
-        .find(|d| d["name"] == zone)
-        .unwrap_or_else(|| panic!("{zone} not in diffs"))["severity"]
-        .as_str()
-        .unwrap()
-        .to_string()
+        .find(|r| {
+            r["ruleId"].as_str().unwrap().starts_with("difference-")
+                && r["locations"][0]["logicalLocations"][0]["name"] == zone
+        })
+        .unwrap_or_else(|| panic!("no difference in {zone}"))
+}
+
+fn severity_of(report: &Value, zone: &str) -> String {
+    let result = difference(report, zone);
+    // Every difference is located at the copy.
+    assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["index"], 1);
+    result["ruleId"].as_str().unwrap().strip_prefix("difference-").unwrap().to_string()
 }
 
 #[test]
 fn pytz_2023c_vs_debian_2026f() {
-    let (left, right) = (testdata("pytz-2023c"), testdata("debian-2026f"));
-    let (code, out) =
-        tzdiff(&["--now", "2026-12-21", "--format", "json", left.to_str().unwrap(), right.to_str().unwrap()]);
+    let (reference, copy) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    let (code, report) = tzdiff_sarif(&["--now", "2026-12-21", reference.to_str().unwrap(), copy.to_str().unwrap()]);
     assert_eq!(code, 1);
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["right"]["releases"][0]["label"], "2026f");
+    assert_eq!(source(&report, 0)["side"], "reference");
+    assert_eq!(source(&report, 1)["side"], "copy");
+    assert_eq!(source(&report, 1)["releases"][0]["label"], "2026f");
     assert_eq!(severity_of(&report, "America/Winnipeg"), "current");
+    assert_eq!(difference(&report, "America/Winnipeg")["level"], "error");
     assert_eq!(severity_of(&report, "Europe/Kiev"), "alias");
+    let kiev = &difference(&report, "Europe/Kiev")["properties"]["difference"]["presence"];
+    assert_eq!(kiev["side"], "reference", "{kiev}");
+    assert_eq!(kiev["counterpart"], "Europe/Kyiv", "{kiev}");
     assert_eq!(severity_of(&report, "America/Nuuk"), "metadata");
-    assert_eq!(report["result"]["identical"], 7);
+    assert_eq!(difference(&report, "America/Nuuk")["level"], "note");
+    assert_eq!(run(&report)["properties"]["identical"], 7);
 }
 
 #[test]
@@ -90,8 +125,8 @@ fn identical_and_errors() {
     assert!(out.contains("9 zones in both, 9 identical; no differences"), "{out}");
     let d = d.to_str().unwrap();
     for (args, message) in [
-        (vec!["/nonexistent", d], "tzdiff: cannot load the left copy: "),
-        (vec![d, "/nonexistent"], "tzdiff: cannot load the right copy: "),
+        (vec!["/nonexistent", d], "tzdiff: cannot load the reference: "),
+        (vec![d, "/nonexistent"], "tzdiff: cannot load the copy: "),
         (vec!["--from-year", "2000", "--to-year", "2000", d, d], "--from-year 2000 must be before --to-year 2000"),
         (vec!["--now", "yesterday", d, d], "cannot parse --now \"yesterday\""),
     ] {
@@ -114,10 +149,9 @@ fn other_trees_are_named() {
     w.finish().unwrap();
     let p = path.to_str().unwrap();
     let (_, out) = tzdiff(&[p, p]);
-    assert!(out.contains("warning: left trees not compared: right/\n"), "{out}");
-    let (_, out) = tzdiff(&["--format", "json", p, p]);
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["right"]["other_trees"], serde_json::json!(["right"]));
+    assert!(out.contains("warning: the reference's trees not compared: right/\n"), "{out}");
+    let (_, report) = tzdiff_sarif(&[p, p]);
+    assert_eq!(source(&report, 1)["other_trees"], serde_json::json!(["right"]));
 }
 
 /// A tar that breaks off is compared as far as it goes, with a warning.
@@ -137,13 +171,20 @@ fn broken_tars_warn() {
     std::fs::write(&broken_path, &whole[..second as usize + 300]).unwrap();
     let (whole_p, broken_p) = (whole_path.to_str().unwrap(), broken_path.to_str().unwrap());
     let (_, out) = tzdiff(&[whole_p, broken_p]);
-    assert!(out.contains("warning: right tar archive: cannot read past America/New_York: "), "{out}");
+    assert!(out.contains("warning: the copy's tar archive: cannot read past America/New_York: "), "{out}");
     assert!(out.contains("; only the zones before that were compared\n"), "{out}");
-    assert!(out.contains("1 only in left"), "{out}");
-    let (_, out) = tzdiff(&["--format", "json", whole_p, broken_p]);
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert!(report["left"].get("broken").is_none(), "{report}");
-    assert!(report["right"]["broken"].as_str().unwrap().starts_with("cannot read past America/New_York: "));
+    assert!(out.contains("1 only in the reference"), "{out}");
+    let (_, report) = tzdiff_sarif(&[whole_p, broken_p]);
+    let notes = run(&report)["invocations"][0]["toolExecutionNotifications"].as_array().unwrap();
+    let [note] = &notes[..] else { panic!("{notes:?}") };
+    assert_eq!(note["descriptor"]["id"], "broken-archive");
+    let text = note["message"]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("the copy is a tar archive that breaks off (cannot read past America/New_York: "),
+        "{text}"
+    );
+    let uri = note["locations"][0]["physicalLocation"]["artifactLocation"]["uri"].as_str().unwrap();
+    assert!(uri.ends_with("/broken.tar"), "{uri}");
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -169,13 +210,18 @@ fn release_labels_disagree() {
     std::fs::write(mixed.join("+VERSION"), "2024a\n").unwrap();
     let (mixed, clean) = (mixed.to_str().unwrap(), testdata("debian-2026f"));
     let (_, out) = tzdiff(&[mixed, clean.to_str().unwrap()]);
-    assert!(out.contains("warning: left release labels disagree: 2024a (+VERSION), 2026f (tzdata.zi)"), "{out}");
-    assert!(!out.contains("warning: right"), "{out}");
-    let (_, out) = tzdiff(&["--format", "json", mixed, clean.to_str().unwrap()]);
-    let report: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(report["left"]["releases"][0]["label"], "2024a");
-    assert_eq!(report["left"]["releases_disagree"], true);
-    assert_eq!(report["right"]["releases_disagree"], false);
+    assert!(
+        out.contains("warning: the reference's release labels disagree: 2024a (+VERSION), 2026f (tzdata.zi)"),
+        "{out}"
+    );
+    assert!(!out.contains("warning: the copy's"), "{out}");
+    let (_, report) = tzdiff_sarif(&[mixed, clean.to_str().unwrap()]);
+    assert_eq!(source(&report, 0)["releases"][0]["label"], "2024a");
+    assert_eq!(source(&report, 0)["releases_disagree"], true);
+    assert_eq!(source(&report, 1)["releases_disagree"], false);
+    let disagree: Vec<&Value> = results(&report).iter().filter(|r| r["ruleId"] == "release-labels-disagree").collect();
+    let [disagree] = &disagree[..] else { panic!("{disagree:?}") };
+    assert_eq!(disagree["locations"][0]["physicalLocation"]["artifactLocation"]["index"], 0);
 }
 
 /// A 32-bit-only copy of a DST zone diverges from a full one in 2038.
@@ -203,9 +249,8 @@ fn limit_2038() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("limit-2038  America/New_York"), "{out}");
     assert!(out.contains("2038-03-14T07:00:00Z"), "{out}");
-    // The JSON names severities as the text does.
-    let (_, out) = tzdiff(&["--now", "2026-12-21", "--format", "json", old.to_str().unwrap(), new.to_str().unwrap()]);
-    let report: Value = serde_json::from_str(&out).unwrap();
+    // SARIF names severities as the text does.
+    let (_, report) = tzdiff_sarif(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(severity_of(&report, "America/New_York"), "limit-2038");
 }
 
@@ -221,9 +266,15 @@ fn defaults_differ() {
     let (code, out) = tzdiff(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("Defaults:\n  current     localtime\n"), "{out}");
+    let (code, report) = tzdiff_sarif(&["--now", "2026-12-21", old.to_str().unwrap(), new.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    let localtime = difference(&report, "localtime");
+    assert_eq!(localtime["locations"][0]["logicalLocations"][0]["kind"], "default");
+    assert_eq!(localtime["ruleId"], "difference-current");
+    assert_eq!(localtime["level"], "warning");
 }
 
-/// A path that isn't UTF-8 still gets a JSON report.
+/// A path that isn't UTF-8 still gets a SARIF report, its URI percent-encoded.
 #[test]
 fn non_utf8_path() {
     use std::ffi::OsStr;
@@ -233,8 +284,10 @@ fn non_utf8_path() {
     std::fs::create_dir(&odd).unwrap();
     std::fs::copy(testdata("debian-2026f/America/New_York"), odd.join("New_York")).unwrap();
     let out =
-        Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(["--format", "json"]).arg(&odd).arg(&odd).output().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(["--format", "sarif"]).arg(&odd).arg(&odd).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["left"]["path"].as_str().unwrap().ends_with("zone\u{fffd}info"), "{report:#}");
+    common::check_sarif(&report);
+    let uri = run(&report)["artifacts"][0]["location"]["uri"].as_str().unwrap();
+    assert!(uri.ends_with("/zone%FFinfo/"), "{uri}");
 }

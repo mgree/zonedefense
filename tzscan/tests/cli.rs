@@ -193,7 +193,7 @@ fn check(code: i32, r: &Value) {
     let missing = result(r, system, "difference-missing", "Europe/Kiev");
     assert_eq!(
         missing["properties"]["difference"]["presence"],
-        serde_json::json!({"kind": "neither", "alias": {"side": "left", "name": "Europe/Kyiv"}})
+        serde_json::json!({"kind": "neither", "alias": {"side": "copy", "name": "Europe/Kyiv"}})
     );
 }
 

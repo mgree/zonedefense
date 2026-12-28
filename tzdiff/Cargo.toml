@@ -1,6 +1,6 @@
 [package]
 name = "tzdiff"
-description = "Compare two copies of time zone data and classify the differences"
+description = "Compare a copy of time zone data with a reference and classify the differences"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,9 +15,10 @@ tzdata-cli.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+jsonschema.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 tar.workspace = true

@@ -151,11 +151,6 @@ impl fmt::Display for Scanned {
     }
 }
 
-/// Serialize a value as the string its `Display` gives.
-fn display<T: fmt::Display, S: serde::Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
-    s.collect_str(value)
-}
-
 /// A copy of time zone data: SARIF artifact properties.
 #[derive(Serialize)]
 struct CopyReport<'a> {
@@ -191,7 +186,7 @@ struct CopyReport<'a> {
 #[derive(Serialize)]
 struct ReleaseReport<'a> {
     label: &'a str,
-    #[serde(serialize_with = "display")]
+    #[serde(serialize_with = "tzdata_cli::sarif::display")]
     source: &'a ReleaseSource,
 }
 
@@ -273,8 +268,8 @@ enum Error {
     Reference(#[source] LoadError),
     #[error(transparent)]
     Stream(#[from] StreamError),
-    #[error("cannot write the SARIF report: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("cannot write the report: {0}")]
+    Write(#[source] std::io::Error),
 }
 
 fn main() -> ExitCode {
@@ -398,10 +393,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
                 defaults: Vec::new(),
             }
         } else {
-            compare_tzdbs(ds, r, &opts, None)
+            compare_tzdbs(r, ds, &opts, None)
         };
         if partial {
-            diff.diffs.retain(|d| !matches!(d.presence, Presence::OnlyIn { side: Side::Right, .. }));
+            diff.diffs.retain(|d| !matches!(d.presence, Presence::OnlyIn { side: Side::Reference, .. }));
         }
         let mut reported: Vec<ZoneDiff> =
             diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
@@ -411,7 +406,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
                 if reported.iter().any(|d| d.name == *zone) {
                     continue;
                 }
-                let missing = ZoneDiff::neither(zone, ds, r);
+                let missing = ZoneDiff::neither(zone, r, ds);
                 diff.diffs.push(missing.clone());
                 reported.push(missing);
             }
@@ -454,9 +449,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         findings,
     };
     match cli.format {
-        Format::Sarif => println!("{}", serde_json::to_string_pretty(&sarif::log(&report, &cli))?),
-        Format::Text => print!("{}", text(&report, &cli, &in_use_names, reference)),
+        Format::Sarif => tzdata_cli::print_json(&sarif::log(&report, &cli)),
+        Format::Text => tzdata_cli::print(text(&report, &cli, &in_use_names, reference)),
     }
+    .map_err(Error::Write)?;
     timings.done("report");
     Ok(if failed { ExitCode::from(1) } else { ExitCode::SUCCESS })
 }
@@ -613,7 +609,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             if !cli.all_zones {
                 let _ = writeln!(out, "  zones in use:");
             }
-            let sides = render::Sides { left: "this copy", right: "reference" };
+            let sides = render::Sides { reference: "reference", copy: "this copy" };
             let zones = render::ZoneDiffs {
                 diff: &shown,
                 sides,
@@ -636,7 +632,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 n => Some(format!("{n} {c}")),
             })
             .collect();
-            for (side, label) in [(Side::Left, "only in this copy"), (Side::Right, "only in reference")] {
+            for (side, label) in [(Side::Copy, "only in this copy"), (Side::Reference, "only in reference")] {
                 let n = others
                     .iter()
                     .filter(|d| matches!(d.presence, Presence::OnlyIn { side: s, .. } if s == side))

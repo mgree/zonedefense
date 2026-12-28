@@ -1261,6 +1261,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "itertools",
+ "serde",
+ "serde_json",
  "thiserror",
  "tzdata-compare",
  "tzdata-model",
@@ -1310,6 +1312,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "itertools",
+ "jsonschema",
  "serde",
  "serde_json",
  "tar",

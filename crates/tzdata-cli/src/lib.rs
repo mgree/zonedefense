@@ -1,8 +1,9 @@
-//! Command-line options shared by tzdiff and tzscan: the comparison window, the time
-//! differences are classified against, and which differences fail. Each tool has its
-//! own output formats.
+//! The command-line interface shared by tzdiff and tzscan: options for the comparison
+//! window, the time differences are classified against, and which differences fail; and
+//! reports in SARIF ([`sarif`]).
 
 use std::fmt;
+use std::io::{self, Write as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
@@ -11,6 +12,30 @@ use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, UnknownSeverity};
 use tzdata_model::civil::parse_time;
 use tzdata_model::{Timestamp, Window};
+
+pub mod sarif;
+
+/// Write a report to standard output. A reader that stops early, as `head` does, is no
+/// error: the rest of the report goes unwritten.
+pub fn print(report: impl fmt::Display) -> io::Result<()> {
+    write_out(|out| write!(out, "{report}"))
+}
+
+/// [`print`] for a report in JSON, such as a SARIF log.
+pub fn print_json(report: &impl serde::Serialize) -> io::Result<()> {
+    write_out(|out| {
+        serde_json::to_writer_pretty(&mut *out, report)?;
+        writeln!(out)
+    })
+}
+
+fn write_out(write: impl FnOnce(&mut io::BufWriter<io::StdoutLock<'static>>) -> io::Result<()>) -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
+}
 
 /// The options for comparing copies and reporting the differences; flatten into a tool's
 /// arguments with `#[command(flatten)]`.
