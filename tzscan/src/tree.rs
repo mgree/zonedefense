@@ -13,9 +13,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_formats::jdk::{self, TzdbDatError, TzdbDatHeader};
 use tzdata_formats::path::RawPath;
-use tzdata_formats::source::{
-    self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES, SpoolError, TarEntries, TarError,
-};
+use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES, TarEntries, TarError};
 use tzdata_formats::tzif::{self, Sniffed};
 
 use crate::icu;
@@ -226,9 +224,6 @@ pub enum Unreadable {
     Io(Arc<io::Error>),
     #[error("zip archive: {0}")]
     Zip(#[source] Arc<zip::result::ZipError>),
-    /// A zip in a stream, which couldn't be kept in a temporary file to be read.
-    #[error("zip archive: {0}")]
-    Spool(#[source] Arc<SpoolError>),
     /// A tar archive, from the start or past some entry.
     #[error("tar archive: {0}")]
     Tar(#[source] Arc<TarError>),
@@ -246,15 +241,6 @@ impl From<io::Error> for Unreadable {
 impl From<zip::result::ZipError> for Unreadable {
     fn from(e: zip::result::ZipError) -> Self {
         Unreadable::Zip(Arc::new(e))
-    }
-}
-
-impl From<SpoolError> for Unreadable {
-    fn from(e: SpoolError) -> Self {
-        match e {
-            SpoolError::Read(e) => e.into(),
-            e @ SpoolError::Write { .. } => Unreadable::Spool(Arc::new(e)),
-        }
     }
 }
 
@@ -410,8 +396,7 @@ impl From<File> for Kept {
 }
 
 /// Read what [`wanted`] asked for of a file; nothing if the file turns out not to be
-/// wanted. A zip, whose directory is at its end, is kept in a temporary file to be read;
-/// a tar that breaks off gives the entries before the break.
+/// wanted. A tar that breaks off gives the entries before the break.
 fn read(wanted: Wanted, reader: impl Read) -> Result<Kept, Unreadable> {
     Ok(match wanted {
         Wanted::Nothing => Kept::default(),
@@ -441,8 +426,7 @@ fn read(wanted: Wanted, reader: impl Read) -> Result<Kept, Unreadable> {
             Kept { file: Some(File::Archive(ArchiveKind::Tar, entries)), broken: error }
         }
         Wanted::Archive(ArchiveKind::Zip) => {
-            let file = io::BufReader::new(source::spooled(reader)?);
-            File::Archive(ArchiveKind::Zip, source::zip_entries(file)?).into()
+            File::Archive(ArchiveKind::Zip, source::zip_stream_entries(reader)?).into()
         }
     })
 }

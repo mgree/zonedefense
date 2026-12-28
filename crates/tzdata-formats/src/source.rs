@@ -1,14 +1,12 @@
 //! Loading zoneinfo trees from directories, zip files and tar archives.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use itertools::Itertools as _;
 use serde::Serialize;
@@ -64,8 +62,6 @@ pub enum LoadError {
     Tar(PathBuf, #[source] TarError),
     #[error("{0}: {1}-compressed, which can't be read yet; decompress it first")]
     Compressed(PathBuf, compression::Unsupported),
-    #[error("{0}: {1}")]
-    Spool(PathBuf, #[source] SpoolError),
     #[error("{0}: not a directory, TZif file, zip or tar archive")]
     UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
@@ -295,30 +291,160 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
 /// returned with their errors. Each entry is read only as far as TZif could go (see
 /// [`tzif::read`]), so a large archive of other files costs little more than its
 /// directory.
-pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
-    let mut zip = zip::ZipArchive::new(archive)?;
+pub fn zip_entries(archive: impl Read + Seek) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
     let mut out = Vec::new();
+    by_directory(&mut zip::ZipArchive::new(archive)?, |_| false, &mut out);
+    Ok(out)
+}
+
+/// The entries `zip`'s central directory lists, but those `done` says were read already,
+/// added to `out`.
+fn by_directory<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    done: impl Fn(&[u8]) -> bool,
+    out: &mut Vec<ArchiveEntry>,
+) {
+    let skip: Vec<bool> = zip.file_names_raw().map(done).collect();
     for i in 0..zip.len() {
+        if skip.get(i) == Some(&true) {
+            continue;
+        }
         let name = match zip.name_for_index(i) {
             Some(Ok(name)) => name.into_owned(),
             _ => format!("entry {i}"),
         };
-        let read = zip.by_index(i).and_then(|f| {
-            if !f.is_file() {
-                return Ok(None);
+        add_zip_entry(out, &name, zip.by_index(i));
+    }
+}
+
+/// Add a zip entry to `out` if it is TZif, or with why it couldn't be read.
+fn add_zip_entry<R: Read>(
+    out: &mut Vec<ArchiveEntry>,
+    name: &str,
+    entry: zip::result::ZipResult<zip::read::ZipFile<'_, R>>,
+) {
+    let read = entry.and_then(|f| {
+        if !f.is_file() {
+            return Ok(None);
+        }
+        Ok(match tzif::read(f)? {
+            Sniffed::Tzif(data) => Some(data),
+            Sniffed::NotTzif => None,
+        })
+    });
+    match read {
+        Ok(Some(data)) => out.push((archive_path(name.as_bytes()), Ok(data))),
+        Ok(None) => {}
+        Err(e) => out.push((archive_path(name.as_bytes()), Err(e.into()))),
+    }
+}
+
+/// TZif entries of a zip read as a stream, as [`zip_entries`] gives them. The zip is read
+/// in one pass, by its local headers, holding nothing but each entry's TZif bytes, as
+/// far as it can be: an entry whose sizes come after its data, as a zip written to a
+/// stream has them, can't be read that way. From such an entry on, the rest of the
+/// stream is held in memory and read by the central directory at its end.
+pub fn zip_stream_entries(reader: impl Read) -> Result<Vec<ArchiveEntry>, zip::result::ZipError> {
+    let mut stream = Recorder { inner: BufReader::new(reader), entry: Vec::new(), read: 0, start: 0 };
+    let mut out = Vec::new();
+    let mut done: HashSet<Vec<u8>> = HashSet::new();
+    loop {
+        stream.start_entry();
+        match zip::read::read_zipfile_from_stream(&mut stream) {
+            Ok(None) => return Ok(out),
+            Ok(Some(f)) => {
+                let name = match f.name() {
+                    Ok(name) => name.into_owned(),
+                    Err(_) => format!("entry {n}", n = done.len()),
+                };
+                done.insert(f.name_raw().to_vec());
+                add_zip_entry(&mut out, &name, Ok(f));
             }
-            Ok(match tzif::read(f)? {
-                Sniffed::Tzif(data) => Some(data),
-                Sniffed::NotTzif => None,
-            })
-        });
-        match read {
-            Ok(Some(data)) => out.push((archive_path(name.as_bytes()), Ok(data))),
-            Ok(None) => {}
-            Err(e) => out.push((archive_path(name.as_bytes()), Err(e.into()))),
+            Err(_) => break,
         }
     }
+    let Recorder { inner: mut rest, entry: mut tail, start, .. } = stream;
+    rest.read_to_end(&mut tail)?;
+    let mut zip = zip::ZipArchive::new(Tail { skipped: start, tail, at: 0 })?;
+    by_directory(&mut zip, |name| done.contains(name), &mut out);
     Ok(out)
+}
+
+/// The longest a zip's local header can be: its signature, fixed fields, and a name and
+/// extra field of up to 64 KiB each.
+const LOCAL_HEADER_MAX: usize = 4 + 26 + 2 * u16::MAX as usize;
+
+/// A stream that keeps the bytes of the zip entry being read, up to the longest a local
+/// header can be, so that reading can start again at that entry by other means.
+struct Recorder<R> {
+    inner: R,
+    /// The bytes of the entry being read, from its local header on.
+    entry: Vec<u8>,
+    /// How many bytes have been read in all.
+    read: u64,
+    /// Where the entry being read starts.
+    start: u64,
+}
+
+impl<R> Recorder<R> {
+    fn start_entry(&mut self) {
+        self.entry.clear();
+        self.start = self.read;
+    }
+}
+
+impl<R: Read> Read for Recorder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let read = buf.get(..n).ok_or_else(|| io::Error::other("a read claimed more bytes than it had room for"))?;
+        self.read += n as u64;
+        if self.entry.len() < LOCAL_HEADER_MAX {
+            self.entry.extend_from_slice(read);
+        }
+        Ok(n)
+    }
+}
+
+/// A zip whose first `skipped` bytes were read already and aren't held: they read as
+/// zeros. The central directory lies past them, and only entries past them are read.
+struct Tail {
+    skipped: u64,
+    tail: Vec<u8>,
+    at: u64,
+}
+
+impl Read for Tail {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = match self.skipped.checked_sub(self.at).filter(|&before| before > 0) {
+            Some(before) => {
+                let n = buf.len().min(usize::try_from(before).unwrap_or(usize::MAX));
+                buf.iter_mut().take(n).for_each(|b| *b = 0);
+                n
+            }
+            None => {
+                let from = usize::try_from(self.at.saturating_sub(self.skipped)).unwrap_or(usize::MAX);
+                let rest = self.tail.get(from..).unwrap_or_default();
+                let n = buf.len().min(rest.len());
+                buf.iter_mut().zip(rest).for_each(|(b, r)| *b = *r);
+                n
+            }
+        };
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Tail {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let len = self.skipped + self.tail.len() as u64;
+        let at = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.at.checked_add_signed(d),
+        };
+        self.at = at.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a seek before the start"))?;
+        Ok(self.at)
+    }
 }
 
 /// Why a tar archive could not be read to its end.
@@ -565,62 +691,6 @@ impl fmt::Display for Origin {
     }
 }
 
-/// Why a stream couldn't be kept in a temporary file.
-#[derive(Debug, Error)]
-pub enum SpoolError {
-    #[error(transparent)]
-    Read(io::Error),
-    #[error("cannot keep it in a temporary file in {dir}: {source}", dir = Escaped::path(dir))]
-    Write {
-        dir: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-}
-
-/// A stream's bytes in a temporary file, deleted already, and read from the start: for
-/// what has to be read out of order, as a zip is, from its directory at the end, without
-/// holding it all in memory.
-pub fn spooled(mut reader: impl Read) -> Result<File, SpoolError> {
-    let dir = std::env::temp_dir();
-    let write = |source| SpoolError::Write { dir: dir.clone(), source };
-    let mut file = anonymous_file(&dir).map_err(write)?;
-    let mut buf = vec![0; 64 << 10];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(SpoolError::Read(e)),
-        };
-        // A reader gives no more bytes than there is room for.
-        let Some(read) = buf.get(..n) else {
-            return Err(SpoolError::Read(io::Error::other("a read claimed more bytes than it had room for")));
-        };
-        file.write_all(read).map_err(write)?;
-    }
-    file.rewind().map_err(write)?;
-    Ok(file)
-}
-
-/// A new file in `dir`, open for reading and writing, and already removed from it.
-fn anonymous_file(dir: &Path) -> io::Result<File> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".tzdata-{pid}-{n}"));
-        match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(file) => {
-                fs::remove_file(&path)?;
-                return Ok(file);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 /// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
 /// (whose zone is named after the file). An archive holding several zoneinfo trees
 /// yields its largest.
@@ -646,11 +716,10 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         load_file(path, file, window)
     } else {
         // A pipe, say, which can't be read again from the start as each format is tried.
-        let file = spooled(file).map_err(|e| match e {
-            SpoolError::Read(e) => io_err(e),
-            e @ SpoolError::Write { .. } => LoadError::Spool(path.to_path_buf(), e),
-        })?;
-        load_file(path, file, window)
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).map_err(io_err)?;
+        load_file(path, io::Cursor::new(bytes), window)
     }
 }
 
@@ -919,6 +988,77 @@ mod tests {
         assert!(matches!(entries[1].1, Err(EntryError::Zip(_))), "{:?}", entries[1].1);
     }
 
+    /// A zip of TZif entries and a text file, stored, with every entry's sizes in its
+    /// local header.
+    fn plain_zip(names: &[&str]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in names {
+            w.start_file(*name, stored).unwrap();
+            io::Write::write_all(&mut w, &utc_tzif()).unwrap();
+        }
+        w.start_file("README", stored).unwrap();
+        io::Write::write_all(&mut w, b"not a zone").unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    fn names(entries: &[ArchiveEntry]) -> Vec<String> {
+        entries.iter().map(|(p, c)| format!("{p}{}", if c.is_ok() { "" } else { " (unreadable)" })).collect()
+    }
+
+    /// A zip in a stream is read from its local headers, and by its central directory
+    /// from the first entry whose sizes come after its data.
+    #[test]
+    fn reads_zips_from_streams() {
+        // Every entry from its local header.
+        let plain = plain_zip(&["UTC", "Etc/UTC"]);
+        assert_eq!(names(&zip_stream_entries(&plain[..]).unwrap()), ["UTC", "Etc/UTC"]);
+        assert_eq!(
+            names(&zip_stream_entries(&plain[..]).unwrap()),
+            names(&zip_entries(io::Cursor::new(&plain)).unwrap())
+        );
+
+        // The second entry's sizes come after its data, so it and those after it are read
+        // by the directory; the first isn't read twice.
+        let mut mixed = plain_zip(&["UTC", "Etc/UTC", "Zulu"]);
+        let second = mixed.windows(4).enumerate().filter(|(_, w)| w == b"PK\x03\x04").nth(1).unwrap().0;
+        mixed[second + 6] |= 0x08;
+        assert!(zip::read::read_zipfile_from_stream(&mut &mixed[second..]).is_err(), "unstreamable");
+        assert_eq!(names(&zip_stream_entries(&mixed[..]).unwrap()), ["UTC", "Etc/UTC", "Zulu"]);
+
+        // Every entry's sizes after its data, as a zip written to a stream has them.
+        let mut w = zip::ZipWriter::new_stream(Vec::new());
+        for name in ["UTC", "Etc/UTC"] {
+            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut w, &utc_tzif()).unwrap();
+        }
+        let streamed = w.finish().unwrap().into_inner();
+        assert_eq!(names(&zip_stream_entries(&streamed[..]).unwrap()), ["UTC", "Etc/UTC"]);
+
+        // Not a zip at all.
+        assert!(zip_stream_entries(&b"PK\x03\x04 and then nothing"[..]).is_err());
+        assert!(zip_stream_entries(&b""[..]).is_err());
+    }
+
+    /// The bytes read already read as zeros, the rest as they are, wherever a seek puts
+    /// the reader.
+    #[test]
+    fn tails_read_past_what_was_skipped() {
+        let mut tail = Tail { skipped: 3, tail: b"abc".to_vec(), at: 0 };
+        let mut all = Vec::new();
+        tail.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"\0\0\0abc");
+        let mut two = [9; 2];
+        tail.seek(SeekFrom::Start(2)).unwrap();
+        tail.read_exact(&mut two).unwrap();
+        assert_eq!(two, *b"\0a");
+        assert_eq!(tail.seek(SeekFrom::End(-1)).unwrap(), 5);
+        assert_eq!(tail.read(&mut two).unwrap(), 1);
+        assert_eq!(tail.seek(SeekFrom::Current(4)).unwrap(), 10);
+        assert_eq!(tail.read(&mut two).unwrap(), 0);
+        assert!(tail.seek(SeekFrom::End(-7)).is_err());
+    }
+
     #[test]
     fn load_path_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -1026,24 +1166,6 @@ mod tests {
             let loaded = load_path(path, Window::default()).unwrap();
             assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), expected, "{}", path.display());
         }
-    }
-
-    /// A stream kept in a temporary file reads back whole, from the start, and leaves
-    /// nothing behind.
-    #[test]
-    fn spools_streams() {
-        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let mut file = spooled(&bytes[..]).unwrap();
-        let mut back = Vec::new();
-        file.read_to_end(&mut back).unwrap();
-        assert_eq!(back, bytes);
-        let pid = std::process::id();
-        let left = fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!(".tzdata-{pid}-")))
-            .count();
-        assert_eq!(left, 0);
     }
 
     #[test]
