@@ -2,15 +2,20 @@
 //! the contents of only the files tzscan reads. A live directory, a root filesystem tar
 //! and an image's layers all become a [`Tree`], so the scan never touches disk.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
 use std::sync::Arc;
 
+use serde::Serialize;
 use thiserror::Error;
 use tzdata_formats::jdk::{self, TzdbDatError, TzdbDatHeader};
 use tzdata_formats::path::RawPath;
-use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES, TarEntries, TarError};
+use tzdata_formats::source::{
+    self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES, SpoolError, TarEntries, TarError,
+};
 use tzdata_formats::tzif::{self, Sniffed};
 
 use crate::icu;
@@ -44,6 +49,158 @@ pub const MAX_SYMLINKS: usize = 40;
 /// without being held.
 pub const MAX_LINE: u64 = 64 << 10;
 
+/// A path in a [`Tree`]: absolute and normalized, so `/`, or `/` before components
+/// joined by `/`, none of them empty, `.` or `..`. Bytes, as the filesystem has them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TreePath(RawPath);
+
+impl TreePath {
+    pub fn root() -> TreePath {
+        TreePath(RawPath::from("/"))
+    }
+
+    /// `path` made absolute, with `.` and `..` taken away by their names alone: `..` at
+    /// the root stays at the root, as in a chroot. For paths as an archive writes them;
+    /// [`Tree::resolve`] follows symlinks before `..`.
+    pub fn new(path: &[u8]) -> TreePath {
+        let mut components: Vec<&[u8]> = Vec::new();
+        for c in path.split(|&b| b == b'/') {
+            match c {
+                b"" | b"." => {}
+                b".." => {
+                    components.pop();
+                }
+                c => components.push(c),
+            }
+        }
+        TreePath::of(&components)
+    }
+
+    /// The path of these components, each of them a name in its directory.
+    fn of(components: &[&[u8]]) -> TreePath {
+        let mut path = Vec::new();
+        for c in components {
+            path.push(b'/');
+            path.extend_from_slice(c);
+        }
+        if path.is_empty() {
+            path.push(b'/');
+        }
+        TreePath(RawPath::from(path))
+    }
+
+    /// `rel` from this directory, by names alone, as [`TreePath::new`] takes them; an
+    /// absolute `rel` starts from the root.
+    pub fn join(&self, rel: &[u8]) -> TreePath {
+        if rel.starts_with(b"/") { TreePath::new(rel) } else { TreePath::new(&[self.as_bytes(), b"/", rel].concat()) }
+    }
+
+    /// The entry `name` in this directory. A name read from a directory is one component,
+    /// and is added as it is; anything else is joined.
+    pub fn child(&self, name: &[u8]) -> TreePath {
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            return self.join(name);
+        }
+        let dir = self.as_bytes();
+        let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+        path.extend_from_slice(dir);
+        if dir != b"/" {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        TreePath(RawPath::from(path))
+    }
+
+    /// The directory this path is in; the root is its own.
+    pub fn parent(&self) -> TreePath {
+        TreePath(RawPath::from(split_last(self).0))
+    }
+
+    /// The last component; empty for the root.
+    pub fn file_name(&self) -> &[u8] {
+        split_last(self).1
+    }
+
+    /// The path without its leading `/`, as an archive entry's path is.
+    pub fn relative(&self) -> &[u8] {
+        self.strip_prefix(b"/").unwrap_or(self)
+    }
+
+    /// The paths of this path's directories, from the root down, not this path itself.
+    fn ancestors(&self) -> impl Iterator<Item = &[u8]> {
+        let path = self.as_bytes();
+        let root = (path != b"/").then_some(&b"/"[..]);
+        let below = path.iter().enumerate().skip(1).filter(|&(_, &b)| b == b'/').filter_map(|(i, _)| path.get(..i));
+        root.into_iter().chain(below)
+    }
+
+    /// Whether this path is `dir` or below it.
+    fn is_at_or_under(&self, dir: &[u8]) -> bool {
+        self.as_bytes() == dir || self.ancestors().any(|a| a == dir)
+    }
+}
+
+impl Deref for TreePath {
+    type Target = RawPath;
+
+    fn deref(&self) -> &RawPath {
+        &self.0
+    }
+}
+
+/// So that maps keyed by tree paths can be searched by `&[u8]`; the order is the same.
+impl Borrow<[u8]> for TreePath {
+    fn borrow(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl From<TreePath> for RawPath {
+    fn from(TreePath(path): TreePath) -> RawPath {
+        path
+    }
+}
+
+impl fmt::Display for TreePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl fmt::Debug for TreePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for TreePath {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl PartialEq<str> for TreePath {
+    fn eq(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for TreePath {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+/// A path's directory and last component: `/a/b` gives `/a` and `b`, `/a` gives `/` and
+/// `a`, and `/` gives `/` and nothing.
+fn split_last(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(0) => (b"/", path.get(1..).unwrap_or_default()),
+        Some(i) => (path.get(..i).unwrap_or_default(), path.get(i + 1..).unwrap_or_default()),
+        None => (b"", path),
+    }
+}
+
 /// What tzscan keeps of a file.
 #[derive(Debug)]
 pub enum File {
@@ -69,12 +226,15 @@ pub enum Unreadable {
     Io(Arc<io::Error>),
     #[error("zip archive: {0}")]
     Zip(#[source] Arc<zip::result::ZipError>),
+    /// A zip in a stream, which couldn't be kept in a temporary file to be read.
+    #[error("zip archive: {0}")]
+    Spool(#[source] Arc<SpoolError>),
     /// A tar archive, from the start or past some entry.
     #[error("tar archive: {0}")]
     Tar(#[source] Arc<TarError>),
     /// An entry of an archive with no TZif entries that could be read.
-    #[error(transparent)]
-    Entry(EntryError),
+    #[error("entry {entry}: {error}")]
+    Entry { entry: RawPath, error: EntryError },
 }
 
 impl From<io::Error> for Unreadable {
@@ -89,24 +249,32 @@ impl From<zip::result::ZipError> for Unreadable {
     }
 }
 
-/// A filesystem, by absolute path (`/usr/share/zoneinfo/UTC`) within its root. Paths
-/// are bytes, as the filesystem has them, normalized (see [`normalize`]).
+impl From<SpoolError> for Unreadable {
+    fn from(e: SpoolError) -> Self {
+        match e {
+            SpoolError::Read(e) => e.into(),
+            e @ SpoolError::Write { .. } => Unreadable::Spool(Arc::new(e)),
+        }
+    }
+}
+
+/// A filesystem, by absolute path (`/usr/share/zoneinfo/UTC`) within its root.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
     /// Shared, because a hard link in a tar names the same file twice.
-    pub files: BTreeMap<RawPath, Arc<File>>,
+    pub files: BTreeMap<TreePath, Arc<File>>,
     /// Symlinks and their targets, as written.
-    pub symlinks: BTreeMap<RawPath, RawPath>,
+    pub symlinks: BTreeMap<TreePath, RawPath>,
     /// Directories; only image layers need them, to tell when a directory replaces a
     /// lower layer's file.
-    pub dirs: BTreeSet<RawPath>,
+    pub dirs: BTreeSet<TreePath>,
     /// Paths a layer deletes from the layers below it: `.wh.` files.
-    pub whiteouts: Vec<RawPath>,
+    pub whiteouts: BTreeSet<TreePath>,
     /// Directories a layer hides the lower layers' contents of: `.wh..wh..opq` files.
-    pub opaque: Vec<RawPath>,
+    pub opaque: BTreeSet<TreePath>,
     /// Every non-directory seen, kept or not.
     pub files_seen: u64,
-    pub unreadable: Vec<(RawPath, Unreadable)>,
+    pub unreadable: Vec<(TreePath, Unreadable)>,
 }
 
 /// What to read of a file, decided from its path alone.
@@ -125,28 +293,13 @@ pub enum Wanted {
     Archive(ArchiveKind),
 }
 
-/// The file name of an absolute path.
-pub fn file_name(path: &[u8]) -> &[u8] {
-    split_last(path).1
-}
-
-/// A path's directory and file name: `/a/b` gives `/a` and `b`, and `/a` gives `/` and
-/// `a`.
-pub fn split_last(path: &[u8]) -> (&[u8], &[u8]) {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(0) => (b"/", &path[1..]),
-        Some(i) => (&path[..i], &path[i + 1..]),
-        None => (b"", path),
-    }
-}
-
-/// Whether `name` holds `part`.
+/// Whether `name` holds `part`; everything holds nothing.
 fn contains(name: &[u8], part: &[u8]) -> bool {
-    name.windows(part.len()).any(|w| w == part)
+    part.is_empty() || name.windows(part.len()).any(|w| w == part)
 }
 
-pub fn wanted(path: &[u8]) -> Wanted {
-    let name = file_name(path);
+pub fn wanted(path: &TreePath) -> Wanted {
+    let name = path.file_name();
     if name == b"tzdb.dat" {
         return Wanted::Jdk;
     }
@@ -159,10 +312,10 @@ pub fn wanted(path: &[u8]) -> Wanted {
     if contains(name, b"zoneinfo") && is_tar_name(name) {
         return Wanted::Archive(ArchiveKind::Tar);
     }
-    if path == b"/etc/localtime" {
+    if *path == "/etc/localtime" {
         return Wanted::Localtime;
     }
-    let by_path = TEXT_PATHS.iter().find(|(p, _)| p.as_bytes() == path);
+    let by_path = TEXT_PATHS.iter().find(|(p, _)| p.as_bytes() == path.as_bytes());
     if let Some(&(_, lines)) = by_path.or_else(|| TEXT_NAMES.iter().find(|(n, _)| n.as_bytes() == name)) {
         return Wanted::Text(lines);
     }
@@ -243,135 +396,107 @@ fn skip_line(reader: &mut impl BufRead) -> io::Result<()> {
     }
 }
 
-/// Remove `.` and `..` lexically from a path, made absolute: `..` at the root stays at
-/// the root, as in a chroot.
-pub fn normalize(path: &[u8]) -> RawPath {
-    let mut out: Vec<&[u8]> = Vec::new();
-    for c in path.split(|&b| b == b'/') {
-        match c {
-            b"" | b"." => {}
-            b".." => {
-                out.pop();
-            }
-            c => out.push(c),
+/// What was kept of a file, and why a tar couldn't be read to its end, if it couldn't.
+#[derive(Debug, Default)]
+struct Kept {
+    file: Option<File>,
+    broken: Option<TarError>,
+}
+
+impl From<File> for Kept {
+    fn from(file: File) -> Self {
+        Kept { file: Some(file), broken: None }
+    }
+}
+
+/// Read what [`wanted`] asked for of a file; nothing if the file turns out not to be
+/// wanted. A zip, whose directory is at its end, is kept in a temporary file to be read;
+/// a tar that breaks off gives the entries before the break.
+fn read(wanted: Wanted, reader: impl Read) -> Result<Kept, Unreadable> {
+    Ok(match wanted {
+        Wanted::Nothing => Kept::default(),
+        Wanted::Icu => File::Icu.into(),
+        Wanted::Text(lines) => File::Text(read_lines(reader, lines)?).into(),
+        Wanted::Jdk => File::Jdk(match jdk::read_header_from(BufReader::new(reader)) {
+            Ok(header) => Ok(header),
+            Err(jdk::ReadError::Format(e)) => Err(e),
+            Err(jdk::ReadError::Io(e)) => return Err(e.into()),
+        })
+        .into(),
+        Wanted::PythonInit => {
+            let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
+            Kept { file: (!text.is_empty()).then_some(File::Text(text)), broken: None }
         }
-    }
-    absolute(&out)
-}
-
-/// The absolute path of these components.
-fn absolute(components: &[&[u8]]) -> RawPath {
-    let mut path = Vec::new();
-    for c in components {
-        path.push(b'/');
-        path.extend_from_slice(c);
-    }
-    if path.is_empty() {
-        path.push(b'/');
-    }
-    RawPath::from(path)
-}
-
-/// The absolute path of `rel` relative to the directory `dir`.
-pub fn join(dir: &[u8], rel: &[u8]) -> RawPath {
-    if rel.starts_with(b"/") { normalize(rel) } else { normalize(&[dir, b"/", rel].concat()) }
+        Wanted::MaybeTzif => match tzif::read(reader)? {
+            Sniffed::Tzif(bytes) => File::Tzif(bytes).into(),
+            Sniffed::NotTzif => Kept::default(),
+        },
+        Wanted::Localtime => match tzif::read(reader)? {
+            Sniffed::Tzif(bytes) => File::Tzif(bytes),
+            Sniffed::NotTzif => File::NotTzif,
+        }
+        .into(),
+        Wanted::Archive(ArchiveKind::Tar) => {
+            let TarEntries { entries, error } = source::tar_entries(reader);
+            Kept { file: Some(File::Archive(ArchiveKind::Tar, entries)), broken: error }
+        }
+        Wanted::Archive(ArchiveKind::Zip) => {
+            let file = io::BufReader::new(source::spooled(reader)?);
+            File::Archive(ArchiveKind::Zip, source::zip_entries(file)?).into()
+        }
+    })
 }
 
 impl Tree {
-    /// Read what [`wanted`] asked for of the file at `path`; `None` if the file turns out
-    /// not to be wanted. Only zips from a stream are read whole, since a zip's directory is
-    /// at its end; `len`, the stream's size for the file, if it has one, sizes the buffer for
-    /// them. A tar that breaks off gives the entries before the break, and the break is
-    /// recorded as unreadable.
-    fn read(
-        &mut self,
-        path: &RawPath,
-        wanted: Wanted,
-        reader: impl Read,
-        len: Option<u64>,
-    ) -> Result<Option<File>, Unreadable> {
-        Ok(match wanted {
-            Wanted::Nothing => None,
-            Wanted::Icu => Some(File::Icu),
-            Wanted::Text(lines) => Some(File::Text(read_lines(reader, lines)?)),
-            Wanted::Jdk => Some(File::Jdk(match jdk::read_header_from(BufReader::new(reader)) {
-                Ok(header) => Ok(header),
-                Err(jdk::ReadError::Format(e)) => Err(e),
-                Err(jdk::ReadError::Io(e)) => return Err(e.into()),
-            })),
-            Wanted::PythonInit => {
-                let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
-                (!text.is_empty()).then_some(File::Text(text))
-            }
-            Wanted::MaybeTzif => match tzif::read(reader)? {
-                Sniffed::Tzif(bytes) => Some(File::Tzif(bytes)),
-                Sniffed::NotTzif => None,
-            },
-            Wanted::Localtime => Some(match tzif::read(reader)? {
-                Sniffed::Tzif(bytes) => File::Tzif(bytes),
-                Sniffed::NotTzif => File::NotTzif,
-            }),
-            Wanted::Archive(ArchiveKind::Tar) => {
-                let TarEntries { entries, error } = source::tar_entries(reader);
-                if let Some(e) = error {
+    /// Record a file found at `path`, by what [`wanted`] asks of it.
+    pub fn add_file(&mut self, path: TreePath, wanted: Wanted, reader: impl Read) {
+        self.files_seen += 1;
+        match read(wanted, reader) {
+            Ok(Kept { file, broken }) => {
+                if let Some(e) = broken {
                     self.unreadable.push((path.clone(), Unreadable::Tar(Arc::new(e))));
                 }
-                Some(File::Archive(ArchiveKind::Tar, entries))
-            }
-            Wanted::Archive(ArchiveKind::Zip) => {
-                let mut bytes = Vec::new();
-                // A size the stream claims but doesn't back only costs a smaller buffer.
-                if let Some(len) = len.and_then(|n| usize::try_from(n).ok()) {
-                    let _ = bytes.try_reserve_exact(len);
+                match file {
+                    Some(File::Archive(kind, entries)) => self.add_archive(path, kind, entries),
+                    Some(file) => {
+                        self.files.insert(path, Arc::new(file));
+                    }
+                    None => {}
                 }
-                let mut reader = reader;
-                reader.read_to_end(&mut bytes)?;
-                Some(File::Archive(ArchiveKind::Zip, source::zip_entries(io::Cursor::new(bytes))?))
             }
-        })
-    }
-
-    /// Record a file found at `path`, by what [`wanted`] asks of it.
-    pub fn add_file(&mut self, path: RawPath, wanted: Wanted, reader: impl Read, len: Option<u64>) {
-        self.files_seen += 1;
-        match self.read(&path, wanted, reader, len) {
-            Ok(Some(File::Archive(kind, entries))) => self.add_archive(path, kind, entries),
-            Ok(Some(file)) => {
-                self.files.insert(path, Arc::new(file));
-            }
-            Ok(None) => {}
             Err(e) => self.unreadable.push((path, e)),
         }
     }
 
     /// Record a zip archive on disk, reading only its directory and its TZif entries.
-    pub fn add_zip_file(&mut self, path: RawPath, file: std::fs::File) {
+    pub fn add_zip_file(&mut self, path: TreePath, file: std::fs::File) {
         self.files_seen += 1;
-        match source::zip_entries(file) {
+        match source::zip_entries(io::BufReader::new(file)) {
             Ok(entries) => self.add_archive(path, ArchiveKind::Zip, entries),
             Err(e) => self.unreadable.push((path, e.into())),
         }
     }
 
     /// Record an archive's entries. Entries that couldn't be read are the problems of a
-    /// copy if the archive holds TZif entries too; otherwise there is no copy, only
-    /// unreadable files (`archive!/entry`), such as the encrypted entries of a zip
-    /// that has nothing to do with time zones.
-    fn add_archive(&mut self, path: RawPath, kind: ArchiveKind, entries: Vec<ArchiveEntry>) {
+    /// copy if the archive holds TZif entries too; otherwise there is no copy, only the
+    /// archive's unreadable entries, such as the encrypted entries of a zip that has
+    /// nothing to do with time zones.
+    fn add_archive(&mut self, path: TreePath, kind: ArchiveKind, entries: Vec<ArchiveEntry>) {
         if entries.iter().any(|(_, contents)| contents.is_ok()) {
             self.files.insert(path, Arc::new(File::Archive(kind, entries)));
             return;
         }
         for (entry, contents) in entries {
-            if let Err(e) = contents {
-                self.unreadable.push((in_archive(&path, &entry), Unreadable::Entry(e)));
+            if let Err(error) = contents {
+                self.unreadable.push((path.clone(), Unreadable::Entry { entry, error }));
             }
         }
     }
 
-    /// Resolve every symlink in `path`, as if the tree's root were `/`. `None` for a loop
-    /// or a chain of more than [`MAX_SYMLINKS`] links.
-    pub fn resolve(&self, path: &[u8]) -> Option<RawPath> {
+    /// Resolve every symlink in `path`, as if the tree's root were `/`, before taking
+    /// each `..`, as the kernel does. `None` for a loop or a chain of more than
+    /// [`MAX_SYMLINKS`] links.
+    pub fn resolve(&self, path: &[u8]) -> Option<TreePath> {
         fn components(p: &[u8]) -> Vec<&[u8]> {
             p.split(|&b| b == b'/').rev().collect()
         }
@@ -387,7 +512,7 @@ impl Tree {
                 }
                 _ => done.push(c),
             }
-            if let Some(target) = self.symlinks.get(absolute(&done).as_bytes()) {
+            if let Some(target) = self.symlinks.get(TreePath::of(&done).as_bytes()) {
                 hops += 1;
                 if hops > MAX_SYMLINKS {
                     return None;
@@ -399,16 +524,15 @@ impl Tree {
                 rest.extend(components(target));
             }
         }
-        Some(absolute(&done))
+        Some(TreePath::of(&done))
     }
 
-    /// Where the file or link `path` names is: every symlink resolved but the last
+    /// Where the file or link `path` names is: every symlink resolved but in the last
     /// component.
-    pub fn resolve_parent(&self, path: &[u8]) -> Option<RawPath> {
-        let path = normalize(path);
-        match split_last(&path) {
-            (dir, name) if !name.is_empty() => Some(join(&self.resolve(dir)?, name)),
-            _ => Some(path),
+    pub fn resolve_parent(&self, path: &[u8]) -> Option<TreePath> {
+        match split_last(path) {
+            (_, b"" | b"." | b"..") => self.resolve(path),
+            (dir, name) => Some(self.resolve(dir)?.child(name)),
         }
     }
 
@@ -423,6 +547,8 @@ impl Tree {
     /// Lay `upper`, an image layer, over this tree: its whiteouts and opaque directories
     /// hide what is below, and its entries replace what they overlap.
     pub fn apply_layer(&mut self, upper: Tree) {
+        // What this layer couldn't read is gone with what hides it, before it changes.
+        self.unreadable.retain(|(path, _)| !upper.hides(path));
         for dir in &upper.opaque {
             self.remove_under(dir);
         }
@@ -446,6 +572,14 @@ impl Tree {
         self.unreadable.extend(upper.unreadable);
     }
 
+    /// Whether this layer hides what a lower one has at `path`: deletes or replaces it,
+    /// or a directory it is in.
+    fn hides(&self, path: &TreePath) -> bool {
+        let replaced =
+            |p: &[u8]| self.files.contains_key(p) || self.symlinks.contains_key(p) || self.whiteouts.contains(p);
+        replaced(path) || self.dirs.contains(path) || path.ancestors().any(|a| replaced(a) || self.opaque.contains(a))
+    }
+
     fn remove(&mut self, path: &[u8]) {
         self.files.remove(path);
         self.symlinks.remove(path);
@@ -456,7 +590,7 @@ impl Tree {
     /// finding them takes a range query, not a pass over the tree.
     fn remove_under(&mut self, dir: &[u8]) {
         let prefix = if dir == b"/" { dir.to_vec() } else { [dir, b"/"].concat() };
-        let under = |keys: &mut dyn Iterator<Item = &RawPath>| -> Vec<RawPath> {
+        let under = |keys: &mut dyn Iterator<Item = &TreePath>| -> Vec<TreePath> {
             keys.take_while(|p| p.starts_with(&prefix)).cloned().collect()
         };
         let from = (Bound::Included(prefix.as_slice()), Bound::Unbounded);
@@ -471,33 +605,70 @@ impl Tree {
         }
     }
 
-    /// Drop everything at or below each of `excludes`.
-    pub fn exclude(&mut self, excludes: &[RawPath]) {
+    /// Drop everything at or below each of `excludes`, what couldn't be read there too.
+    pub fn exclude(&mut self, excludes: &[TreePath]) {
         for x in excludes {
             self.remove(x);
             self.remove_under(x);
         }
+        self.unreadable.retain(|(path, _)| !excludes.iter().any(|x| path.is_at_or_under(x)));
     }
 }
 
-/// The path of an archive's entry: `archive!/entry`.
-pub fn in_archive(archive: &[u8], entry: &[u8]) -> RawPath {
-    RawPath::from([archive, b"!/", entry].concat())
+/// Where a tree in an archive is: `archive!/tree`.
+pub fn in_archive(archive: &TreePath, tree: &[u8]) -> RawPath {
+    RawPath::from([archive.as_bytes(), b"!/", tree].concat())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(p: &str) -> TreePath {
+        TreePath::new(p.as_bytes())
+    }
+
     fn tree(links: &[(&str, &str)], files: &[&str]) -> Tree {
         let mut t = Tree::default();
         for (from, to) in links {
-            t.symlinks.insert((*from).into(), (*to).into());
+            t.symlinks.insert(at(from), (*to).into());
         }
         for f in files {
-            t.files.insert((*f).into(), Arc::new(File::Icu));
+            t.files.insert(at(f), Arc::new(File::Icu));
         }
         t
+    }
+
+    fn paths<'a>(keys: impl Iterator<Item = &'a TreePath>) -> Vec<String> {
+        keys.map(TreePath::to_string).collect()
+    }
+
+    #[test]
+    fn makes_paths_normal() {
+        assert_eq!(at("a/./b/../c//d/"), "/a/c/d");
+        assert_eq!(at("/../.."), "/");
+        assert_eq!(at(""), "/");
+        assert_eq!(at("/etc").join(b"../usr/share/zoneinfo/UTC"), "/usr/share/zoneinfo/UTC");
+        assert_eq!(at("/etc").join(b"/opt/x"), "/opt/x");
+        assert_eq!(TreePath::new(b"/bad\xff/x").as_bytes(), b"/bad\xff/x");
+        // A name from a directory is added as it is; anything else is joined.
+        assert_eq!(TreePath::root().child(b"etc"), "/etc");
+        assert_eq!(at("/etc").child(b"localtime"), "/etc/localtime");
+        assert_eq!(at("/etc").child(b".."), "/");
+        assert_eq!(at("/etc").child(b"a/../b"), "/etc/b");
+        assert_eq!(at("/etc").child(b""), "/etc");
+        assert_eq!(at("/a/b").parent(), "/a");
+        assert_eq!(at("/a").parent(), "/");
+        assert_eq!(TreePath::root().parent(), "/");
+        assert_eq!(at("/a/b").file_name(), b"b");
+        assert_eq!(TreePath::root().file_name(), b"");
+        assert_eq!(at("/a/b").relative(), b"a/b");
+        let ancestors =
+            |p: &str| at(p).ancestors().map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>();
+        assert_eq!(ancestors("/a/b/c"), ["/", "/a", "/a/b"]);
+        assert_eq!(ancestors("/"), Vec::<String>::new());
+        assert!(at("/a/b").is_at_or_under(b"/a") && at("/a").is_at_or_under(b"/a") && at("/a").is_at_or_under(b"/"));
+        assert!(!at("/ab").is_at_or_under(b"/a"));
     }
 
     #[test]
@@ -523,16 +694,16 @@ mod tests {
         assert_eq!(resolve(&t, "/").as_deref(), Some("/"));
     }
 
+    /// `..` after a link to a directory goes up from where the link leads, as the kernel
+    /// has it, not from where the link is.
     #[test]
-    fn splits_and_joins_paths() {
-        assert_eq!(split_last(b"/a/b"), (&b"/a"[..], &b"b"[..]));
-        assert_eq!(split_last(b"/a"), (&b"/"[..], &b"a"[..]));
-        assert_eq!(split_last(b"/"), (&b"/"[..], &b""[..]));
-        assert_eq!(normalize(b"a/./b/../c//d/"), "/a/c/d");
-        assert_eq!(normalize(b"/../.."), "/");
-        assert_eq!(join(b"/etc", b"../usr/share/zoneinfo/UTC"), "/usr/share/zoneinfo/UTC");
-        assert_eq!(join(b"/etc", b"/opt/x"), "/opt/x");
-        assert_eq!(normalize(b"/bad\xff/x"), RawPath::from(&b"/bad\xff/x"[..]));
+    fn follows_links_before_going_up() {
+        let t = tree(&[("/zi", "usr/share/zoneinfo"), ("/zi/UTC", "Etc/UTC")], &[]);
+        let parent = |p: &str| t.resolve_parent(p.as_bytes()).map(|p| p.to_string());
+        assert_eq!(parent("/zi/../localtime").as_deref(), Some("/usr/share/localtime"));
+        assert_eq!(parent("/zi/UTC").as_deref(), Some("/usr/share/zoneinfo/UTC"));
+        assert_eq!(parent("/zi/..").as_deref(), Some("/usr/share"));
+        assert_eq!(parent("/").as_deref(), Some("/"));
     }
 
     #[test]
@@ -540,18 +711,51 @@ mod tests {
         let mut lower =
             tree(&[("/link", "/a")], &["/a", "/gone", "/dir/x", "/dir/y/z", "/dirx", "/opaque/old", "/became-dir"]);
         let mut upper = tree(&[], &["/opaque/new", "/became-dir/inner", "/link"]);
-        upper.whiteouts = vec!["/gone".into(), "/dir".into()];
-        upper.opaque = vec!["/opaque".into()];
-        upper.dirs.insert("/became-dir".into());
+        upper.whiteouts = [at("/gone"), at("/dir")].into();
+        upper.opaque = [at("/opaque")].into();
+        upper.dirs.insert(at("/became-dir"));
         lower.apply_layer(upper);
-        let files: Vec<String> = lower.files.keys().map(RawPath::to_string).collect();
-        assert_eq!(files, ["/a", "/became-dir/inner", "/dirx", "/link", "/opaque/new"]);
+        assert_eq!(paths(lower.files.keys()), ["/a", "/became-dir/inner", "/dirx", "/link", "/opaque/new"]);
         assert!(lower.symlinks.is_empty());
+    }
+
+    /// What a lower layer couldn't read goes with whatever hides it; what an excluded
+    /// path couldn't read goes with it.
+    #[test]
+    fn unreadable_goes_with_its_path() {
+        let unreadable = |paths: &[&str]| -> Vec<(TreePath, Unreadable)> {
+            paths.iter().map(|p| (at(p), io::Error::other("unreadable").into())).collect()
+        };
+        let still = |t: &Tree| t.unreadable.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>();
+        let mut lower = tree(&[], &[]);
+        lower.unreadable = unreadable(&[
+            "/gone",
+            "/dir/x",
+            "/opaque/old",
+            "/replaced",
+            "/became-file/x",
+            "/became-dir",
+            "/kept",
+            "/dirx/y",
+        ]);
+        let mut upper = tree(&[("/became-file", "/x")], &["/replaced"]);
+        upper.whiteouts = [at("/gone"), at("/dir")].into();
+        upper.opaque = [at("/opaque")].into();
+        upper.dirs.insert(at("/became-dir"));
+        upper.unreadable = unreadable(&["/upper"]);
+        lower.apply_layer(upper);
+        assert_eq!(still(&lower), ["/kept", "/dirx/y", "/upper"]);
+
+        let mut t = tree(&[], &["/proc/x", "/kept"]);
+        t.unreadable = unreadable(&["/proc", "/proc/1/environ", "/process", "/kept/x"]);
+        t.exclude(&[at("/proc")]);
+        assert_eq!(still(&t), ["/process", "/kept/x"]);
+        assert_eq!(paths(t.files.keys()), ["/kept"]);
     }
 
     #[test]
     fn wants_by_name() {
-        let wanted = |p: &str| wanted(p.as_bytes());
+        let wanted = |p: &str| wanted(&at(p));
         assert_eq!(wanted("/usr/lib/jvm/lib/tzdb.dat"), Wanted::Jdk);
         assert_eq!(wanted("/usr/local/go/lib/time/zoneinfo.zip"), Wanted::Archive(ArchiveKind::Zip));
         assert_eq!(wanted("/x/dateutil-zoneinfo.tar.gz"), Wanted::Archive(ArchiveKind::Tar));
@@ -562,16 +766,21 @@ mod tests {
         assert_eq!(wanted("/usr/share/zoneinfo/tzdata.zi"), Wanted::Text(Lines::First));
         assert_eq!(wanted("/var/lib/pgsql/data/postgresql.conf"), Wanted::Text(TEXT_NAMES[3].1));
         assert_eq!(wanted("/usr/share/zoneinfo/UTC"), Wanted::MaybeTzif);
+        assert!(contains(b"abc", b"") && contains(b"", b"") && contains(b"abc", b"bc") && !contains(b"ab", b"abc"));
+    }
+
+    fn kept(w: Wanted, b: &[u8]) -> Option<File> {
+        let Kept { file, broken: None } = read(w, b).unwrap() else { panic!("only tars break") };
+        file
     }
 
     #[test]
     fn reads_only_what_is_wanted() {
-        let read = |w, b: &[u8]| Tree::default().read(&"/x".into(), w, b, None).unwrap();
-        assert!(matches!(read(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Tzif(b)) if b == b"TZif2rest"));
-        assert!(read(Wanted::MaybeTzif, b"#!/bin/sh").is_none());
-        assert!(matches!(read(Wanted::Localtime, b"#!/bin/sh"), Some(File::NotTzif)));
-        assert!(read(Wanted::PythonInit, b"import os").is_none());
-        let text = |w, b: &[u8]| match read(w, b) {
+        assert!(matches!(kept(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Tzif(b)) if b == b"TZif2rest"));
+        assert!(kept(Wanted::MaybeTzif, b"#!/bin/sh").is_none());
+        assert!(matches!(kept(Wanted::Localtime, b"#!/bin/sh"), Some(File::NotTzif)));
+        assert!(kept(Wanted::PythonInit, b"import os").is_none());
+        let text = |w, b: &[u8]| match kept(w, b) {
             Some(File::Text(t)) => t,
             other => panic!("{other:?}"),
         };
@@ -594,18 +803,32 @@ mod tests {
     fn skips_long_lines() {
         let long = vec![b'x'; MAX_LINE as usize * 3];
         let input = [&long[..], b"\nDATA=2024a\n", &long[..], b"DATA=no newline after a long line"].concat();
-        let read = |lines| match Tree::default().read(&"/x".into(), Wanted::Text(lines), &input[..], None).unwrap() {
+        let text = |lines, input: &[u8]| match kept(Wanted::Text(lines), input) {
             Some(File::Text(t)) => t,
             other => panic!("{other:?}"),
         };
-        assert_eq!(read(Lines::Starting(&["DATA"])), "DATA=2024a\n");
-        assert_eq!(read(Lines::First), "");
+        assert_eq!(text(Lines::Starting(&["DATA"]), &input), "DATA=2024a\n");
+        assert_eq!(text(Lines::First, &input), "");
         // A line exactly as long as the limit, without a newline, is whole.
         let exact = [b"DATA=".as_slice(), &vec![b'1'; MAX_LINE as usize - 5]].concat();
-        match Tree::default().read(&"/x".into(), Wanted::Text(Lines::Starting(&["DATA"])), &exact[..], None).unwrap() {
-            Some(File::Text(t)) => assert_eq!(t.len(), MAX_LINE as usize + 1),
-            other => panic!("{other:?}"),
+        assert_eq!(text(Lines::Starting(&["DATA"]), &exact).len(), MAX_LINE as usize + 1);
+    }
+
+    /// A zip in a stream is read whole, by its directory, even when its entries' sizes
+    /// come after their data, as a zip written to a stream has them.
+    #[test]
+    fn reads_zips_from_streams() {
+        let mut w = zip::ZipWriter::new_stream(Vec::new());
+        for (name, data) in [("UTC", &b"TZif2 and more"[..]), ("README", b"not a zone")] {
+            w.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut w, data).unwrap();
         }
+        let bytes = w.finish().unwrap().into_inner();
+        let Some(File::Archive(ArchiveKind::Zip, entries)) = kept(Wanted::Archive(ArchiveKind::Zip), &bytes) else {
+            panic!("a zip")
+        };
+        let names: Vec<String> = entries.iter().map(|(p, c)| format!("{p} {}", c.is_ok())).collect();
+        assert_eq!(names, ["UTC true"]);
     }
 
     /// An archive whose only entries couldn't be read gives unreadable files, not a copy.
@@ -614,12 +837,12 @@ mod tests {
         let error = || Err(EntryError::Io(Arc::new(io::Error::other("encrypted"))));
         let mut t = Tree::default();
         let entries = vec![("certs/a.pem".into(), error())];
-        t.add_archive("/x/certs.zip".into(), ArchiveKind::Zip, entries);
+        t.add_archive(at("/x/certs.zip"), ArchiveKind::Zip, entries);
         assert!(t.files.is_empty());
-        let unreadable: Vec<String> = t.unreadable.iter().map(|(p, _)| p.to_string()).collect();
-        assert_eq!(unreadable, ["/x/certs.zip!/certs/a.pem"]);
+        let unreadable: Vec<String> = t.unreadable.iter().map(|(p, e)| format!("{p}: {e}")).collect();
+        assert_eq!(unreadable, ["/x/certs.zip: entry certs/a.pem: unreadable: encrypted"]);
         let entries = vec![("UTC".into(), Ok(b"TZif2".to_vec())), ("Bad".into(), error())];
-        t.add_archive("/x/zones.zip".into(), ArchiveKind::Zip, entries);
+        t.add_archive(at("/x/zones.zip"), ArchiveKind::Zip, entries);
         assert!(matches!(&*t.files[&b"/x/zones.zip"[..]], File::Archive(_, e) if e.len() == 2));
     }
 
@@ -635,11 +858,11 @@ mod tests {
         }
         let whole = b.into_inner().unwrap();
         let mut t = Tree::default();
-        let path = "/x/zoneinfo.tar";
-        t.add_file(path.into(), wanted(path.as_bytes()), &whole[..1024 + 100], None);
-        assert!(matches!(&*t.files[path.as_bytes()], File::Archive(_, e) if e.len() == 1));
-        let [(at, Unreadable::Tar(e))] = &t.unreadable[..] else { panic!("{:?}", t.unreadable) };
-        assert_eq!(at, path);
+        let path = at("/x/zoneinfo.tar");
+        t.add_file(path.clone(), wanted(&path), &whole[..1024 + 100]);
+        assert!(matches!(&*t.files[&path], File::Archive(_, e) if e.len() == 1));
+        let [(broken, Unreadable::Tar(e))] = &t.unreadable[..] else { panic!("{:?}", t.unreadable) };
+        assert_eq!(*broken, path);
         assert!(e.to_string().starts_with("cannot read past UTC: "), "{e}");
     }
 }

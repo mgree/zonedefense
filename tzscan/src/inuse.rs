@@ -9,7 +9,7 @@ use tzdata_formats::tzif;
 use tzdata_model::{PosixTz, TzdbInstance};
 
 use crate::scan::ConfiguredZone;
-use crate::tree::{self, File, Tree};
+use crate::tree::{self, File, Tree, TreePath};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InUse {
@@ -93,32 +93,38 @@ fn localtime(
     found: &mut Vec<(String, String)>,
     notes: &mut Vec<String>,
 ) {
-    let localtime = RawPath::from("/etc/localtime");
-    let mut at = &localtime;
-    let mut chain: Vec<RawPath> = Vec::new();
+    let localtime = TreePath::new(b"/etc/localtime");
     let too_many = || format!("/etc/localtime: more than {} links", tree::MAX_SYMLINKS);
-    let shown = |chain: &[RawPath]| std::iter::once(&localtime).chain(chain).join(" -> ");
-    while let Some(target) = tree.symlinks.get(at) {
+    let shown = |chain: &[TreePath]| std::iter::once(&localtime).chain(chain).join(" -> ");
+    // Where the link is, should a directory on the way be a link itself.
+    let Some(mut at) = tree.resolve_parent(&localtime) else {
+        notes.push(too_many());
+        return;
+    };
+    let mut chain: Vec<TreePath> = Vec::new();
+    while let Some(target) = tree.symlinks.get(&at) {
         if chain.len() >= tree::MAX_SYMLINKS {
             notes.push(too_many());
             return;
         }
-        let next = tree::join(tree::split_last(at).0, target);
-        // As written, or with the directories on the way resolved.
-        let Some(resolved) = tree.resolve_parent(&next) else {
+        let dir = at.parent();
+        // As written, `..` taken by name; and resolved, every link followed before `..`.
+        let written = dir.join(target);
+        let raw = if target.starts_with(b"/") { target.to_vec() } else { [dir.as_bytes(), b"/", target].concat() };
+        let Some(resolved) = tree.resolve_parent(&raw) else {
             notes.push(too_many());
             return;
         };
-        if let Some(zone) = zone_from_path(&next).or_else(|| zone_from_path(&resolved)) {
-            chain.push(next);
+        if let Some(zone) = zone_from_path(&written).or_else(|| zone_from_path(&resolved)) {
+            chain.push(written);
             found.push((zone, shown(&chain)));
             return;
         }
-        chain.push(resolved);
-        at = chain.last().unwrap_or(&localtime);
+        chain.push(resolved.clone());
+        at = resolved;
     }
     let path = shown(&chain);
-    match tree.files.get(at).map(|f| &**f) {
+    match tree.files.get(&at).map(|f| &**f) {
         Some(File::Tzif(bytes)) => match (reference, tzif::parse_raw(bytes)) {
             (Some(r), Ok(raw)) => {
                 let hash = raw.expand(r.window()).content_hash();
@@ -152,7 +158,7 @@ mod tests {
     fn tree(links: &[(&str, &str)], files: &[(&str, File)]) -> Tree {
         let mut t = Tree::default();
         for (from, to) in links {
-            t.symlinks.insert((*from).into(), (*to).into());
+            t.symlinks.insert(TreePath::new(from.as_bytes()), (*to).into());
         }
         for (path, file) in files {
             let file = match file {
@@ -160,7 +166,7 @@ mod tests {
                 File::NotTzif => File::NotTzif,
                 _ => unreachable!(),
             };
-            t.files.insert((*path).into(), std::sync::Arc::new(file));
+            t.files.insert(TreePath::new(path.as_bytes()), std::sync::Arc::new(file));
         }
         t
     }

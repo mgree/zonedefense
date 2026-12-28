@@ -23,7 +23,7 @@ use thiserror::Error;
 use tzdata_formats::compression::{self, DecompressError, Unsupported};
 use tzdata_formats::path::RawPath;
 
-use crate::tree::{self, Tree};
+use crate::tree::{self, Tree, TreePath};
 
 #[derive(Debug, Error)]
 pub enum StreamError {
@@ -208,9 +208,9 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         empty = false;
         // A tree path, `/etc/localtime`, whether the archive has `./etc/localtime` or
         // `etc/localtime`.
-        let path = tree::normalize(&entry.path_bytes());
+        let path = TreePath::new(&entry.path_bytes());
         // The archive's own files, by name: those of an image archive are ASCII.
-        let archive_path = path.strip_prefix(b"/").and_then(|p| std::str::from_utf8(p).ok());
+        let archive_path = std::str::from_utf8(path.relative()).ok();
         let ty = entry.header().entry_type();
         if ty.is_file() && archive_path == Some("manifest.json") {
             manifest = Some(read_all(entry).map_err(StreamError::Read)?);
@@ -221,7 +221,6 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         }
         if let Some(archive_path) = archive_path.filter(|p| ty.is_file() && layer_path(p)) {
             let archive_path = archive_path.to_string();
-            let len = entry.size();
             let (head, rest) = peek(entry, 512).map_err(StreamError::Read)?;
             if compression::is_gzip(&head) || is_tar_start(&head) {
                 let layer =
@@ -229,10 +228,10 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
                 layers.insert(archive_path, layer);
             } else if let Some(c) = Unsupported::of(&head) {
                 compressed.insert(archive_path, c);
-                rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
+                rootfs.add_file(path.clone(), tree::wanted(&path), rest);
             } else {
                 // A config or manifest blob, or a filesystem's oddly named file.
-                rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
+                rootfs.add_file(path.clone(), tree::wanted(&path), rest);
             }
             continue;
         }
@@ -282,12 +281,12 @@ fn read_layer(reader: impl Read) -> io::Result<Tree> {
     let mut tree = Tree::default();
     for entry in archive.entries()? {
         let entry = entry?;
-        let path = tree::normalize(&entry.path_bytes());
-        let (dir, name) = tree::split_last(&path);
+        let path = TreePath::new(&entry.path_bytes());
+        let name = path.file_name();
         if name == b".wh..wh..opq" {
-            tree.opaque.push(dir.into());
+            tree.opaque.insert(path.parent());
         } else if let Some(hidden) = name.strip_prefix(b".wh.") {
-            tree.whiteouts.push(tree::join(dir, hidden));
+            tree.whiteouts.insert(path.parent().child(hidden));
         } else {
             add_entry(&mut tree, path, entry, Dirs::Keep)?;
         }
@@ -304,7 +303,7 @@ enum Dirs {
 }
 
 /// Record one tar entry in `tree`.
-fn add_entry<R: Read>(tree: &mut Tree, path: RawPath, entry: tar::Entry<'_, R>, dirs: Dirs) -> io::Result<()> {
+fn add_entry<R: Read>(tree: &mut Tree, path: TreePath, entry: tar::Entry<'_, R>, dirs: Dirs) -> io::Result<()> {
     let ty = entry.header().entry_type();
     if path == "/" {
         return Ok(());
@@ -320,13 +319,12 @@ fn add_entry<R: Read>(tree: &mut Tree, path: RawPath, entry: tar::Entry<'_, R>, 
     } else if ty.is_hard_link() {
         // A hard link names an earlier entry: share what was kept of it.
         tree.files_seen += 1;
-        let target = entry.link_name_bytes().map(|t| tree::normalize(&t));
+        let target = entry.link_name_bytes().map(|t| TreePath::new(&t));
         if let Some(file) = target.and_then(|t| tree.files.get(&t).cloned()) {
             tree.files.insert(path, file);
         }
     } else if ty.is_file() {
-        let len = entry.size();
-        tree.add_file(path.clone(), tree::wanted(&path), entry, Some(len));
+        tree.add_file(path.clone(), tree::wanted(&path), entry);
     }
     Ok(())
 }
@@ -365,7 +363,7 @@ mod tests {
     }
 
     fn paths(t: &Tree) -> Vec<String> {
-        t.files.keys().chain(t.symlinks.keys()).map(RawPath::to_string).collect()
+        t.files.keys().chain(t.symlinks.keys()).map(TreePath::to_string).collect()
     }
 
     const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use itertools::Itertools as _;
 use serde::Serialize;
@@ -62,6 +64,8 @@ pub enum LoadError {
     Tar(PathBuf, #[source] TarError),
     #[error("{0}: {1}-compressed, which can't be read yet; decompress it first")]
     Compressed(PathBuf, compression::Unsupported),
+    #[error("{0}: {1}")]
+    Spool(PathBuf, #[source] SpoolError),
     #[error("{0}: not a directory, TZif file, zip or tar archive")]
     UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
@@ -561,6 +565,62 @@ impl fmt::Display for Origin {
     }
 }
 
+/// Why a stream couldn't be kept in a temporary file.
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    #[error(transparent)]
+    Read(io::Error),
+    #[error("cannot keep it in a temporary file in {dir}: {source}", dir = Escaped::path(dir))]
+    Write {
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// A stream's bytes in a temporary file, deleted already, and read from the start: for
+/// what has to be read out of order, as a zip is, from its directory at the end, without
+/// holding it all in memory.
+pub fn spooled(mut reader: impl Read) -> Result<File, SpoolError> {
+    let dir = std::env::temp_dir();
+    let write = |source| SpoolError::Write { dir: dir.clone(), source };
+    let mut file = anonymous_file(&dir).map_err(write)?;
+    let mut buf = vec![0; 64 << 10];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SpoolError::Read(e)),
+        };
+        // A reader gives no more bytes than there is room for.
+        let Some(read) = buf.get(..n) else {
+            return Err(SpoolError::Read(io::Error::other("a read claimed more bytes than it had room for")));
+        };
+        file.write_all(read).map_err(write)?;
+    }
+    file.rewind().map_err(write)?;
+    Ok(file)
+}
+
+/// A new file in `dir`, open for reading and writing, and already removed from it.
+fn anonymous_file(dir: &Path) -> io::Result<File> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".tzdata-{pid}-{n}"));
+        match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => {
+                fs::remove_file(&path)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Load a zoneinfo directory, a zip or tar archive of TZif files, or a single TZif file
 /// (whose zone is named after the file). An archive holding several zoneinfo trees
 /// yields its largest.
@@ -585,11 +645,12 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
     if meta.is_file() {
         load_file(path, file, window)
     } else {
-        // A pipe, say: zips are read from their end, so it is read whole.
-        let mut bytes = Vec::new();
-        let mut file = file;
-        file.read_to_end(&mut bytes).map_err(io_err)?;
-        load_file(path, io::Cursor::new(bytes), window)
+        // A pipe, say, which can't be read again from the start as each format is tried.
+        let file = spooled(file).map_err(|e| match e {
+            SpoolError::Read(e) => io_err(e),
+            e @ SpoolError::Write { .. } => LoadError::Spool(path.to_path_buf(), e),
+        })?;
+        load_file(path, file, window)
     }
 }
 
@@ -965,6 +1026,24 @@ mod tests {
             let loaded = load_path(path, Window::default()).unwrap();
             assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), expected, "{}", path.display());
         }
+    }
+
+    /// A stream kept in a temporary file reads back whole, from the start, and leaves
+    /// nothing behind.
+    #[test]
+    fn spools_streams() {
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut file = spooled(&bytes[..]).unwrap();
+        let mut back = Vec::new();
+        file.read_to_end(&mut back).unwrap();
+        assert_eq!(back, bytes);
+        let pid = std::process::id();
+        let left = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&format!(".tzdata-{pid}-")))
+            .count();
+        assert_eq!(left, 0);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Contents, Group, P
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::icu;
-use crate::tree::{self, File, Tree};
+use crate::tree::{self, File, Tree, TreePath};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -72,18 +72,18 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
     // Contents lent by the tree, not copied.
     let mut tzif: Vec<ArchiveEntry<&[u8]>> = Vec::new();
     // A tree path below the root, as an archive entry's: without the leading `/`.
-    let relative = |path: &RawPath| RawPath::from(path.strip_prefix(b"/").unwrap_or(path));
+    let relative = |path: &TreePath| RawPath::from(path.relative());
     for (path, file) in &tree.files {
-        let name = tree::file_name(path);
+        let name = path.file_name();
         match &**file {
             File::Tzif(bytes) => tzif.push((relative(path), Ok(bytes))),
             File::Text(text) if name == b"postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
             File::Text(_) | File::NotTzif => {}
-            File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone())),
+            File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone().into())),
             File::Icu => {
                 let version = icu::data_file_major_version(name);
                 out.copies.push(TzdataCopy {
-                    location: path.clone(),
+                    location: path.clone().into(),
                     kind: CopyKind::Icu,
                     releases: vec![],
                     zone_count: 0,
@@ -103,11 +103,11 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                 let lent = entries.iter().map(|(path, contents)| (path.clone(), lend(contents)));
                 for group in source::group_entries(lent) {
                     let location =
-                        if group.root.is_empty() { path.clone() } else { tree::in_archive(path, &group.root) };
+                        if group.root.is_empty() { path.clone().into() } else { tree::in_archive(path, &group.root) };
                     let Some(mut copy) = tree_copy(group, copy_kind, window) else { continue };
                     copy.location = location;
                     if *kind == ArchiveKind::Zip {
-                        let update_bash = tree::join(path, b"../update.bash");
+                        let update_bash = path.join(b"../update.bash");
                         copy.releases = tree.text(&update_bash).and_then(source::go_release).into_iter().collect();
                     }
                     out.copies.push(copy);
@@ -132,10 +132,10 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
     }
 
     for group in source::group_entries(tzif) {
-        let dir = tree::normalize(&group.root);
+        let dir = TreePath::new(&group.root);
         let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
-        copy.releases = source::releases_from(|rel| tree.text(&tree::join(&dir, rel.as_bytes())).map(str::to_string));
-        copy.location = dir;
+        copy.releases = source::releases_from(|rel| tree.text(&dir.join(rel.as_bytes())).map(str::to_string));
+        copy.location = dir.into();
         out.copies.push(copy);
     }
     out.copies.sort_by(|a, b| a.location.cmp(&b.location));
@@ -179,7 +179,7 @@ fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: RawPa
 }
 
 /// `timezone` and `log_timezone` settings in postgresql.conf.
-fn postgres_zones(text: &str, location: &RawPath) -> Vec<ConfiguredZone> {
+fn postgres_zones(text: &str, location: &TreePath) -> Vec<ConfiguredZone> {
     text.lines()
         .filter_map(|line| {
             let line = line.split('#').next()?.trim();
@@ -202,7 +202,7 @@ mod tests {
     fn postgres() {
         let z = postgres_zones(
             "#timezone = 'UTC'\ntimezone = 'Europe/Kyiv'  # set by initdb\nlog_timezone='Etc/UTC'\n",
-            &"/p".into(),
+            &TreePath::new(b"/p"),
         );
         assert_eq!(z.len(), 2);
         assert_eq!(z[0].zone, "Europe/Kyiv");
@@ -219,14 +219,14 @@ mod tests {
         let footer = Some(tzdata_model::PosixTz::parse("UTC0").unwrap());
         let bytes = Tzif::new(Version::V2, vec![], vec![utc], vec![], footer).unwrap().to_bytes();
         let mut tree = Tree::default();
-        tree.files.insert("/usr/share/zoneinfo/Etc/UTC".into(), Arc::new(File::Tzif(bytes)));
+        tree.files.insert(TreePath::new(b"/usr/share/zoneinfo/Etc/UTC"), Arc::new(File::Tzif(bytes)));
         for (link, target) in [
             ("/usr/share/zoneinfo/UTC", "Etc/UTC"),
             ("/etc/localtime", "/etc/tz/current"),
             ("/etc/tz/current", "/usr/share/zoneinfo/Etc/UTC"),
             ("/opt/app/zones/UTC", "/usr/share/zoneinfo/Etc/UTC"),
         ] {
-            tree.symlinks.insert(link.into(), target.into());
+            tree.symlinks.insert(TreePath::new(link.as_bytes()), target.into());
         }
         let copies = scan(&tree, Window::default()).copies;
         let found: Vec<(String, usize)> = copies.iter().map(|c| (c.location.to_string(), c.zone_count)).collect();

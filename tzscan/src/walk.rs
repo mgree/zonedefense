@@ -13,7 +13,7 @@
 //! Symlinks are recorded, never followed: what a link points at is found where it is.
 
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
@@ -30,7 +30,7 @@ use tzdata_formats::path::RawPath;
 use tzdata_formats::source::ArchiveKind;
 
 use crate::queue::{MayRetry, Outcome, WorkQueue};
-use crate::tree::{self, Tree};
+use crate::tree::{self, Tree, TreePath};
 
 /// Raise the soft limit on open files to the hard limit. The walk keeps a directory open
 /// while any of its subdirectories waits to be read, so it holds open about as many
@@ -76,7 +76,7 @@ enum Item {
 /// A directory still to read, and its path in the tree.
 struct Dir {
     name: Name,
-    path: RawPath,
+    path: TreePath,
     /// Whether it may be reached through a symlink: only the root may.
     follow: bool,
 }
@@ -84,7 +84,7 @@ struct Dir {
 /// A file put off, its path in the tree, and what to read of it.
 struct File {
     name: Name,
-    path: RawPath,
+    path: TreePath,
     wanted: tree::Wanted,
 }
 
@@ -150,10 +150,10 @@ fn out_of_fds(e: rustix::io::Errno) -> bool {
 const DIR_BUFFER: usize = 64 << 10;
 
 /// Read the tree under `root`, skipping `skip` (tree paths: absolute within the root).
-pub fn walk(root: &Path, skip: &HashSet<RawPath>, jobs: NonZeroUsize) -> Tree {
+pub fn walk(root: &Path, skip: &HashSet<TreePath>, jobs: NonZeroUsize) -> Tree {
     // Paths from the command line and from the kernel are C strings.
     let name = CString::new(root.as_os_str().as_bytes()).expect("a path from the command line has no NUL");
-    let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: "/".into(), follow: true })]);
+    let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: TreePath::root(), follow: true })]);
     let trees: Vec<Tree> = thread::scope(|s| {
         let workers: Vec<_> = (0..jobs.get())
             .map(|_| {
@@ -181,18 +181,13 @@ pub fn walk(root: &Path, skip: &HashSet<RawPath>, jobs: NonZeroUsize) -> Tree {
     out
 }
 
-fn child_path(dir: &[u8], name: &CStr) -> RawPath {
-    let name = name.to_bytes();
-    RawPath::from(if dir == b"/" { [dir, name].concat() } else { [dir, b"/", name].concat() })
-}
-
 /// Record the entries of one directory in `tree`, and return its subdirectories, and
 /// the files that couldn't be opened for want of file descriptors. A directory that
 /// can't be opened for want of them is put off, if it may be.
 fn read_dir(
     dir: Dir,
     may_retry: Option<MayRetry>,
-    skip: &HashSet<RawPath>,
+    skip: &HashSet<TreePath>,
     tree: &mut Tree,
     buf: &mut Vec<u8>,
 ) -> Outcome<Item> {
@@ -223,7 +218,7 @@ fn read_dir(
         if name == c"." || name == c".." {
             continue;
         }
-        let path = child_path(&dir.path, name);
+        let path = dir.path.child(name.to_bytes());
         if skip.contains(&path) {
             continue;
         }
@@ -287,11 +282,11 @@ fn read_file(file: File, may_retry: Option<MayRetry>, tree: &mut Tree) -> Outcom
 }
 
 /// Record a file in `tree`, or why it couldn't be opened.
-fn add_file(tree: &mut Tree, path: RawPath, wanted: tree::Wanted, opened: rustix::io::Result<OwnedFd>) {
+fn add_file(tree: &mut Tree, path: TreePath, wanted: tree::Wanted, opened: rustix::io::Result<OwnedFd>) {
     match opened {
         // A zip on disk can be read in place, without loading it whole.
         Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => tree.add_zip_file(path, fs::File::from(file)),
-        Ok(file) => tree.add_file(path, wanted, fs::File::from(file), None),
+        Ok(file) => tree.add_file(path, wanted, fs::File::from(file)),
         Err(e) => {
             tree.files_seen += 1;
             tree.unreadable.push((path, io::Error::from(e).into()));
@@ -340,7 +335,7 @@ pub struct SkippedMount {
     pub fs_type: String,
     /// Its path in the tree.
     #[serde(skip)]
-    pub tree_path: RawPath,
+    pub tree_path: TreePath,
 }
 
 /// The mount points strictly below `root` whose filesystem type is in
@@ -358,7 +353,7 @@ fn mounts_to_skip(table: &[u8], root: &Path, include: &[String]) -> Vec<SkippedM
                 .strip_prefix(root)
                 .ok()
                 .filter(|rel| !rel.as_os_str().is_empty())?;
-            let tree_path = tree::normalize(rel.as_os_str().as_bytes());
+            let tree_path = TreePath::new(rel.as_os_str().as_bytes());
             Some(SkippedMount { path, fs_type, tree_path })
         })
         .collect()
@@ -467,11 +462,11 @@ mod tests {
         assert_eq!(unescape(br"\134040"), br"\040");
     }
 
-    fn skip(paths: &[&str]) -> HashSet<RawPath> {
-        paths.iter().map(|&p| p.into()).collect()
+    fn skip(paths: &[&str]) -> HashSet<TreePath> {
+        paths.iter().map(|p| TreePath::new(p.as_bytes())).collect()
     }
 
-    fn walk(root: &Path, skip: &HashSet<RawPath>, jobs: usize) -> Tree {
+    fn walk(root: &Path, skip: &HashSet<TreePath>, jobs: usize) -> Tree {
         super::walk(root, skip, NonZeroUsize::new(jobs).unwrap())
     }
 
@@ -500,7 +495,7 @@ mod tests {
 
     /// What walkdir, an independent walker, finds under `root`: TZif files, symlinks and
     /// their targets, and how many non-directories there are.
-    fn walkdir_view(root: &Path) -> (Vec<RawPath>, Vec<(RawPath, RawPath)>, u64) {
+    fn walkdir_view(root: &Path) -> (Vec<TreePath>, Vec<(TreePath, RawPath)>, u64) {
         let (mut tzif, mut links, mut seen) = (Vec::new(), Vec::new(), 0);
         for e in walkdir::WalkDir::new(root).follow_links(false) {
             let e = e.unwrap();
@@ -508,7 +503,7 @@ mod tests {
             if ty.is_dir() {
                 continue;
             }
-            let at = RawPath::from([b"/", e.path().strip_prefix(root).unwrap().as_os_str().as_bytes()].concat());
+            let at = TreePath::new(e.path().strip_prefix(root).unwrap().as_os_str().as_bytes());
             if ty.is_symlink() {
                 seen += 1;
                 let target = fs::read_link(e.path()).unwrap();
@@ -542,12 +537,12 @@ mod tests {
             .unwrap();
         }
         let tree = walk(root, &HashSet::new(), 2);
-        let mut expected: Vec<RawPath> = names.iter().map(|n| RawPath::from([b"/", *n].concat())).collect();
+        let mut expected: Vec<TreePath> = names.iter().map(|n| TreePath::root().child(n)).collect();
         expected.sort();
         assert_eq!(tree.files.keys().cloned().collect::<Vec<_>>(), expected);
         assert_eq!(tree.symlinks.len(), 3);
         assert_eq!(tree.files_seen, 6);
-        let shown: Vec<String> = tree.files.keys().map(RawPath::to_string).collect();
+        let shown: Vec<String> = tree.files.keys().map(TreePath::to_string).collect();
         assert_eq!(shown, [r"/bad\\xff", r"/bad\xfe", r"/bad\xff"]);
     }
 

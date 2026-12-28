@@ -31,7 +31,7 @@ use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 use crate::inuse::InUse;
 use crate::scan::{CopyKind, Scan};
 use crate::stream::{StreamError, Tool};
-use crate::tree::Unreadable;
+use crate::tree::{TreePath, Unreadable};
 use crate::walk::SkippedMount;
 
 /// Find every copy of time zone data on a system and report where copies disagree.
@@ -205,7 +205,7 @@ struct ProblemReport<'a> {
 
 /// A file or directory that couldn't be read, so the scan may have missed what it holds.
 struct UnreadableReport<'a> {
-    path: &'a RawPath,
+    path: &'a TreePath,
     error: &'a Unreadable,
 }
 
@@ -296,7 +296,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let now = opts.now;
 
     // Excluded paths as the tree sees them: absolute within the root.
-    let excludes: Vec<RawPath> = cli.exclude.iter().map(|x| tree::normalize(x.as_os_str().as_bytes())).collect();
+    let excludes: Vec<TreePath> = cli.exclude.iter().map(|x| TreePath::new(x.as_os_str().as_bytes())).collect();
     let mut notes = Vec::new();
     if let Err(e) = walk::raise_open_file_limit() {
         notes.push(e.to_string());
@@ -322,7 +322,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             Ok(mounts) => skipped_mounts = mounts,
             Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
         }
-        let mut skip: HashSet<RawPath> = excludes.iter().cloned().collect();
+        let mut skip: HashSet<TreePath> = excludes.iter().cloned().collect();
         skip.extend(skipped_mounts.iter().map(|m| m.tree_path.clone()));
         let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
@@ -499,13 +499,11 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable.len());
     if !r.unreadable.is_empty() {
         // By directory, most first: which parts of the system the scan couldn't see.
-        let by_dir = r.unreadable.iter().counts_by(|u| tree::split_last(u.path).0);
-        let by_dir: Vec<(&[u8], usize)> =
-            by_dir.into_iter().sorted_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0))).collect();
-        let shown = by_dir.iter().take(UNREADABLE_SHOWN).format_with(", ", |(dir, n), f| {
-            let dir = Escaped(dir);
-            f(&format_args!("{dir} ({n})"))
-        });
+        let by_dir = r.unreadable.iter().counts_by(|u| u.path.parent());
+        let by_dir: Vec<(TreePath, usize)> =
+            by_dir.into_iter().sorted_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))).collect();
+        let shown =
+            by_dir.iter().take(UNREADABLE_SHOWN).format_with(", ", |(dir, n), f| f(&format_args!("{dir} ({n})")));
         let _ = write!(out, "unreadable, by directory: {shown}");
         if by_dir.len() > UNREADABLE_SHOWN {
             let more = by_dir.len() - UNREADABLE_SHOWN;
