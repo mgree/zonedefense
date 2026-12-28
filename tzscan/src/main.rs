@@ -4,6 +4,7 @@
 mod icu;
 mod inuse;
 mod queue;
+mod sarif;
 mod scan;
 mod stream;
 mod tree;
@@ -15,13 +16,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::{ArgGroup, Parser};
+use clap::{ArgGroup, Parser, ValueEnum};
 use itertools::Itertools as _;
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_cli::{ArgsError, CompareArgs, Format};
+use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
-use tzdata_formats::source::{EntryError, LoadError, load_path, releases_disagree};
+use tzdata_formats::source::{EntryError, LoadError, Release, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
@@ -87,11 +88,21 @@ struct Cli {
     /// Fail if a partial copy lacks a zone in use.
     #[arg(long)]
     strict_partial: bool,
+    /// Specify the output format: text, or SARIF 2.1.0 (JSON), which holds everything
+    /// the scan found.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
     /// Print how long each phase took to standard error, for finding bottlenecks.
     #[arg(long, hide = true)]
     timings: bool,
     #[command(flatten)]
     args: CompareArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Text,
+    Sarif,
 }
 
 /// How long each phase of a run took, printed to standard error with `--timings`.
@@ -145,44 +156,59 @@ fn display<T: fmt::Display, S: serde::Serializer>(value: &T, s: S) -> Result<S::
     s.collect_str(value)
 }
 
+/// A copy of time zone data: SARIF artifact properties.
 #[derive(Serialize)]
 struct CopyReport<'a> {
     location: &'a str,
     kind: CopyKind,
-    /// The most trusted release label, and where it was found.
+    /// The most trusted release label.
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<&'a str>,
-    version_source: Option<String>,
-    /// Every release label found: label and where.
-    releases: Vec<(&'a str, String)>,
+    /// Every release label found, most trusted first.
+    releases: Vec<ReleaseReport<'a>>,
     /// Whether the labels name different releases, as after a partial upgrade.
     releases_disagree: bool,
     zones: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint: Option<ContentHash>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<&'a str>,
     is_reference: bool,
     /// Same content as the reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
     matches_reference: Option<bool>,
     /// The copy's release label differs from the reference's, for copies whose content
     /// is not compared yet.
     label_differs: bool,
     /// Under half the reference's zones; see [`Coverage`].
     partial: bool,
-    /// Entries that looked like zones but couldn't be read.
+    /// Entries that looked like zones but couldn't be read: SARIF results of their own.
+    #[serde(skip)]
     problems: Vec<ProblemReport<'a>>,
 }
 
+/// A release label and where it was found.
 #[derive(Serialize)]
+struct ReleaseReport<'a> {
+    label: &'a str,
+    #[serde(serialize_with = "display")]
+    source: &'a ReleaseSource,
+}
+
+impl<'a> ReleaseReport<'a> {
+    fn new(Release { label, source }: &'a Release) -> Self {
+        ReleaseReport { label, source }
+    }
+}
+
 struct ProblemReport<'a> {
     name: &'a str,
-    #[serde(serialize_with = "display")]
     error: &'a EntryError,
 }
 
 /// A file or directory that couldn't be read, so the scan may have missed what it holds.
-#[derive(Serialize)]
 struct UnreadableReport<'a> {
     path: &'a str,
-    #[serde(serialize_with = "display")]
     error: &'a Unreadable,
 }
 
@@ -206,7 +232,6 @@ struct Coverage {
 
 const COVERAGE_NAMES: usize = 12;
 
-#[derive(Serialize)]
 struct Finding<'a> {
     copy: &'a str,
     is_reference: bool,
@@ -214,13 +239,10 @@ struct Finding<'a> {
     counts: Vec<(DifferenceSeverity, usize)>,
     /// Differences in zones in use (every zone with --all-zones).
     reported: Vec<ZoneDiff>,
-    #[serde(skip)]
     diff: TzdbDiff,
 }
 
-#[derive(Serialize)]
 struct Report<'a> {
-    #[serde(serialize_with = "display")]
     scanned: Scanned,
     files_seen: u64,
     unreadable: Vec<UnreadableReport<'a>>,
@@ -251,7 +273,7 @@ enum Error {
     Reference(#[source] LoadError),
     #[error(transparent)]
     Stream(#[from] StreamError),
-    #[error("cannot write the JSON report: {0}")]
+    #[error("cannot write the SARIF report: {0}")]
     Json(#[from] serde_json::Error),
 }
 
@@ -346,8 +368,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             location: &copy.location,
             kind: copy.kind,
             version: label,
-            version_source: copy.releases.first().map(|r| r.source.to_string()),
-            releases: copy.releases.iter().map(|r| (r.label.as_str(), r.source.to_string())).collect(),
+            releases: copy.releases.iter().map(ReleaseReport::new).collect(),
             releases_disagree: releases_disagree(&copy.releases),
             zones: copy.zone_count,
             fingerprint: fp,
@@ -426,8 +447,8 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         copies,
         findings,
     };
-    match cli.args.format {
-        Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+    match cli.format {
+        Format::Sarif => println!("{}", serde_json::to_string_pretty(&sarif::log(&report, &cli))?),
         Format::Text => print!("{}", text(&report, &cli, &in_use_names, reference)),
     }
     timings.done("report");
@@ -470,7 +491,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             let more = by_dir.len() - UNREADABLE_SHOWN;
             let _ = write!(out, ", and {more} more directories");
         }
-        let _ = writeln!(out, " (see --format json)");
+        let _ = writeln!(out, " (see --format sarif)");
     }
     if !r.skipped_mounts.is_empty() {
         let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type }, f| {
@@ -527,7 +548,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             }
         };
         let status = if c.releases_disagree {
-            let labels: Vec<String> = c.releases.iter().map(|(l, src)| format!("{l} ({src})")).collect();
+            let labels: Vec<String> = c.releases.iter().map(|r| format!("{} ({})", r.label, r.source)).collect();
             format!("{status}; release labels disagree: {}", labels.join(", "))
         } else {
             status

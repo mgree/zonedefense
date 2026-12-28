@@ -1,10 +1,11 @@
 //! Command-line options shared by tzdiff and tzscan: the comparison window, the time
-//! differences are classified against, the output format, and which differences fail.
+//! differences are classified against, and which differences fail. Each tool has its
+//! own output formats.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clap::{Args, ValueEnum};
+use clap::Args;
 use itertools::Itertools as _;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, UnknownSeverity};
@@ -28,9 +29,6 @@ pub struct CompareArgs {
     /// Past differences ending within this many years count as "recent".
     #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
     pub recent_years: u32,
-    /// Specify the output format.
-    #[arg(long, value_enum, default_value_t = Format::Text)]
-    pub format: Format,
     /// Exit 1 if a reported difference has one of these severities: current, future,
     /// limit-2038, missing, alias, recent, past, historical or metadata; or actionable
     /// (current through alias), any, or never. Repeatable, or separate with commas.
@@ -42,12 +40,6 @@ pub struct CompareArgs {
     /// Divergent intervals to show per zone in text output.
     #[arg(long, default_value_t = 3)]
     pub max_intervals: usize,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Format {
-    Text,
-    Json,
 }
 
 /// The years the civil-date code is tested over.

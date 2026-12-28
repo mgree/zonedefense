@@ -5,11 +5,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use itertools::Itertools as _;
 use serde::Serialize;
 use thiserror::Error;
-use tzdata_cli::{ArgsError, CompareArgs, Format};
+use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Side, TzdbDiff, compare_tzdbs, render};
 use tzdata_formats::source::{
     EntryError, LoadError, Loaded, Origin, ReleaseSource, TreeRoot, load_path, releases_disagree,
@@ -34,8 +34,17 @@ struct Cli {
     /// Compare only this zone; repeatable to specify multiple zones of interest.
     #[arg(long = "zone", value_name = "NAME")]
     zones: Vec<String>,
+    /// Specify the output format.
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
     #[command(flatten)]
     args: CompareArgs,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    Text,
+    Json,
 }
 
 #[derive(Serialize)]
@@ -160,7 +169,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         counts: DifferenceSeverity::ALL.iter().map(|&c| (c, diff.count(c))).filter(|(_, n)| *n > 0).collect(),
         result: &diff,
     };
-    match cli.args.format {
+    match cli.format {
         Format::Json => {
             let json = serde_json::to_string_pretty(&report)?;
             println!("{json}");

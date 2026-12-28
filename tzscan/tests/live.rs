@@ -59,9 +59,9 @@ fn require(tool: &str) {
     assert!(found, "{tool} is not on PATH; these tests need it");
 }
 
-/// Run tzscan and return its JSON report; differences are fine, errors are not.
+/// Run tzscan and return its SARIF report; differences are fine, errors are not.
 fn tzscan(args: &[&str]) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--format", "json"]).args(args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--format", "sarif"]).args(args).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(matches!(out.status.code(), Some(0 | 1)), "tzscan {args:?} failed: {stderr}");
     serde_json::from_slice(&out.stdout).unwrap()
@@ -69,9 +69,10 @@ fn tzscan(args: &[&str]) -> Value {
 
 /// Every copy found: location to kind, content and release label.
 fn copies(report: &Value) -> BTreeMap<String, (Value, Value, Value)> {
-    let copies = report["copies"].as_array().unwrap();
+    let copies = report["runs"][0]["artifacts"].as_array().unwrap();
     copies
         .iter()
+        .map(|a| &a["properties"])
         .map(|c| {
             let location = c["location"].as_str().unwrap().to_string();
             (location, (c["kind"].clone(), c["fingerprint"].clone(), c["version"].clone()))

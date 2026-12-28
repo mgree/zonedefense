@@ -66,6 +66,27 @@ impl DifferenceSeverity {
             DifferenceSeverity::Metadata => "metadata",
         }
     }
+
+    /// What a difference of this severity means, in a sentence.
+    pub fn description(self) -> &'static str {
+        match self {
+            DifferenceSeverity::Current => "The copies give different UTC offsets right now.",
+            DifferenceSeverity::Future => {
+                "The copies will give different UTC offsets in the future: a rule change one of them lacks."
+            }
+            DifferenceSeverity::Limit2038 => {
+                "Future differences that start in 2038 because one copy is 32-bit data with no rule for later times."
+            }
+            DifferenceSeverity::Missing => "The zone exists in only one copy.",
+            DifferenceSeverity::Alias => {
+                "The zone exists in only one copy under this name, and the other has it under a name the tz database links to it."
+            }
+            DifferenceSeverity::Recent => "The copies disagreed in the recent past: one lacks a correction.",
+            DifferenceSeverity::Past => "The copies disagree about older times since 1970.",
+            DifferenceSeverity::Historical => "The copies disagree only about times before 1970.",
+            DifferenceSeverity::Metadata => "Same UTC offsets throughout; only abbreviations or DST flags differ.",
+        }
+    }
 }
 
 /// `current`, `limit-2038` and so on, in text and JSON alike. Honors width and alignment

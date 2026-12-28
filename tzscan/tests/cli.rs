@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use itertools::Itertools as _;
 use serde_json::Value;
 
 fn testdata(p: &str) -> PathBuf {
@@ -65,7 +66,7 @@ fn tzscan(args: &[&str]) -> (i32, Value) {
 /// Run tzscan with `input` on standard input.
 fn tzscan_with_input(args: &[&str], input: &[u8]) -> (i32, Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tzscan"))
-        .args(["--now", "2026-12-21", "--format", "json"])
+        .args(["--now", "2026-12-21", "--format", "sarif"])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -82,15 +83,61 @@ fn tzscan_with_input(args: &[&str], input: &[u8]) -> (i32, Value) {
     (out.status.code().unwrap(), report)
 }
 
+/// The one run of a SARIF log.
+fn run(r: &Value) -> &Value {
+    assert_eq!(r["version"], "2.1.0");
+    let runs = r["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    &runs[0]
+}
+
+/// The copies found: their properties, from the run's artifacts.
+fn copies(r: &Value) -> Vec<&Value> {
+    run(r)["artifacts"].as_array().unwrap().iter().map(|a| &a["properties"]).collect()
+}
+
+/// Every result: the copy it is about, its rule, and its zone, if it is about one.
+fn results(r: &Value) -> Vec<(String, String, String)> {
+    let copies = copies(r);
+    let mut out: Vec<(String, String, String)> = run(r)["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            let location = &x["locations"][0];
+            let index = location["physicalLocation"]["artifactLocation"]["index"].as_u64().unwrap() as usize;
+            let zone = location["logicalLocations"][0]["name"].as_str().unwrap_or("");
+            let copy = copies[index]["location"].as_str().unwrap();
+            (copy.to_string(), x["ruleId"].as_str().unwrap().to_string(), zone.to_string())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The result about `zone` in `copy` under `rule`.
+fn result<'a>(r: &'a Value, copy: &str, rule: &str, zone: &str) -> &'a Value {
+    let copies = copies(r);
+    let found = run(r)["results"].as_array().unwrap().iter().find(|x| {
+        let location = &x["locations"][0];
+        let index = location["physicalLocation"]["artifactLocation"]["index"].as_u64().unwrap() as usize;
+        x["ruleId"] == rule
+            && copies[index]["location"] == copy
+            && location["logicalLocations"][0]["name"].as_str().unwrap_or("") == zone
+    });
+    found.unwrap_or_else(|| panic!("no {rule} result for {zone:?} in {copy}: {r:#}"))
+}
+
 fn check(code: i32, r: &Value) {
     assert_eq!(code, 1, "{r:#}");
-    assert_eq!(r["reference"], "/usr/share/zoneinfo");
-    assert_eq!(r["reference_version"], "2026f");
-    let in_use: Vec<&str> = r["in_use"].as_array().unwrap().iter().map(|u| u["zone"].as_str().unwrap()).collect();
+    let props = &run(r)["properties"];
+    assert_eq!(props["reference"], "/usr/share/zoneinfo");
+    assert_eq!(props["reference_version"], "2026f");
+    let in_use: Vec<&str> = props["in_use"].as_array().unwrap().iter().map(|u| u["zone"].as_str().unwrap()).collect();
     assert_eq!(in_use, vec!["America/Winnipeg", "Europe/Kiev"]);
 
-    let copies = r["copies"].as_array().unwrap();
-    let copy = |loc: &str| copies.iter().find(|c| c["location"] == loc).unwrap_or_else(|| panic!("no {loc}: {r:#}"));
+    let copies = copies(r);
+    let copy = |loc: &str| *copies.iter().find(|c| c["location"] == loc).unwrap_or_else(|| panic!("no {loc}: {r:#}"));
     // /etc/localtime is a default, not a copy of its own.
     assert!(copies.iter().all(|c| c["location"] != "/etc"), "{r:#}");
     let go = copy("/usr/local/go/lib/time/zoneinfo.zip");
@@ -103,38 +150,46 @@ fn check(code: i32, r: &Value) {
     let pytz = copy("/opt/app/lib/python3.12/site-packages/pytz/zoneinfo");
     assert_eq!(pytz["version"], "2024a");
     assert_eq!(pytz["releases_disagree"], true);
-    assert_eq!(pytz["releases"][1], serde_json::json!(["2023c", "../__init__.py OLSON_VERSION"]));
+    assert_eq!(pytz["releases"][1], serde_json::json!({"label": "2023c", "source": "../__init__.py OLSON_VERSION"}));
     assert_eq!(copy("/usr/share/zoneinfo")["releases_disagree"], false);
 
-    let findings = r["findings"].as_array().unwrap();
-    let reported = |f: &Value| -> Vec<(String, String)> {
-        f["reported"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| (d["name"].as_str().unwrap().to_string(), d["severity"].as_str().unwrap().to_string()))
-            .collect()
-    };
-    let pairs = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-    let finding = |loc: &str| findings.iter().find(|f| f["copy"] == loc).unwrap_or_else(|| panic!("no {loc}: {r:#}"));
-    assert_eq!(findings.len(), 3, "{r:#}");
+    let (pytz, go, jdk, system) = (
+        "/opt/app/lib/python3.12/site-packages/pytz/zoneinfo",
+        "/usr/local/go/lib/time/zoneinfo.zip",
+        "/usr/lib/jvm/jdk-17/lib/tzdb.dat",
+        "/usr/share/zoneinfo",
+    );
+    let expected: Vec<(String, String, String)> = [
+        (pytz, "difference-alias", "Europe/Kiev"),
+        (pytz, "difference-current", "America/Winnipeg"),
+        (pytz, "release-labels-disagree", ""),
+        // The Go copy is a byte-for-byte subset: no differences, but it lacks the zones
+        // in use.
+        (go, "partial-copy-lacks-zone-in-use", "America/Winnipeg"),
+        (go, "partial-copy-lacks-zone-in-use", "Europe/Kiev"),
+        (jdk, "release-differs-from-reference", ""),
+        // postgresql.conf names Europe/Kiev, which the system copy lacks.
+        (system, "difference-missing", "Europe/Kiev"),
+    ]
+    .iter()
+    .map(|(c, rule, z)| (c.to_string(), rule.to_string(), z.to_string()))
+    .sorted()
+    .collect();
+    assert_eq!(results(r), expected, "{r:#}");
 
-    let pytz = finding("/opt/app/lib/python3.12/site-packages/pytz/zoneinfo");
-    assert_eq!(reported(pytz), pairs(&[("America/Winnipeg", "current"), ("Europe/Kiev", "alias")]));
-
-    // The Go copy is a byte-for-byte subset: no differences, but its coverage is reported.
-    let go = finding("/usr/local/go/lib/time/zoneinfo.zip");
-    assert!(reported(go).is_empty());
-    assert_eq!(go["partial"]["zones"], 3);
-    assert_eq!(go["partial"]["names"], serde_json::json!(["America/New_York", "Etc/UTC", "Europe/Kyiv"]));
-    assert_eq!(go["partial"]["lacks_in_use"], serde_json::json!(["America/Winnipeg", "Europe/Kiev"]));
-
-    // postgresql.conf names Europe/Kiev, which the system copy lacks.
-    let system = finding("/usr/share/zoneinfo");
-    assert_eq!(system["is_reference"], true);
-    assert_eq!(reported(system), pairs(&[("Europe/Kiev", "missing")]));
+    let winnipeg = result(r, pytz, "difference-current", "America/Winnipeg");
+    assert_eq!(winnipeg["level"], "error");
+    assert_eq!(winnipeg["properties"]["difference"]["severity"], "current");
+    let partial = result(r, go, "partial-copy-lacks-zone-in-use", "Europe/Kiev");
+    assert_eq!(partial["level"], "warning");
+    assert_eq!(partial["properties"]["coverage"]["zones"], 3);
     assert_eq!(
-        system["reported"][0]["presence"],
+        partial["properties"]["coverage"]["names"],
+        serde_json::json!(["America/New_York", "Etc/UTC", "Europe/Kyiv"])
+    );
+    let missing = result(r, system, "difference-missing", "Europe/Kiev");
+    assert_eq!(
+        missing["properties"]["difference"]["presence"],
         serde_json::json!({"kind": "neither", "alias": {"side": "left", "name": "Europe/Kyiv"}})
     );
 }
@@ -177,7 +232,11 @@ fn scans_gzipped_tar_from_stdin() {
     gz.write_all(&tar_of(dir.path())).unwrap();
     let (code, r) = tzscan_with_input(&["--tar", "-"], &gz.finish().unwrap());
     check(code, &r);
-    assert_eq!(r["scanned"], "tar from standard input");
+    assert_eq!(run(&r)["invocations"][0]["properties"]["scanned"], "tar from standard input");
+    assert_eq!(
+        run(&r)["originalUriBaseIds"]["SCANROOT"],
+        serde_json::json!({"description": {"text": "tar from standard input"}})
+    );
 }
 
 /// A docker save archive of two layers: the root filesystem plus a stray old copy, then a
@@ -224,7 +283,7 @@ fn in_use_filter_and_fail_on() {
     fs::remove_dir_all(dir.path().join("etc/postgresql")).unwrap();
     let (code, r) = tzscan(&["--zone", "America/New_York", dir.path().to_str().unwrap()]);
     assert_eq!(code, 0, "{r:#}");
-    assert!(r["findings"].as_array().unwrap().iter().all(|f| f["reported"].as_array().unwrap().is_empty()));
+    assert!(results(&r).iter().all(|(_, rule, _)| !rule.starts_with("difference-")), "{r:#}");
     let (code, _) = tzscan(&["--all-zones", dir.path().to_str().unwrap()]);
     assert_eq!(code, 1);
     // Asia/Kolkata is the same everywhere but absent from the partial Go copy.
