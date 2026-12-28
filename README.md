@@ -3,7 +3,7 @@
 Find copies of time zone data that disagree.
 
 - `tzscan`: find every copy of tz data on a system, fingerprint each, report where copies disagree, zones in use first.
-- `tzdiff`: compare two copies of tz data and classify the differences.
+- `tzdiff`: compare a copy of tz data with a reference and classify the differences.
 
 ## Build
 
@@ -15,12 +15,13 @@ cargo test
 ## tzdiff
 
 ```sh
-tzdiff /usr/share/zoneinfo /usr/local/go/lib/time/zoneinfo.zip
-tzdiff --zone America/Winnipeg --fail-on current vendored/zoneinfo /usr/share/zoneinfo
-tzdiff --format json old/ new/
+tzdiff /usr/share/zoneinfo /usr/local/go/lib/time/zoneinfo.zip    # reference, then copy
+tzdiff --zone America/Winnipeg --fail-on current /usr/share/zoneinfo vendored/zoneinfo
+tzdiff --format sarif /usr/share/zoneinfo vendored/zoneinfo > tz.sarif
 ```
 
 - Inputs: zoneinfo directories, zip or tar(.gz) archives of TZif files, single TZif files.
+- Output: text, or SARIF 2.1.0 (`--format sarif`): the reference and the copy as artifacts, each difference a result at the copy.
 - Exit status: 0 if no difference has a severity in `--fail-on` (default `actionable`), 1 if one does, 2 on error.
 - The defaults, `localtime` and `posixrules`, are compared and listed apart from zones; they don't count toward `--fail-on`.
 

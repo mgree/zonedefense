@@ -43,10 +43,10 @@ In priority order. Tick items off in the commit that does them.
 ## 3. Useful, actionable output
 
 - [ ] Say what to do for each finding: which copy, what probably uses it, what to upgrade.
-- [ ] Document tzscan's SARIF: its rules, and the properties of artifacts and results.
+- [ ] Document tzscan's and tzdiff's SARIF: their rules, and the properties of artifacts and results.
 - [ ] Identify each copy durably: its location plus a SHA-256 of its raw bytes (for a directory, of a manifest of sorted relative paths and file SHA-256s). Content hashes only group equivalent copies within a run.
 - [x] Report in SARIF, the standard for analysis results (tzscan).
-- [ ] Consider SARIF for tzdiff too.
+- [x] Report tzdiff's comparisons in SARIF too, the left input as the reference.
 - [ ] CycloneDX output: copies as `data` components, for software bills of materials.
 - [x] Check tzscan's SARIF against the OASIS schema in the tests.
 - [ ] Order release labels (`2024a` < `2026f`) so a JDK or ICU label can be called older or newer, not just different.
