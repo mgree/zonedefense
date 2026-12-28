@@ -43,16 +43,19 @@ In priority order. Tick items off in the commit that does them.
 ## 3. Useful, actionable output
 
 - [ ] Say what to do for each finding: which copy, what probably uses it, what to upgrade.
-- [ ] Add a version number to the JSON layout and document it.
+- [ ] Document tzscan's SARIF: its rules, and the properties of artifacts and results.
 - [ ] Identify each copy durably: its location plus a SHA-256 of its raw bytes (for a directory, of a manifest of sorted relative paths and file SHA-256s). Content hashes only group equivalent copies within a run.
-- [ ] Consider SARIF or another CI-native format.
+- [x] Report in SARIF, the standard for analysis results (tzscan).
+- [ ] Consider SARIF for tzdiff too.
+- [ ] CycloneDX output: copies as `data` components, for software bills of materials.
+- [ ] Check tzscan's SARIF against the OASIS schema in the tests.
 - [ ] Order release labels (`2024a` < `2026f`) so a JDK or ICU label can be called older or newer, not just different.
 - [x] Recognize backward-compatibility names (`US/Eastern`) as aliases and name the current zone.
 - [ ] Text report:
   - [ ] cap the width of the path column
   - [ ] group copies with identical contents
   - [ ] clarify partial-copy wording ("zones in use: no differences" right after "lacks zones in use")
-  - [ ] list unreadable files, not only count them
+  - [x] list unreadable files, not only count them
 - [x] Let tzscan's `--fail-on` take a list of severities, as tzdiff's does: the default order doesn't suit everyone (historical analysis cares more about `recent` than `future`).
 - [ ] Decide whether a copy whose contents can't be read (such as a stale JDK) should ever fail the run.
 - [ ] Report TZif files that readers disagree about: a footer inconsistent with the last transition, a rule with no transitions, zero-based (`n`) or day-365 rule dates. See the cases in `tzdata-formats/tests/readers.rs`.
@@ -90,18 +93,21 @@ In priority order. Tick items off in the commit that does them.
   - [ ] systemd and cron settings
   - [ ] JVM `-Duser.timezone`
   - [ ] MySQL `default-time-zone`
-- [ ] Layered image tarballs (`docker save`, OCI layouts).
+- [x] Layered image tarballs (`docker save`, `podman save`).
+- [ ] OCI image layouts.
+- [ ] zstd-compressed layers and streams, with `ruzstd` (pure Rust); now named in an error.
 
 ## 5. Faster scans
 
-- [ ] Parallel directory walk.
+- [x] Parallel directory walk.
 - [ ] Skip more files by name and size before opening them.
-- [ ] Stream archives instead of reading them whole.
+- [x] Stream archives instead of reading them whole. (A zip inside a stream is still held whole while read: its directory is at its end.)
 - [ ] Progress output.
-- [ ] Extract only candidate files from images.
+- [x] Extract only candidate files from images.
 
 ## 6. Robustness
 
 - [ ] macOS and Windows: tz data locations, paths skipped on a live scan, symlinks.
-- [ ] Limits on memory, archive size (now 64 MiB) and directory size.
-- [ ] Clear reporting of permission errors and partial reads.
+- [x] No size limits: each file is read only as far as its format says.
+- [x] Clear reporting of permission errors and partial reads.
+- [ ] A hard link in a tar stream to a file tzscan didn't keep loses the file under its linked name (a hard-linked `postgresql.conf`, say). Read the tar again for the files such links name.

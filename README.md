@@ -34,9 +34,16 @@ tzscan --registry debian:trixie     # streamed with `crane export`
 tzscan --docker myapp:latest        # from the Docker daemon, with `docker save`
 tzscan --podman myapp:latest        # from podman storage, with `podman save`
 tzscan --reference ./iana-2026f/    # compare every copy with a known-good build
+tzscan --format sarif > tz.sarif    # everything found, as SARIF 2.1.0
 ```
 
-- Tars and images are streamed: nothing is unpacked to disk. Image layers are merged by tzscan.
+- Output: text, or SARIF 2.1.0 (`--format sarif`):
+  - copies are artifacts, with their release labels, zones and fingerprints
+  - findings are results, at level `error` when they fail the run
+  - unreadable paths are notifications
+- Tars and images are streamed: nothing is unpacked to disk. Image layers are merged by tzscan; concatenated tars are read whole.
+- Each file is read only as far as its format needs: a TZif file as far as its headers say, a text file for the lines tzscan uses.
+- Directories are walked by several threads, by file descriptor.
 - Directory scans skip mounts of tmpfs, network filesystems and the kernel's (`proc`, `sysfs`, ...), and list them; `--include-fs TYPE` walks one anyway.
 - Reference: `--reference`, else the root's `/usr/share/zoneinfo`, else the largest copy.
 - Zones in use: `/etc/localtime`, `/etc/timezone`, `/etc/sysconfig/clock`, `TZ` (live scans), `postgresql.conf`, `--zone`.
