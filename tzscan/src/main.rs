@@ -294,6 +294,9 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     // Excluded paths as the tree sees them: absolute within the root.
     let excludes: Vec<String> = cli.exclude.iter().map(|x| tree::normalize(&x.to_string_lossy())).collect();
     let mut notes = Vec::new();
+    if let Err(e) = walk::raise_open_file_limit() {
+        notes.push(e.to_string());
+    }
     let mut skipped_mounts = Vec::new();
     let image =
         |tool, reference: &String| (stream::from_tool(tool, reference), Scanned::Image(tool, reference.clone()));

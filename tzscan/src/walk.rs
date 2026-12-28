@@ -22,10 +22,48 @@ use std::thread;
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir};
 use serde::Serialize;
+use thiserror::Error;
 use tzdata_formats::source::ArchiveKind;
 
 use crate::queue::WorkQueue;
 use crate::tree::{self, Tree};
+
+/// Raise the soft limit on open files to the hard limit. The walk keeps a directory open
+/// while any of its subdirectories waits to be read, so it holds open about as many
+/// directories as its threads' paths are deep, all together; the usual soft limit of
+/// 1024 is too few for deep trees and many threads. A directory that can't be opened is
+/// reported as unreadable, so a limit that stays low is visible.
+pub fn raise_open_file_limit() -> Result<(), FileLimitError> {
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    let raised = rustix::process::Rlimit { current: limit.maximum, maximum: limit.maximum };
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, raised).map_err(|source| FileLimitError {
+        from: Limit(limit.current),
+        to: Limit(limit.maximum),
+        source,
+    })
+}
+
+#[derive(Debug, Error)]
+#[error("cannot raise the limit on open files from {from} to {to}: {source}")]
+pub struct FileLimitError {
+    from: Limit,
+    to: Limit,
+    #[source]
+    source: rustix::io::Errno,
+}
+
+/// A resource limit, where `None` is unlimited.
+#[derive(Debug)]
+struct Limit(Option<u64>);
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(n) => write!(f, "{n}"),
+            None => f.write_str("unlimited"),
+        }
+    }
+}
 
 /// The default number of threads: the work is mostly waiting, so more than the cores.
 pub fn default_jobs() -> usize {
@@ -264,6 +302,16 @@ fn unescape(s: &str) -> String {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    /// Raising only ever moves the soft limit up, so other tests running alongside are
+    /// unaffected.
+    #[test]
+    fn raises_the_open_file_limit_to_the_hard_limit() {
+        use rustix::process::{Resource, getrlimit};
+        raise_open_file_limit().unwrap();
+        let limit = getrlimit(Resource::Nofile);
+        assert_eq!(limit.current, limit.maximum);
+    }
 
     #[test]
     fn reads_mountinfo() {

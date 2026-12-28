@@ -116,28 +116,31 @@ mod tests {
 
     use super::*;
 
-    /// Items are tree depths: each item below `depth` adds two more.
-    fn binary_tree(depth: u8) -> impl Fn(u8) -> Vec<u8> {
-        move |d| if d < depth { vec![d + 1, d + 1] } else { vec![] }
+    /// Items are nodes of a binary tree numbered as in a heap, from 1: node `n` above
+    /// `depth` adds `2n` and `2n + 1`, so every item is distinct.
+    fn binary_tree(depth: u32) -> impl Fn(u32) -> Vec<u32> {
+        move |n| if n < 1 << depth { vec![2 * n, 2 * n + 1] } else { vec![] }
     }
 
     #[test]
     fn does_every_item_once() {
         for threads in [1, 2, 3, 8, 64] {
-            let queue = WorkQueue::new(vec![0]);
-            let done = AtomicUsize::new(0);
+            let queue = WorkQueue::new(vec![1]);
+            let done = Mutex::new(Vec::new());
             let grow = binary_tree(10);
             thread::scope(|s| {
                 for _ in 0..threads {
                     s.spawn(|| {
-                        queue.run(|d| {
-                            done.fetch_add(1, Ordering::Relaxed);
-                            grow(d)
+                        queue.run(|n| {
+                            done.lock().unwrap().push(n);
+                            grow(n)
                         })
                     });
                 }
             });
-            assert_eq!(done.into_inner(), (1 << 11) - 1, "{threads} threads");
+            let mut done = done.into_inner().unwrap();
+            done.sort_unstable();
+            assert!(done.iter().copied().eq(1..1 << 11), "{threads} threads");
         }
     }
 
@@ -160,17 +163,17 @@ mod tests {
     fn a_panic_stops_every_thread() {
         let (sent, finished) = mpsc::channel();
         thread::spawn(move || {
-            let queue = WorkQueue::new(vec![0]);
+            let queue = WorkQueue::new(vec![1]);
             let grow = binary_tree(12);
             let joined: Vec<bool> = thread::scope(|s| {
                 let workers: Vec<_> = (0..4)
                     .map(|_| {
                         s.spawn(|| {
-                            queue.run(|d| {
-                                if d == 3 {
+                            queue.run(|n| {
+                                if n == 9 {
                                     panic!("injected");
                                 }
-                                grow(d)
+                                grow(n)
                             })
                         })
                     })
@@ -189,24 +192,25 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use loom::sync::Arc;
-    use loom::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    /// `threads` threads, `initial` items to start, each splitting in two until `depth`.
-    /// Bugs in a protocol like this one show up within a few preemptions, and bounding
-    /// them keeps larger models tractable: unbounded, three threads take hours.
-    fn check(threads: usize, initial: usize, depth: u8, preemptions: Option<usize>) {
+    /// `threads` threads, `initial` trees to start, each node splitting in two until
+    /// `depth`. An item is a tree and a node in it, numbered as in a heap from 1, so every
+    /// item is distinct. Bugs in a protocol like this one show up within a few
+    /// preemptions, and bounding them keeps larger models tractable: unbounded, three
+    /// threads take hours.
+    fn check(threads: usize, initial: usize, depth: u32, preemptions: Option<usize>) {
         let mut model = loom::model::Builder::new();
         model.preemption_bound = preemptions;
         model.check(move || {
-            let queue = Arc::new(WorkQueue::new(vec![0u8; initial]));
-            let done = Arc::new(AtomicUsize::new(0));
+            let queue = Arc::new(WorkQueue::new((0..initial).map(|tree| (tree, 1u32)).collect()));
+            let done = Arc::new(Mutex::new(Vec::new()));
             let work = {
                 let done = done.clone();
-                move |d: u8| {
-                    done.fetch_add(1, Ordering::Relaxed);
-                    if d < depth { vec![d + 1, d + 1] } else { vec![] }
+                move |(tree, n): (usize, u32)| {
+                    done.lock().unwrap().push((tree, n));
+                    if n < 1 << depth { vec![(tree, 2 * n), (tree, 2 * n + 1)] } else { vec![] }
                 }
             };
             let workers: Vec<_> = (1..threads)
@@ -219,7 +223,11 @@ mod loom_tests {
             for w in workers {
                 w.join().unwrap();
             }
-            assert_eq!(done.load(Ordering::Relaxed), initial * ((1 << (depth + 1)) - 1));
+            let mut done = done.lock().unwrap().clone();
+            done.sort_unstable();
+            let every: Vec<(usize, u32)> =
+                (0..initial).flat_map(|tree| (1..1 << (depth + 1)).map(move |n| (tree, n))).collect();
+            assert_eq!(done, every);
         });
     }
 
