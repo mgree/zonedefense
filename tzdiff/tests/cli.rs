@@ -306,7 +306,7 @@ fn stops_quietly_when_the_reader_does() {
             .stdout(writer)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(141), "{format}");
+        assert_eq!(out.status.code(), Some(common::broken_pipe_status()), "{format}");
         assert!(out.stderr.is_empty(), "{format}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }

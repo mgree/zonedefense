@@ -1,6 +1,7 @@
 //! Checks shared by the CLI and live tests.
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -15,4 +16,16 @@ pub fn check_sarif(report: &Value) {
     });
     let errors: Vec<String> = validator.iter_errors(report).map(|e| format!("{}: {e}", e.instance_path())).collect();
     assert!(errors.is_empty(), "not valid SARIF 2.1.0:\n{}", errors.join("\n"));
+}
+
+/// The exit status a shell reports for a process that writes to a pipe whose reader has
+/// gone: what SIGPIPE's default action gives on this platform. Only `sh` and its
+/// builtins: an inner shell echoes until `true` exits, and the outer one reports how it
+/// ended.
+#[allow(dead_code, reason = "not every test crate that includes this module uses it")]
+pub fn broken_pipe_status() -> i32 {
+    let script = "(/bin/sh -c 'while :; do echo y; done'; echo $? >&2) | true";
+    let out = Command::new("/bin/sh").args(["-c", script]).output().unwrap();
+    let status = String::from_utf8(out.stderr).unwrap();
+    status.trim().parse().unwrap_or_else(|e| panic!("{e}: {status:?}"))
 }
