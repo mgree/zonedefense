@@ -446,7 +446,10 @@ mod tests {
         for bytes in [rootfs.clone(), gzip(&rootfs)] {
             let t = read_stream(&bytes[..]).unwrap();
             assert_eq!(paths(&t), ["/usr/share/zoneinfo/UTC", "/etc/localtime"]);
-            assert!(matches!(&*t.files[&b"/usr/share/zoneinfo/UTC"[..]], File::Tzif(b) if b == TZIF));
+            match &*t.files[&b"/usr/share/zoneinfo/UTC"[..]] {
+                File::Tzif(b) if b == TZIF => {}
+                other => panic!("{other:?}"),
+            }
             assert_eq!(t.files_seen, 3);
         }
     }
@@ -477,7 +480,10 @@ mod tests {
         assert_eq!(paths(&read_stream(&bytes[..]).unwrap()), ["/UTC", "/Zulu"]);
         // Junk after the end marker is an error, not silently ignored.
         let junk = [&a[..], &[b'x'; 512]].concat();
-        assert!(matches!(read_stream(&junk[..]), Err(StreamError::Read(_))));
+        match read_stream(&junk[..]) {
+            Err(StreamError::Read(_)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -491,20 +497,35 @@ mod tests {
         let layer = tar(&[("UTC", TZIF)], &[]);
         let missing = format!(r#"[{{"Layers":["{HEX_A}.tar","{HEX_B}.tar"]}}]"#);
         let bytes = tar(&[(&format!("{HEX_A}.tar"), &layer), ("manifest.json", missing.as_bytes())], &[]);
-        assert!(matches!(read_stream(&bytes[..]), Err(StreamError::MissingLayer(l)) if l == format!("{HEX_B}.tar")));
+        match read_stream(&bytes[..]) {
+            Err(StreamError::MissingLayer(l)) if l == format!("{HEX_B}.tar") => {}
+            other => panic!("{other:?}"),
+        }
         // Two images.
         let two = format!(r#"[{{"Layers":["{HEX_A}.tar"]}},{{"Layers":["{HEX_A}.tar"]}}]"#);
         let bytes = tar(&[(&format!("{HEX_A}.tar"), &layer), ("manifest.json", two.as_bytes())], &[]);
-        assert!(matches!(read_stream(&bytes[..]), Err(StreamError::ImageCount(2))));
+        match read_stream(&bytes[..]) {
+            Err(StreamError::ImageCount(2)) => {}
+            other => panic!("{other:?}"),
+        }
         // Layers and a broken manifest.
         let bytes = tar(&[(&format!("{HEX_A}.tar"), &layer), ("manifest.json", b"not json")], &[]);
-        assert!(matches!(read_stream(&bytes[..]), Err(StreamError::Manifest(_))));
+        match read_stream(&bytes[..]) {
+            Err(StreamError::Manifest(_)) => {}
+            other => panic!("{other:?}"),
+        }
         // An OCI layout without docker's manifest.json.
         let bytes = tar(&[("oci-layout", b"{}"), (&format!("blobs/sha256/{HEX_A}"), &layer)], &[]);
-        assert!(matches!(read_stream(&bytes[..]), Err(StreamError::OciWithoutManifest)));
+        match read_stream(&bytes[..]) {
+            Err(StreamError::OciWithoutManifest) => {}
+            other => panic!("{other:?}"),
+        }
         // Truncated mid-entry.
         let whole = tar(&[("usr/share/zoneinfo/UTC", &[b'x'; 4096])], &[]);
-        assert!(matches!(read_stream(&whole[..1024]), Err(StreamError::Read(_))));
+        match read_stream(&whole[..1024]) {
+            Err(StreamError::Read(_)) => {}
+            other => panic!("{other:?}"),
+        }
         // zstd.
         // Compressions tzscan can't read, of the stream and of a layer.
         for (magic, c) in [
@@ -513,19 +534,29 @@ mod tests {
             (b"BZh9", Unsupported::Bzip2),
         ] {
             let stream = [magic, &[0; 64]].concat();
-            assert!(matches!(read_stream(&stream[..]), Err(StreamError::Compressed(x)) if x == c));
+            match read_stream(&stream[..]) {
+                Err(StreamError::Compressed(x)) if x == c => {}
+                other => panic!("{other:?}"),
+            }
             let blob = format!("blobs/sha256/{HEX_A}");
             let manifest = format!(r#"[{{"Layers":["{blob}"]}}]"#);
             let bytes = tar(&[(&blob, &stream), ("manifest.json", manifest.as_bytes())], &[]);
-            assert!(
-                matches!(read_stream(&bytes[..]), Err(StreamError::CompressedLayer { layer, compression }) if layer == blob && compression == c)
-            );
+            match read_stream(&bytes[..]) {
+                Err(StreamError::CompressedLayer { layer, compression }) if layer == blob && compression == c => {}
+                other => panic!("{other:?}"),
+            }
             // Without a manifest listing it, it's a filesystem's file.
             let bytes = tar(&[(&blob, &stream)], &[]);
             assert!(read_stream(&bytes[..]).is_ok());
         }
         // Nothing at all, or nothing but the end of an archive.
-        assert!(matches!(read_stream(&[][..]), Err(StreamError::Empty)));
-        assert!(matches!(read_stream(&[0; 1024][..]), Err(StreamError::Empty)));
+        match read_stream(&[][..]) {
+            Err(StreamError::Empty) => {}
+            other => panic!("{other:?}"),
+        }
+        match read_stream(&[0; 1024][..]) {
+            Err(StreamError::Empty) => {}
+            other => panic!("{other:?}"),
+        }
     }
 }

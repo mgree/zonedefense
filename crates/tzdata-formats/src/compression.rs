@@ -97,7 +97,11 @@ mod tests {
             (b"BZh9", Unsupported::Bzip2),
         ] {
             let stream = [magic, &[0; 64]].concat();
-            assert!(matches!(decompressed(&stream[..]), Err(DecompressError::Unsupported(x)) if x == c));
+            match decompressed(&stream[..]) {
+                Err(DecompressError::Unsupported(x)) if x == c => {}
+                Err(e) => panic!("{e:?}"),
+                Ok(_) => panic!("{c} decompressed"),
+            }
         }
     }
 }

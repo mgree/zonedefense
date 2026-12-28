@@ -760,9 +760,15 @@ mod tests {
 
     #[test]
     fn reads_only_what_is_wanted() {
-        assert!(matches!(kept(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Tzif(b)) if b == b"TZif2rest"));
+        match kept(Wanted::MaybeTzif, b"TZif2rest") {
+            Some(File::Tzif(b)) if b == b"TZif2rest" => {}
+            other => panic!("{other:?}"),
+        }
         assert!(kept(Wanted::MaybeTzif, b"#!/bin/sh").is_none());
-        assert!(matches!(kept(Wanted::Localtime, b"#!/bin/sh"), Some(File::NotTzif)));
+        match kept(Wanted::Localtime, b"#!/bin/sh") {
+            Some(File::NotTzif) => {}
+            other => panic!("{other:?}"),
+        }
         assert!(kept(Wanted::PythonInit, b"import os").is_none());
         let text = |w, b: &[u8]| match kept(w, b) {
             Some(File::Text(t)) => t,
@@ -827,7 +833,10 @@ mod tests {
         assert_eq!(unreadable, ["/x/certs.zip: entry certs/a.pem: unreadable: encrypted"]);
         let entries = vec![("UTC".into(), Ok(b"TZif2".to_vec())), ("Bad".into(), error())];
         t.add_archive(at("/x/zones.zip"), ArchiveKind::Zip, entries);
-        assert!(matches!(&*t.files[&b"/x/zones.zip"[..]], File::Archive(_, e) if e.len() == 2));
+        match &*t.files[&b"/x/zones.zip"[..]] {
+            File::Archive(_, e) if e.len() == 2 => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A tar that breaks off keeps the entries before the break; the break is unreadable.
@@ -844,7 +853,10 @@ mod tests {
         let mut t = Tree::default();
         let path = at("/x/zoneinfo.tar");
         t.add_file(path.clone(), wanted(&path), &whole[..1024 + 100]);
-        assert!(matches!(&*t.files[&path], File::Archive(_, e) if e.len() == 1));
+        match &*t.files[&path] {
+            File::Archive(_, e) if e.len() == 1 => {}
+            other => panic!("{other:?}"),
+        }
         let [(broken, Unreadable::Tar(e))] = &t.unreadable[..] else { panic!("{:?}", t.unreadable) };
         assert_eq!(*broken, path);
         assert!(e.to_string().starts_with("cannot read past UTC: "), "{e}");

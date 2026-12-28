@@ -65,7 +65,7 @@ fn require(tool: &str) {
 fn tzscan(args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--format", "sarif"]).args(args).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(matches!(out.status.code(), Some(0 | 1)), "tzscan {args:?} failed: {stderr}");
+    assert!([Some(0), Some(1)].contains(&out.status.code()), "tzscan {args:?} failed: {stderr}");
     let report = serde_json::from_slice(&out.stdout).unwrap();
     common::check_sarif(&report);
     report

@@ -641,7 +641,10 @@ mod tests {
             b.truncate(l.footer);
             b.extend_from_slice(b"\nEST5EDT\n");
         });
-        assert!(matches!(bad_rule, Err(Footer(_))), "{bad_rule:?}");
+        match bad_rule {
+            Err(Footer(_)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

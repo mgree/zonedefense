@@ -153,14 +153,17 @@ mod tests {
         let good = header(1, &["2024a"], &["UTC", "Europe/Paris"]);
         for n in 0..good.len() {
             let failing = io::BufReader::new((&good[..n]).chain(Fails));
-            assert!(
-                matches!(read_header_from(failing), Err(ReadError::Io(e)) if e.to_string() == "disk on fire"),
-                "cut to {n}"
-            );
+            match read_header_from(failing) {
+                Err(ReadError::Io(e)) if e.to_string() == "disk on fire" => {}
+                other => panic!("cut to {n}: {other:?}"),
+            }
             let ended = io::BufReader::new(&good[..n]);
             // Cut within `TZDB`, it isn't a tzdb.dat; before or after, it's truncated.
             let expected = if (1..7).contains(&n) { BadMagic } else { Truncated };
-            assert!(matches!(read_header_from(ended), Err(ReadError::Format(e)) if e == expected), "cut to {n}");
+            match read_header_from(ended) {
+                Err(ReadError::Format(e)) if e == expected => {}
+                other => panic!("cut to {n}: {other:?}"),
+            }
         }
         let header = read_header_from(io::BufReader::new(&good[..])).unwrap();
         assert_eq!(header.region_ids, ["UTC", "Europe/Paris"]);

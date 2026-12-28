@@ -406,7 +406,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             compare_tzdbs(r, ds, &opts, None)
         };
         if partial {
-            diff.diffs.retain(|d| !matches!(d.presence, Presence::OnlyIn { side: Side::Reference, .. }));
+            diff.diffs.retain(|d| d.alone_in() != Some(Side::Reference));
         }
         let mut reported: Vec<ZoneDiff> =
             diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
@@ -649,10 +649,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             })
             .collect();
             for (side, label) in [(Side::Copy, "only in this copy"), (Side::Reference, "only in reference")] {
-                let n = others
-                    .iter()
-                    .filter(|d| matches!(d.presence, Presence::OnlyIn { side: s, .. } if s == side))
-                    .count();
+                let n = others.iter().filter(|d| d.alone_in() == Some(side)).count();
                 if n > 0 {
                     parts.push(format!("{n} {label}"));
                 }

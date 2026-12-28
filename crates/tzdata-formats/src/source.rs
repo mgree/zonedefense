@@ -258,7 +258,9 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
     let mut entries = Vec::new();
     let walker = walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name();
     let walker = walker.into_iter().filter_entry(|e| {
-        !(e.depth() == 1 && e.file_type().is_dir() && matches!(e.file_name().to_str(), Some("posix" | "right")))
+        !(e.depth() == 1
+            && e.file_type().is_dir()
+            && e.file_name().to_str().is_some_and(|n| n == "posix" || n == "right"))
     });
     for entry in walker {
         let entry = match entry {
@@ -962,11 +964,20 @@ mod tests {
             ["UTC"].into_iter().chain((!locked_out).then_some("Locked/Zone")).collect::<Vec<_>>()
         );
         let problems: Vec<_> = loaded.problems.iter().map(|p| (p.name.as_str(), &p.error)).collect();
-        assert!(matches!(problems[0], ("Gone", EntryError::Io(_))), "{problems:?}");
-        if locked_out {
-            assert!(matches!(problems[1], ("Locked", EntryError::Io(_))), "{problems:?}");
+        match problems[0] {
+            ("Gone", EntryError::Io(_)) => {}
+            other => panic!("{other:?}"),
         }
-        assert!(matches!(problems.last().unwrap(), ("Short", EntryError::Tzif(TzifError::Truncated))), "{problems:?}");
+        if locked_out {
+            match problems[1] {
+                ("Locked", EntryError::Io(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        match problems.last() {
+            Some(("Short", EntryError::Tzif(TzifError::Truncated))) => {}
+            other => panic!("{other:?}"),
+        }
         assert_eq!(problems.len(), 2 + locked_out as usize);
     }
 
@@ -985,7 +996,10 @@ mod tests {
         let entries = zip_entries(io::Cursor::new(&bytes)).unwrap();
         assert!(entries[0].1.is_ok());
         assert_eq!(entries[1].0, "Etc/UTC");
-        assert!(matches!(entries[1].1, Err(EntryError::Zip(_))), "{:?}", entries[1].1);
+        match &entries[1].1 {
+            Err(EntryError::Zip(_)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A zip of TZif entries and a text file, stored, with every entry's sizes in its
@@ -1067,11 +1081,23 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             load_path(&path, Window::default())
         };
-        assert!(matches!(load("text", b"hello"), Err(LoadError::UnknownFormat(_))));
-        assert!(matches!(load("a.zip", b"PK\x03\x04garbage"), Err(LoadError::Zip(..))));
-        assert!(matches!(load("a.tgz", &[0x1f, 0x8b, 0, 0, 0]), Err(LoadError::Tar(..))));
+        match load("text", b"hello") {
+            Err(LoadError::UnknownFormat(_)) => {}
+            other => panic!("{other:?}"),
+        }
+        match load("a.zip", b"PK\x03\x04garbage") {
+            Err(LoadError::Zip(..)) => {}
+            other => panic!("{other:?}"),
+        }
+        match load("a.tgz", &[0x1f, 0x8b, 0, 0, 0]) {
+            Err(LoadError::Tar(..)) => {}
+            other => panic!("{other:?}"),
+        }
         let zstd = load("a.tar.zst", &[0x28, 0xb5, 0x2f, 0xfd, 0, 0]);
-        assert!(matches!(zstd, Err(LoadError::Compressed(_, compression::Unsupported::Zstd))), "{zstd:?}");
+        match zstd {
+            Err(LoadError::Compressed(_, compression::Unsupported::Zstd)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A tar of TZif files, one per name.
@@ -1110,7 +1136,10 @@ mod tests {
         let (tzdb, problems) =
             tzdb_from_entries(entries.into_iter().map(|(p, c)| (p.to_string(), c)), Window::default());
         assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["UTC"]);
-        assert!(matches!(&problems[..], [Problem { name, .. }] if name == "Etc/UTC"), "{problems:?}");
+        match &problems[..] {
+            [Problem { name, .. }] if name == "Etc/UTC" => {}
+            other => panic!("{other:?}"),
+        }
 
         // Not a tar at all, and a compression that can't be read.
         let TarEntries { entries, error: Some(TarError::Read { at: Place::Start, .. }) } = tar_entries(&[1; 600][..])
@@ -1119,10 +1148,10 @@ mod tests {
         };
         assert!(entries.is_empty());
         let zstd = [0x28, 0xb5, 0x2f, 0xfd, 0, 0];
-        assert!(matches!(
-            tar_entries(&zstd[..]),
-            TarEntries { error: Some(TarError::Compressed(compression::Unsupported::Zstd)), .. }
-        ));
+        match tar_entries(&zstd[..]) {
+            TarEntries { error: Some(TarError::Compressed(compression::Unsupported::Zstd)), .. } => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1133,11 +1162,20 @@ mod tests {
         fs::write(&path, &whole[..whole.len() / 2 + 100]).unwrap();
         let loaded = load_path(&path, Window::default()).unwrap();
         assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), ["UTC"]);
-        assert!(matches!(loaded.broken, Some(TarError::Read { at: Place::After(ref at), .. }) if at == "Etc/UTC"));
-        assert!(matches!(&loaded.problems[..], [Problem { name, .. }] if name == "Etc/UTC"));
+        match &loaded.broken {
+            Some(TarError::Read { at: Place::After(at), .. }) if *at == "Etc/UTC" => {}
+            other => panic!("{other:?}"),
+        }
+        match &loaded.problems[..] {
+            [Problem { name, .. }] if name == "Etc/UTC" => {}
+            other => panic!("{other:?}"),
+        }
         // Broken before any zone.
         fs::write(&path, &whole[..300]).unwrap(); // past the magic, within the first header
-        assert!(matches!(load_path(&path, Window::default()), Err(LoadError::Tar(..))));
+        match load_path(&path, Window::default()) {
+            Err(LoadError::Tar(..)) => {}
+            other => panic!("{other:?}"),
+        }
         // A file that can't seek, read through the same code from memory.
         let loaded = load_file(&path, io::Cursor::new(whole), Window::default()).unwrap();
         assert_eq!(loaded.tzdb.zones().len(), 2);
@@ -1232,7 +1270,10 @@ mod tests {
         assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["Etc/localtime", "New_York.dpkg-old", "UTC"]);
         assert_eq!(tzdb.defaults().keys().collect::<Vec<_>>(), ["localtime", "posixrules"]);
         assert_eq!(problems.len(), 1);
-        assert!(matches!(problems[0].error, EntryError::NotAZone(_)), "{:?}", problems[0]);
+        match &problems[0].error {
+            EntryError::NotAZone(_) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

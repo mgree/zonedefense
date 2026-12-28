@@ -274,6 +274,15 @@ impl ZoneDiff {
         }
     }
 
+    /// The side that alone has the zone, the other having no name for it at all, if one
+    /// does.
+    pub fn alone_in(&self) -> Option<Side> {
+        match self.presence {
+            Presence::OnlyIn { side, .. } => Some(side),
+            Presence::Both { .. } | Presence::Aliased { .. } | Presence::Neither { .. } => None,
+        }
+    }
+
     /// The side that alone has the zone under this name, if one does.
     pub fn only_in(&self) -> Option<Side> {
         match self.presence {
@@ -600,12 +609,14 @@ mod tests {
                 ("Europe/Kyiv", DifferenceSeverity::Alias)
             ]
         );
-        assert!(matches!(&d.diffs[1].presence,
-            Presence::Aliased { side: Side::Reference, counterpart, .. } if counterpart == "Europe/Kyiv"));
-        assert!(matches!(
-            d.diffs[0].presence,
-            Presence::OnlyIn { side: Side::Copy, added: Some(Added { release: "2022g", .. }) }
-        ));
+        match &d.diffs[1].presence {
+            Presence::Aliased { side: Side::Reference, counterpart, .. } if counterpart == "Europe/Kyiv" => {}
+            other => panic!("{other:?}"),
+        }
+        match &d.diffs[0].presence {
+            Presence::OnlyIn { side: Side::Copy, added: Some(Added { release: "2022g", .. }) } => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
