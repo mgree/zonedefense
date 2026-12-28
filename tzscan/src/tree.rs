@@ -23,7 +23,7 @@ use crate::icu;
 pub enum Lines {
     /// The first line: a release label, or a zone name.
     First,
-    /// Lines that start, after any indentation, with one of these.
+    /// Lines that start, after any indentation, with one of these, in any case.
     Starting(&'static [&'static str]),
 }
 
@@ -33,12 +33,16 @@ const TEXT_PATHS: [(&str, Lines); 2] =
 
 /// Text files read by name, wherever they are found, and the lines kept of each: release
 /// labels, and configuration naming zones.
-const TEXT_NAMES: [(&str, Lines); 4] = [
+const TEXT_NAMES: [(&str, Lines); 5] = [
     ("+VERSION", Lines::First),
     ("tzdata.zi", Lines::First),
     ("update.bash", Lines::Starting(&["DATA"])),
-    ("postgresql.conf", Lines::Starting(&["timezone", "log_timezone"])),
+    ("postgresql.conf", Lines::Starting(&POSTGRES_KEYS)),
+    ("postgresql.auto.conf", Lines::Starting(&POSTGRES_KEYS)),
 ];
+
+/// The postgres settings that name zones, as lines start; postgres takes names in any case.
+const POSTGRES_KEYS: [&str; 2] = ["timezone", "log_timezone"];
 
 /// The most symlinks followed in resolving one path, as in Linux.
 pub const MAX_SYMLINKS: usize = 40;
@@ -357,7 +361,7 @@ fn read_lines(reader: impl Read, lines: Lines) -> io::Result<String> {
                 Lines::First => true,
                 Lines::Starting(starts) => {
                     let text = line.trim_ascii_start();
-                    starts.iter().any(|s| text.starts_with(s.as_bytes()))
+                    starts.iter().any(|s| text.get(..s.len()).is_some_and(|t| t.eq_ignore_ascii_case(s.as_bytes())))
                 }
             };
         if keep {

@@ -1,8 +1,9 @@
 //! Finding the copies of time zone data in a [`Tree`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tzdata_formats::path::RawPath;
 use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Contents, Group, Problem, Release, ReleaseSource};
 use tzdata_model::{TzdbInstance, Window};
@@ -25,15 +26,44 @@ pub enum CopyKind {
     Icu,
 }
 
-impl CopyKind {
-    pub fn label(self) -> &'static str {
-        match self {
+impl fmt::Display for CopyKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
             CopyKind::Zoneinfo => "zoneinfo",
             CopyKind::Zip => "zip",
             CopyKind::Tar => "tar",
             CopyKind::Jdk => "jdk",
             CopyKind::Icu => "icu",
+        })
+    }
+}
+
+/// Why a copy's contents aren't compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyNote {
+    /// ICU data, with the major version its file name gives.
+    IcuNotRead(Option<u32>),
+    JdkRulesNotRead,
+    JdkUnreadable,
+    /// TZif entries were found, but none could be read.
+    NoReadableZones,
+}
+
+impl fmt::Display for CopyNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CopyNote::IcuNotRead(Some(v)) => write!(f, "ICU {v} data; tz release not read yet"),
+            CopyNote::IcuNotRead(None) => f.write_str("ICU data; tz release not read yet"),
+            CopyNote::JdkRulesNotRead => f.write_str("rules not read yet"),
+            CopyNote::JdkUnreadable => f.write_str("unreadable tzdb.dat"),
+            CopyNote::NoReadableZones => f.write_str("no readable zones"),
         }
+    }
+}
+
+impl Serialize for CopyNote {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 
@@ -51,14 +81,53 @@ pub struct TzdataCopy {
     pub tzdb: Option<TzdbInstance>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
-    pub note: Option<String>,
+    pub note: Option<CopyNote>,
 }
 
 /// A time zone named in application configuration.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ConfiguredZone {
     pub zone: String,
-    pub source: String,
+    pub source: Configured,
+}
+
+/// Where application configuration names a zone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Configured {
+    /// `postgresql.conf` or `postgresql.auto.conf`.
+    pub path: TreePath,
+    pub key: PostgresKey,
+}
+
+impl fmt::Display for Configured {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Configured { path, key } = self;
+        write!(f, "{path} {key}")
+    }
+}
+
+/// The postgres settings that name zones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PostgresKey {
+    TimeZone,
+    LogTimeZone,
+}
+
+impl PostgresKey {
+    const ALL: [PostgresKey; 2] = [PostgresKey::TimeZone, PostgresKey::LogTimeZone];
+
+    fn name(self) -> &'static str {
+        match self {
+            PostgresKey::TimeZone => "timezone",
+            PostgresKey::LogTimeZone => "log_timezone",
+        }
+    }
+}
+
+impl fmt::Display for PostgresKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -77,24 +146,20 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
         let name = path.file_name();
         match &**file {
             File::Tzif(bytes) => tzif.push((relative(path), Ok(bytes))),
-            File::Text(text) if name == b"postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
+            File::Text(text) if [&b"postgresql.conf"[..], b"postgresql.auto.conf"].contains(&name) => {
+                out.configured.extend(postgres_zones(text, path))
+            }
             File::Text(_) | File::NotTzif => {}
             File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone().into())),
-            File::Icu => {
-                let version = icu::data_file_major_version(name);
-                out.copies.push(TzdataCopy {
-                    location: path.clone().into(),
-                    kind: CopyKind::Icu,
-                    releases: vec![],
-                    zone_count: 0,
-                    tzdb: None,
-                    problems: Vec::new(),
-                    note: Some(match version {
-                        Some(v) => format!("ICU {v} data; tz release not read yet"),
-                        None => "ICU data; tz release not read yet".into(),
-                    }),
-                });
-            }
+            File::Icu => out.copies.push(TzdataCopy {
+                location: path.clone().into(),
+                kind: CopyKind::Icu,
+                releases: vec![],
+                zone_count: 0,
+                tzdb: None,
+                problems: Vec::new(),
+                note: Some(CopyNote::IcuNotRead(icu::data_file_major_version(name))),
+            }),
             File::Archive(kind, entries) => {
                 let copy_kind = match kind {
                     ArchiveKind::Zip => CopyKind::Zip,
@@ -104,8 +169,7 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                 for group in source::group_entries(lent) {
                     let location =
                         if group.root.is_empty() { path.clone().into() } else { tree::in_archive(path, &group.root) };
-                    let Some(mut copy) = tree_copy(group, copy_kind, window) else { continue };
-                    copy.location = location;
+                    let Some(mut copy) = tree_copy(group, location, copy_kind, window) else { continue };
                     if *kind == ArchiveKind::Zip {
                         let update_bash = path.join(b"../update.bash");
                         copy.releases = tree.text(&update_bash).and_then(source::go_release).into_iter().collect();
@@ -133,36 +197,35 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
 
     for group in source::group_entries(tzif) {
         let dir = TreePath::new(&group.root);
-        let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
+        let Some(mut copy) = tree_copy(group, dir.clone().into(), CopyKind::Zoneinfo, window) else { continue };
         copy.releases = source::releases_from(|rel| tree.text(&dir.join(rel.as_bytes())).map(str::to_string));
-        copy.location = dir.into();
         out.copies.push(copy);
     }
     out.copies.sort_by(|a, b| a.location.cmp(&b.location));
     out
 }
 
-/// A copy for a group of TZif files, unless it holds no zones and nothing went wrong: a
-/// lone `/etc/localtime`, say, is a default, not a copy.
 /// An archive entry's contents, lent; errors are shared, so cloning them is cheap.
 fn lend(contents: &Contents) -> Contents<&[u8]> {
     contents.as_ref().map(Vec::as_slice).map_err(Clone::clone)
 }
 
-fn tree_copy(group: Group<&[u8]>, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
+/// A copy for a group of TZif files, unless it holds no zones and nothing went wrong: a
+/// lone `/etc/localtime`, say, is a default, not a copy.
+fn tree_copy(group: Group<&[u8]>, location: RawPath, kind: CopyKind, window: Window) -> Option<TzdataCopy> {
     let (tzdb, problems) = source::tzdb_from_entries(group.entries, window);
     let zone_count = tzdb.zones().len();
     if zone_count == 0 && problems.is_empty() {
         return None;
     }
     Some(TzdataCopy {
-        location: RawPath::default(),
+        location,
         kind,
         releases: vec![],
         zone_count,
         tzdb: (zone_count > 0).then_some(tzdb),
         problems,
-        note: (zone_count == 0).then(|| "no readable zones".into()),
+        note: (zone_count == 0).then_some(CopyNote::NoReadableZones),
     })
 }
 
@@ -174,24 +237,54 @@ fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: RawPa
         zone_count: header.map_or(0, |h| h.region_ids.len()),
         tzdb: None,
         problems: Vec::new(),
-        note: Some(if header.is_some() { "rules not read yet" } else { "unreadable tzdb.dat" }.into()),
+        note: Some(if header.is_some() { CopyNote::JdkRulesNotRead } else { CopyNote::JdkUnreadable }),
     }
 }
 
-/// `timezone` and `log_timezone` settings in postgresql.conf.
-fn postgres_zones(text: &str, location: &TreePath) -> Vec<ConfiguredZone> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.split('#').next()?.trim();
-            let (key, value) = line.split_once('=')?;
-            let key = key.trim();
-            if key != "timezone" && key != "log_timezone" {
-                return None;
+/// The `timezone` and `log_timezone` settings in a postgres configuration file: the last
+/// of each, as postgres takes them.
+fn postgres_zones(text: &str, path: &TreePath) -> Vec<ConfiguredZone> {
+    let mut set: BTreeMap<PostgresKey, String> = BTreeMap::new();
+    for line in text.lines() {
+        for key in PostgresKey::ALL {
+            if let Some(value) = postgres_setting(line, key.name()) {
+                set.insert(key, value);
             }
-            let value = value.trim().trim_matches('\'').trim();
-            (!value.is_empty()).then(|| ConfiguredZone { zone: value.to_string(), source: format!("{location} {key}") })
-        })
+        }
+    }
+    set.into_iter()
+        .filter(|(_, zone)| !zone.is_empty())
+        .map(|(key, zone)| ConfiguredZone { zone, source: Configured { path: path.clone(), key } })
         .collect()
+}
+
+/// The value `line` of a postgres configuration file sets `name` to, as postgres reads
+/// it: the name in any case, then an optional `=`, then a value, quoted (a quote doubled
+/// or escaped by a backslash within) or not; `#` starts a comment.
+fn postgres_setting(line: &str, name: &str) -> Option<String> {
+    let (key, rest) = line.trim_start().split_at_checked(name.len())?;
+    let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+    if !key.eq_ignore_ascii_case(name) || rest.starts_with(part_of_name) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    let Some(quoted) = rest.strip_prefix('\'') else {
+        return rest.split(|c: char| c.is_whitespace() || c == '#').next().map(str::to_string);
+    };
+    let mut value = String::new();
+    let mut chars = quoted.chars();
+    loop {
+        match chars.next()? {
+            '\'' if chars.as_str().starts_with('\'') => {
+                chars.next();
+                value.push('\'');
+            }
+            '\'' => return Some(value),
+            '\\' => value.push(chars.next()?),
+            c => value.push(c),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,13 +293,25 @@ mod tests {
 
     #[test]
     fn postgres() {
-        let z = postgres_zones(
-            "#timezone = 'UTC'\ntimezone = 'Europe/Kyiv'  # set by initdb\nlog_timezone='Etc/UTC'\n",
-            &TreePath::new(b"/p"),
+        let zones = |text: &str| -> Vec<String> {
+            postgres_zones(text, &TreePath::new(b"/p")).iter().map(|z| format!("{}: {}", z.source, z.zone)).collect()
+        };
+        assert_eq!(
+            zones("#timezone = 'UTC'\ntimezone = 'Europe/Kyiv'  # set by initdb\nlog_timezone='Etc/UTC'\n"),
+            ["/p timezone: Europe/Kyiv", "/p log_timezone: Etc/UTC"]
         );
-        assert_eq!(z.len(), 2);
-        assert_eq!(z[0].zone, "Europe/Kyiv");
-        assert_eq!(z[1].source, "/p log_timezone");
+        // Any case, no `=`, unquoted, the last setting of each.
+        assert_eq!(
+            zones("TimeZone 'America/New_York'\n  LOG_TIMEZONE = UTC # comment\nlog_timezone = Asia/Tokyo#x\n"),
+            ["/p timezone: America/New_York", "/p log_timezone: Asia/Tokyo"]
+        );
+        // Quotes within quotes, a `#` within quotes, and settings that aren't these.
+        assert_eq!(
+            zones("timezone = 'a''b\\'c#d'\ntimezone_abbreviations = 'Default'\nlog_timezone = ''\n"),
+            ["/p timezone: a'b'c#d"]
+        );
+        // An unterminated quote sets nothing.
+        assert_eq!(zones("timezone = 'UTC\n"), Vec::<String>::new());
     }
 
     /// Links into a zoneinfo tree from elsewhere are settings, not copies; links within

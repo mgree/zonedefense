@@ -29,7 +29,7 @@ use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
 use crate::inuse::InUse;
-use crate::scan::{CopyKind, Scan};
+use crate::scan::{CopyKind, CopyNote, Scan};
 use crate::stream::{StreamError, Tool};
 use crate::tree::{TreePath, Unreadable};
 use crate::walk::SkippedMount;
@@ -169,7 +169,7 @@ struct CopyReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     fingerprint: Option<ContentHash>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'a str>,
+    note: Option<CopyNote>,
     is_reference: bool,
     /// Same content as the reference.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +362,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     };
 
     let (in_use, in_use_notes) = inuse::detect(&tree, live, reference, &scan.configured, &cli.zones);
-    notes.extend(in_use_notes);
+    notes.extend(in_use_notes.iter().map(ToString::to_string));
     let in_use_names: Vec<String> = in_use.iter().map(|u| u.zone.clone()).collect();
     let reference_fp = reference.map(|r| r.fingerprint());
 
@@ -383,7 +383,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             releases_disagree: releases_disagree(&copy.releases),
             zones: copy.zone_count,
             fingerprint: fp,
-            note: copy.note.as_deref(),
+            note: copy.note,
             is_reference,
             matches_reference: fp.zip(reference_fp).map(|(a, b)| a == b),
             label_differs,
@@ -535,15 +535,11 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     if r.in_use.is_empty() {
         out.push_str("  none found (use --zone to name some)\n");
     }
-    for u in r.in_use {
-        let missing = reference.is_some_and(|d| !d.zones().contains_key(&u.zone));
-        let _ = writeln!(
-            out,
-            "  {}{}  ({})",
-            u.zone,
-            if missing { " [not in reference]" } else { "" },
-            u.sources.join("; ")
-        );
+    for InUse { zone, sources } in r.in_use {
+        let missing = reference.is_some_and(|d| !d.zones().contains_key(zone));
+        let missing = if missing { " [not in reference]" } else { "" };
+        let sources = sources.iter().join("; ");
+        let _ = writeln!(out, "  {zone}{missing}  ({sources})");
     }
     for n in r.notes {
         let _ = writeln!(out, "  note: {n}");
@@ -561,8 +557,12 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 Some(true) => "same as reference".into(),
                 Some(false) if c.partial => "partial; see findings".into(),
                 Some(false) => "differs".into(),
-                None if c.label_differs => format!("{}; release differs from reference", c.note.unwrap_or("")),
-                None => c.note.unwrap_or("").to_string(),
+                None => match (c.note, c.label_differs) {
+                    (Some(note), true) => format!("{note}; release differs from reference"),
+                    (None, true) => "release differs from reference".into(),
+                    (Some(note), false) => note.to_string(),
+                    (None, false) => String::new(),
+                },
             }
         };
         let status = if c.releases_disagree {
@@ -580,7 +580,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             out,
             "  {:<loc_w$}  {:<8} {:<8} {:>4} zones  {:<12}  {}",
             c.location,
-            c.kind.label(),
+            c.kind,
             c.version.unwrap_or("?"),
             c.zones,
             content,
