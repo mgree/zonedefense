@@ -380,3 +380,23 @@ fn schema_check_rejects_invalid_sarif() {
         assert!(checked.is_err(), "{pointer} accepted");
     }
 }
+
+/// A reader that stops early ends the report quietly, with the status of a process
+/// SIGPIPE stops.
+#[test]
+fn stops_quietly_when_the_reader_does() {
+    let dir = tempfile::tempdir().unwrap();
+    make_rootfs(dir.path());
+    for format in ["text", "sarif"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_tzscan"))
+            .args(["--format", format])
+            .arg(dir.path())
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(141), "{format}");
+        assert!(out.stderr.is_empty(), "{format}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

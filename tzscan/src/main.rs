@@ -275,6 +275,7 @@ enum Error {
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
+        Err(Error::Write(e)) if tzdata_cli::is_broken_pipe(&e) => ExitCode::from(tzdata_cli::BROKEN_PIPE_STATUS),
         Err(e) => {
             eprintln!("tzscan: {e}");
             ExitCode::from(2)

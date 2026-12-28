@@ -291,3 +291,22 @@ fn non_utf8_path() {
     let uri = run(&report)["artifacts"][0]["location"]["uri"].as_str().unwrap();
     assert!(uri.ends_with("/zone%FFinfo/"), "{uri}");
 }
+
+/// A reader that stops early ends the report quietly, with the status of a process
+/// SIGPIPE stops.
+#[test]
+fn stops_quietly_when_the_reader_does() {
+    let (reference, copy) = (testdata("pytz-2023c"), testdata("debian-2026f"));
+    for format in ["text", "sarif"] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_tzdiff"))
+            .args(["--format", format])
+            .args([&reference, &copy])
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(141), "{format}");
+        assert!(out.stderr.is_empty(), "{format}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

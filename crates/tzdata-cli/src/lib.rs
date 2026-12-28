@@ -15,8 +15,18 @@ use tzdata_model::{Timestamp, Window};
 
 pub mod sarif;
 
-/// Write a report to standard output. A reader that stops early, as `head` does, is no
-/// error: the rest of the report goes unwritten.
+/// The exit status of a process that the default action of SIGPIPE stops: what a tool
+/// exits with, quietly, when the reader of its output stops early, as `head` does. Rust
+/// ignores SIGPIPE, so writing fails with [`io::ErrorKind::BrokenPipe`] instead.
+pub const BROKEN_PIPE_STATUS: u8 = 128 + 13;
+
+/// Whether a failed write failed because the reader of the output stopped early; see
+/// [`BROKEN_PIPE_STATUS`].
+pub fn is_broken_pipe(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::BrokenPipe
+}
+
+/// Write a report to standard output.
 pub fn print(report: impl fmt::Display) -> io::Result<()> {
     write_out(|out| write!(out, "{report}"))
 }
@@ -31,10 +41,8 @@ pub fn print_json(report: &impl serde::Serialize) -> io::Result<()> {
 
 fn write_out(write: impl FnOnce(&mut io::BufWriter<io::StdoutLock<'static>>) -> io::Result<()>) -> io::Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    match write(&mut out).and_then(|()| out.flush()) {
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        written => written,
-    }
+    write(&mut out)?;
+    out.flush()
 }
 
 /// The options for comparing copies and reporting the differences; flatten into a tool's
