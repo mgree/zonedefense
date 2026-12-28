@@ -10,7 +10,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tzdata_formats::jdk::{self, TzdbDatError, TzdbDatHeader};
 use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES};
-use tzdata_formats::tzif;
+use tzdata_formats::tzif::{self, Sniffed};
 
 use crate::icu;
 
@@ -169,14 +169,14 @@ pub fn read(wanted: Wanted, reader: impl Read, len: Option<u64>) -> Result<Optio
             let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
             (!text.is_empty()).then_some(File::Text(text))
         }
-        Wanted::MaybeTzif => {
-            let bytes = tzif::read(reader)?;
-            tzif::is_tzif(&bytes).then_some(File::Tzif(bytes))
-        }
-        Wanted::Localtime => {
-            let bytes = tzif::read(reader)?;
-            Some(if tzif::is_tzif(&bytes) { File::Tzif(bytes) } else { File::NotTzif })
-        }
+        Wanted::MaybeTzif => match tzif::read(reader)? {
+            Sniffed::Tzif(bytes) => Some(File::Tzif(bytes)),
+            Sniffed::NotTzif => None,
+        },
+        Wanted::Localtime => Some(match tzif::read(reader)? {
+            Sniffed::Tzif(bytes) => File::Tzif(bytes),
+            Sniffed::NotTzif => File::NotTzif,
+        }),
         Wanted::Archive(ArchiveKind::Tar) => Some(File::Archive(ArchiveKind::Tar, source::tar_entries(reader)?)),
         Wanted::Archive(ArchiveKind::Zip) => {
             let mut bytes = Vec::new();

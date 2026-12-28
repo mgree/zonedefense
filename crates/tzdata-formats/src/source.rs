@@ -12,7 +12,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
-use crate::tzif::TzifError;
+use crate::tzif::{Sniffed, TzifError};
 use crate::{jdk, tzif};
 
 /// Directory names that occur inside zone names. A TZif file's zoneinfo root is found by
@@ -235,8 +235,10 @@ pub fn try_read_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
     if !f.metadata()?.is_file() {
         return Ok(None);
     }
-    let bytes = tzif::read(f)?;
-    Ok(tzif::is_tzif(&bytes).then_some(bytes))
+    Ok(match tzif::read(f)? {
+        Sniffed::Tzif(bytes) => Some(bytes),
+        Sniffed::NotTzif => None,
+    })
 }
 
 /// Load a zoneinfo tree rooted at `dir`. Zone names are paths relative to `dir`. The
@@ -295,8 +297,10 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
             if !f.is_file() {
                 return Ok(None);
             }
-            let data = tzif::read(f)?;
-            Ok(tzif::is_tzif(&data).then_some(data))
+            Ok(match tzif::read(f)? {
+                Sniffed::Tzif(data) => Some(data),
+                Sniffed::NotTzif => None,
+            })
         });
         match read {
             Ok(Some(data)) => out.push((split_archive_path(&name), Ok(data))),
@@ -347,8 +351,7 @@ pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
         if !ty.is_file() {
             continue;
         }
-        let data = tzif::read(entry)?;
-        if tzif::is_tzif(&data) {
+        if let Sniffed::Tzif(data) = tzif::read(entry)? {
             files.insert(path, data);
         }
     }

@@ -98,50 +98,54 @@ pub fn is_tzif(bytes: &[u8]) -> bool {
     bytes.starts_with(b"TZif")
 }
 
-/// The longest footer [`read`] takes. A footer is one POSIX TZ string, a few dozen
-/// bytes in practice; a file whose footer runs longer than this is read up to here, and
-/// fails to parse as missing its footer.
-pub const MAX_FOOTER: u64 = 64 << 10;
+/// What [`read`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sniffed {
+    /// Input that starts with the TZif magic number: a whole TZif file, or, when the
+    /// input ends early, the part there was, for [`Tzif::parse`] to find truncated.
+    Tzif(Vec<u8>),
+    /// Input that doesn't start with the magic number.
+    NotTzif,
+}
 
 /// Read one TZif file from `reader`: exactly the bytes its headers say it holds, so a
-/// file that only starts like TZif, or data after one, is never read. Returns what was
-/// read, for [`Tzif::parse`] to check: a whole TZif file; or, when the input ends early
-/// or isn't TZif, the part there was (for input that isn't TZif, at most its first 4
-/// bytes). The buffer grows only as bytes arrive, so counts in a header can't make it
-/// allocate more than the input holds.
-pub fn read(reader: impl Read) -> io::Result<Vec<u8>> {
+/// file that only starts like TZif, or data after one, is never read. Input that isn't
+/// TZif costs a read of 4 bytes.
+pub fn read(mut reader: impl Read) -> io::Result<Sniffed> {
     /// Read `n` more bytes into `out`; false if the input ended first.
     fn part(r: &mut impl Read, out: &mut Vec<u8>, n: u64) -> io::Result<bool> {
         Ok(r.take(n).read_to_end(out)? as u64 == n)
     }
     // The magic number first, unbuffered: most files read are not TZif.
-    let mut reader = reader;
     let mut out = Vec::with_capacity(HEADER_LEN);
     if !part(&mut reader, &mut out, 4)? || !is_tzif(&out) {
-        return Ok(out);
+        return Ok(Sniffed::NotTzif);
     }
     let mut r = BufReader::with_capacity(8 << 10, reader);
+    let whole = |out| Ok(Sniffed::Tzif(out));
     if !part(&mut r, &mut out, HEADER_LEN as u64 - 4)? {
-        return Ok(out);
+        return whole(out);
     }
-    let Ok((version, h1)) = Header::read(&out) else { return Ok(out) };
+    let Ok((version, h1)) = Header::read(&out) else { return whole(out) };
     if !part(&mut r, &mut out, h1.block_len(Width::Bits32))? || version == Version::V1 {
-        return Ok(out);
+        return whole(out);
     }
     let second = out.len();
     if !part(&mut r, &mut out, HEADER_LEN as u64)? {
-        return Ok(out);
+        return whole(out);
     }
-    let Ok((_, h2)) = Header::read(&out[second..]) else { return Ok(out) };
+    let Ok((_, h2)) = Header::read(&out[second..]) else { return whole(out) };
     if !part(&mut r, &mut out, h2.block_len(Width::Bits64))? {
-        return Ok(out);
+        return whole(out);
     }
-    // The footer: a newline, the TZ string, a newline.
-    let mut footer = (&mut r).take(MAX_FOOTER);
-    if footer.read_until(b'\n', &mut out)? == 1 && out.ends_with(b"\n") {
-        footer.read_until(b'\n', &mut out)?;
+    // The footer: a newline, the TZ string, a newline. Read through the first newline;
+    // if that was the leading one, read through the closing one.
+    let footer = out.len();
+    r.read_until(b'\n', &mut out)?;
+    if out[footer..] == *b"\n" {
+        r.read_until(b'\n', &mut out)?;
     }
-    Ok(out)
+    whole(out)
 }
 
 /// How wide a data block's times are: 32 bits in the version 1 block, 64 in the block
@@ -748,35 +752,38 @@ mod tests {
     }
 
     /// `read` takes exactly the file, whatever follows it, and every prefix of a file
-    /// whole, for `parse` to find truncated.
+    /// that holds the magic number whole, for `parse` to find truncated.
     #[test]
     fn reads_exactly_one_file() {
         for version in [Version::V1, Version::V2, Version::V4] {
             let file = utc(version);
             let followed = [&file[..], b"\nmore data that is not part of it"].concat();
-            assert_eq!(read(&followed[..]).unwrap(), file, "{version:?}");
+            assert_eq!(read(&followed[..]).unwrap(), Sniffed::Tzif(file.clone()), "{version:?}");
             for n in 0..file.len() {
-                let part = read(&file[..n]).unwrap();
+                let Sniffed::Tzif(part) = read(&file[..n]).unwrap() else {
+                    assert!(n < 4, "{version:?} cut to {n}");
+                    continue;
+                };
                 assert_eq!(part, &file[..n], "{version:?} cut to {n}");
                 assert!(Tzif::parse(&part).is_err(), "{version:?} cut to {n}");
             }
         }
-        assert_eq!(read(&b"#!/bin/sh\necho hi\n"[..]).unwrap(), b"#!/b");
+        assert_eq!(read(&b"#!/bin/sh\necho hi\n"[..]).unwrap(), Sniffed::NotTzif);
     }
 
-    /// Input that only starts like TZif, or never ends, is read only as far as a TZif
-    /// file could go.
+    /// Input that only starts like TZif is read only as far as a TZif file could go; a
+    /// footer with no closing newline, to the end.
     #[test]
     fn reads_no_further_than_tzif_could() {
         // "TZif2" and zeros forever: empty counts, then a second header without magic.
-        let endless = read(b"TZif2".chain(io::repeat(0))).unwrap();
+        let Sniffed::Tzif(endless) = read(b"TZif2".chain(io::repeat(0))).unwrap() else { panic!() };
         assert_eq!(endless.len(), 2 * HEADER_LEN);
-        // A footer that never ends stops at MAX_FOOTER, counting its leading newline.
         let mut file = utc(Version::V2);
-        file.truncate(file.len() - "\nUTC0\n".len());
-        let endless = read((&file[..]).chain(b"\n".as_slice()).chain(io::repeat(b'x'))).unwrap();
-        assert_eq!(endless.len() as u64, file.len() as u64 + MAX_FOOTER);
-        assert_eq!(Tzif::parse(&endless), Err(TzifError::MissingFooter));
+        file.truncate(file.len() - "UTC0\n".len());
+        let unclosed = [&file[..], &[b'x'; 100_000]].concat();
+        let Sniffed::Tzif(read) = read(&unclosed[..]).unwrap() else { panic!() };
+        assert_eq!(read, unclosed);
+        assert_eq!(Tzif::parse(&read), Err(TzifError::MissingFooter));
     }
 
     /// Counts in a header that the data doesn't back are truncation, not allocations.
@@ -785,6 +792,6 @@ mod tests {
         let mut file = utc(Version::V1);
         file[36..40].copy_from_slice(&u32::MAX.to_be_bytes()); // typecnt
         assert_eq!(Tzif::parse(&file), Err(TzifError::Truncated));
-        assert_eq!(read(&file[..]).unwrap(), file);
+        assert_eq!(read(&file[..]).unwrap(), Sniffed::Tzif(file));
     }
 }
