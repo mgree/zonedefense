@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
+use crate::compression::{self, DecompressError};
 use crate::tzif::{Sniffed, TzifError};
 use crate::{jdk, tzif};
 
@@ -56,7 +57,9 @@ pub enum LoadError {
     #[error("{0}: zip archive: {1}")]
     Zip(PathBuf, #[source] zip::result::ZipError),
     #[error("{0}: tar archive: {1}")]
-    Tar(PathBuf, #[source] io::Error),
+    Tar(PathBuf, #[source] TarError),
+    #[error("{0}: {1}-compressed, which can't be read yet; decompress it first")]
+    Compressed(PathBuf, compression::Unsupported),
     #[error("{0}: not a directory, TZif file, zip or tar archive")]
     UnknownFormat(PathBuf),
     #[error("{0}: no TZif data found")]
@@ -311,21 +314,95 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
     Ok(out)
 }
 
+/// Why a tar archive could not be read to its end.
+#[derive(Debug, Error)]
+pub enum TarError {
+    #[error("{0}-compressed, which can't be read yet; decompress it first")]
+    Compressed(compression::Unsupported),
+    #[error("cannot read {at}: {source}")]
+    Read {
+        at: Place,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Where in a tar archive reading stopped.
+#[derive(Debug)]
+pub enum Place {
+    Start,
+    /// After the entry of this path.
+    After(String),
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Place::Start => f.write_str("from the start"),
+            Place::After(path) => write!(f, "past {path}"),
+        }
+    }
+}
+
+/// A tar archive's TZif entries, as far as it could be read.
+#[derive(Debug)]
+pub struct TarEntries {
+    pub entries: Vec<ArchiveEntry>,
+    /// Why the rest of the archive couldn't be read, if it couldn't.
+    pub error: Option<TarError>,
+}
+
 /// TZif entries of a tar archive, gzipped or not, as path components. Hard and symbolic
 /// links to TZif entries (zoneinfo tarballs use them for aliases) are followed within the
 /// archive. The archive is read as a stream, and each entry only as far as TZif could go.
-pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
-    let mut archive = io::BufReader::new(archive);
-    let gzipped = archive.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-    let reader: Box<dyn Read + '_> =
-        if gzipped { Box::new(flate2::read::MultiGzDecoder::new(archive)) } else { Box::new(archive) };
+/// An archive that breaks off keeps the entries before the break.
+pub fn tar_entries(archive: impl Read) -> TarEntries {
+    let mut files: BTreeMap<Vec<String>, Contents> = BTreeMap::new();
+    let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let error = read_tar(archive, &mut files, &mut links).err();
+    // Links to links: resolve repeatedly, a bounded number of times.
+    for _ in 0..8 {
+        let mut added = false;
+        for (path, target) in &links {
+            if !files.contains_key(path)
+                && let Some(contents) = files.get(target).cloned()
+            {
+                files.insert(path.clone(), contents);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    TarEntries { entries: files.into_iter().collect(), error }
+}
+
+/// Read a tar archive's TZif files and links into `files` and `links`, as far as it goes.
+/// An entry whose data breaks off is kept with its error, or with the TZif bytes before
+/// the break, for parsing to find truncated.
+fn read_tar(
+    archive: impl Read,
+    files: &mut BTreeMap<Vec<String>, Contents>,
+    links: &mut Vec<(Vec<String>, Vec<String>)>,
+) -> Result<(), TarError> {
+    let reader = compression::decompressed(archive).map_err(|e| match e {
+        DecompressError::Unsupported(c) => TarError::Compressed(c),
+        DecompressError::Io(source) => TarError::Read { at: Place::Start, source },
+    })?;
     let mut archive = tar::Archive::new(reader);
     archive.set_ignore_zeros(true);
-    let mut files: BTreeMap<Vec<String>, Vec<u8>> = BTreeMap::new();
-    let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
-    for entry in archive.entries()? {
-        let entry = entry?;
-        let path = split_archive_path(&entry.path()?.to_string_lossy());
+    let mut at = Place::Start;
+    let entries = archive.entries().map_err(|source| TarError::Read { at: Place::Start, source })?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(source) => return Err(TarError::Read { at, source }),
+        };
+        let raw_path = entry.path_bytes();
+        let name = String::from_utf8_lossy(&raw_path).into_owned();
+        let path = split_archive_path(&name);
+        at = Place::After(name);
         let ty = entry.header().entry_type();
         if ty.is_hard_link() || ty.is_symlink() {
             let Ok(Some(target)) = entry.link_name() else { continue };
@@ -351,26 +428,17 @@ pub fn tar_entries(archive: impl Read) -> io::Result<Vec<ArchiveEntry>> {
         if !ty.is_file() {
             continue;
         }
-        if let Sniffed::Tzif(data) = tzif::read(entry)? {
-            files.insert(path, data);
-        }
-    }
-    // Links to links: resolve repeatedly, a bounded number of times.
-    for _ in 0..8 {
-        let mut added = false;
-        for (path, target) in &links {
-            if !files.contains_key(path)
-                && let Some(data) = files.get(target).cloned()
-            {
-                files.insert(path.clone(), data);
-                added = true;
+        match tzif::read(entry) {
+            Ok(Sniffed::Tzif(data)) => {
+                files.insert(path, Ok(data));
+            }
+            Ok(Sniffed::NotTzif) => {}
+            Err(e) => {
+                files.insert(path, Err(e.into()));
             }
         }
-        if !added {
-            break;
-        }
     }
-    Ok(files.into_iter().map(|(path, data)| (path, Ok(data))).collect())
+    Ok(())
 }
 
 fn split_archive_path(p: &str) -> Vec<String> {
@@ -381,8 +449,11 @@ pub fn is_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
 }
 
+/// Where a tar header's `ustar` magic ends.
+const TAR_MAGIC_END: usize = 262;
+
 pub fn is_tar(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x1f, 0x8b]) || bytes.get(257..262) == Some(b"ustar")
+    compression::is_gzip(bytes) || bytes.get(257..TAR_MAGIC_END) == Some(b"ustar")
 }
 
 /// An instance loaded by [`load_path`], and what is known about where it came from.
@@ -494,15 +565,32 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         for jdk_file in ["lib/tzdb.dat", "jre/lib/tzdb.dat", "tzdb.dat"] {
             let p = path.join(jdk_file);
             if p.is_file() && !path.join("America").exists() {
-                let bytes = fs::read(&p).map_err(|e| LoadError::Io(p.clone(), e))?;
-                let header = jdk::read_header(&bytes).map_err(|e| LoadError::BadJdk(p.clone(), e))?;
+                let file = File::open(&p).map_err(|e| LoadError::Io(p.clone(), e))?;
+                let header = jdk::read_header_from(BufReader::new(file)).map_err(|e| match e {
+                    jdk::ReadError::Format(e) => LoadError::BadJdk(p.clone(), e),
+                    jdk::ReadError::Io(e) => LoadError::Io(p.clone(), e),
+                })?;
                 return Err(LoadError::UnsupportedJdk { path: p, releases: JdkReleases(header.releases) });
             }
         }
         return load_dir(path, window);
     }
-    let bytes = fs::read(path).map_err(io_err)?;
-    if tzif::is_tzif(&bytes) {
+    let file = File::open(path).map_err(io_err)?;
+    if meta.is_file() {
+        load_file(path, file, window)
+    } else {
+        // A pipe, say: zips are read from their end, so it is read whole.
+        let mut bytes = Vec::new();
+        let mut file = file;
+        file.read_to_end(&mut bytes).map_err(io_err)?;
+        load_file(path, io::Cursor::new(bytes), window)
+    }
+}
+
+/// [`load_path`] for a file, read as far as its format needs.
+fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<Loaded, LoadError> {
+    let io_err = |e| LoadError::Io(path.to_path_buf(), e);
+    if let Sniffed::Tzif(bytes) = tzif::read(&mut file).map_err(io_err)? {
         // A lone file is a zone, whatever its name.
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut tzdb = TzdbInstance::new(window);
@@ -514,13 +602,29 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
         let origin = Origin::TzifFile(path.to_path_buf());
         return Ok(Loaded { tzdb, origin, releases: vec![], problems });
     }
-    if let Ok(header) = jdk::read_header(&bytes) {
-        return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
+    file.rewind().map_err(io_err)?;
+    match jdk::read_header_from(BufReader::new(&mut file)) {
+        Ok(header) => {
+            return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
+        }
+        Err(jdk::ReadError::Format(_)) => {}
+        Err(jdk::ReadError::Io(e)) => return Err(io_err(e)),
     }
-    let (kind, entries) = if is_zip(&bytes) {
-        (ArchiveKind::Zip, zip_entries(io::Cursor::new(&bytes)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?)
-    } else if is_tar(&bytes) {
-        (ArchiveKind::Tar, tar_entries(&bytes[..]).map_err(|e| LoadError::Tar(path.to_path_buf(), e))?)
+    file.rewind().map_err(io_err)?;
+    let mut head = Vec::with_capacity(TAR_MAGIC_END);
+    (&mut file).take(TAR_MAGIC_END as u64).read_to_end(&mut head).map_err(io_err)?;
+    file.rewind().map_err(io_err)?;
+    let (kind, entries) = if is_zip(&head) {
+        let entries = zip_entries(BufReader::new(file)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?;
+        (ArchiveKind::Zip, entries)
+    } else if let Some(c) = compression::Unsupported::of(&head) {
+        return Err(LoadError::Compressed(path.to_path_buf(), c));
+    } else if is_tar(&head) {
+        // An instance missing the zones past a break would pass for a whole one.
+        match tar_entries(file) {
+            TarEntries { entries, error: None } => (ArchiveKind::Tar, entries),
+            TarEntries { error: Some(e), .. } => return Err(LoadError::Tar(path.to_path_buf(), e)),
+        }
     } else {
         return Err(LoadError::UnknownFormat(path.to_path_buf()));
     };
@@ -756,6 +860,70 @@ mod tests {
         assert!(matches!(load("text", b"hello"), Err(LoadError::UnknownFormat(_))));
         assert!(matches!(load("a.zip", b"PK\x03\x04garbage"), Err(LoadError::Zip(..))));
         assert!(matches!(load("a.tgz", &[0x1f, 0x8b, 0, 0, 0]), Err(LoadError::Tar(..))));
+        let zstd = load("a.tar.zst", &[0x28, 0xb5, 0x2f, 0xfd, 0, 0]);
+        assert!(matches!(zstd, Err(LoadError::Compressed(_, compression::Unsupported::Zstd))), "{zstd:?}");
+    }
+
+    /// A tar of TZif files, one per name.
+    fn tar_of(names: &[&str]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let data = utc_tzif();
+        for name in names {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, name, data.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn keeps_what_a_broken_tar_holds() {
+        let whole = tar_of(&["UTC", "Etc/UTC", "Zulu"]);
+        let len = utc_tzif().len();
+        // Into the header of the third entry, and into the data of the second.
+        let header_cut = &whole[..2 * (512 + len.next_multiple_of(512)) + 100];
+        let TarEntries { entries, error: Some(TarError::Read { at: Place::After(at), .. }) } = tar_entries(header_cut)
+        else {
+            panic!("the tar breaks off in a header")
+        };
+        assert_eq!(at, "Etc/UTC");
+        assert!(entries.iter().all(|(_, c)| c.is_ok()));
+        assert_eq!(entries.iter().map(|(p, _)| p.join("/")).collect::<Vec<_>>(), ["Etc/UTC", "UTC"]);
+
+        let data_cut = &whole[..512 + len.next_multiple_of(512) + 512 + 10];
+        let TarEntries { entries, error: Some(TarError::Read { at: Place::After(at), .. }) } = tar_entries(data_cut)
+        else {
+            panic!("the tar breaks off in an entry's data")
+        };
+        assert_eq!(at, "Etc/UTC");
+        let (tzdb, problems) = tzdb_from_entries(entries.into_iter().map(|(p, c)| (p.join("/"), c)), Window::default());
+        assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["UTC"]);
+        assert!(matches!(&problems[..], [Problem { name, .. }] if name == "Etc/UTC"), "{problems:?}");
+
+        // Not a tar at all, and a compression that can't be read.
+        let TarEntries { entries, error: Some(TarError::Read { at: Place::Start, .. }) } = tar_entries(&[1; 600][..])
+        else {
+            panic!("junk is no tar")
+        };
+        assert!(entries.is_empty());
+        let zstd = [0x28, 0xb5, 0x2f, 0xfd, 0, 0];
+        assert!(matches!(
+            tar_entries(&zstd[..]),
+            TarEntries { error: Some(TarError::Compressed(compression::Unsupported::Zstd)), .. }
+        ));
+    }
+
+    #[test]
+    fn loads_a_broken_tar_as_an_error_and_a_piped_one_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = tar_of(&["UTC", "Etc/UTC"]);
+        let path = dir.path().join("zones.tar");
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert!(matches!(load_path(&path, Window::default()), Err(LoadError::Tar(..))));
+        // A file that can't seek, read through the same code from memory.
+        let loaded = load_file(&path, io::Cursor::new(whole), Window::default()).unwrap();
+        assert_eq!(loaded.tzdb.zones().len(), 2);
     }
 
     #[test]
@@ -777,7 +945,8 @@ mod tests {
             b.append_link(&mut h, name, target).unwrap();
         }
         let bytes = b.into_inner().unwrap();
-        let names: Vec<String> = tar_entries(&bytes[..]).unwrap().into_iter().map(|(p, _)| p.join("/")).collect();
+        let TarEntries { entries, error: None } = tar_entries(&bytes[..]) else { panic!("the tar reads whole") };
+        let names: Vec<String> = entries.into_iter().map(|(p, _)| p.join("/")).collect();
         assert_eq!(names, vec!["Etc/UTC", "Etc/Zulu", "UTC", "Zulu"]);
     }
 
@@ -799,7 +968,8 @@ mod tests {
             e.finish().unwrap()
         };
         let names = |bytes: &[u8]| -> Vec<String> {
-            tar_entries(bytes).unwrap().into_iter().map(|(p, _)| p.join("/")).collect()
+            let TarEntries { entries, error: None } = tar_entries(bytes) else { panic!("the tar reads whole") };
+            entries.into_iter().map(|(p, _)| p.join("/")).collect()
         };
         // `cat a.tar b.tar`, and `cat a.tar.gz b.tar.gz`.
         let plain = [one("UTC"), one("Etc/UTC")].concat();

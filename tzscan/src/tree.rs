@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tzdata_formats::jdk::{self, TzdbDatError, TzdbDatHeader};
-use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES};
+use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, EntryError, PYTHON_VERSION_NAMES, TarEntries, TarError};
 use tzdata_formats::tzif::{self, Sniffed};
 
 use crate::icu;
@@ -68,6 +68,9 @@ pub enum Unreadable {
     Io(Arc<io::Error>),
     #[error("zip archive: {0}")]
     Zip(#[source] Arc<zip::result::ZipError>),
+    /// A tar archive, from the start or past some entry.
+    #[error("tar archive: {0}")]
+    Tar(#[source] Arc<TarError>),
     /// An entry of an archive with no TZif entries that could be read.
     #[error(transparent)]
     Entry(EntryError),
@@ -154,45 +157,6 @@ pub fn wanted(path: &str) -> Wanted {
 
 fn is_tar_name(name: &str) -> bool {
     name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar")
-}
-
-/// Read what [`wanted`] asked for; `None` if the file turns out not to be wanted. Only
-/// zips from a stream are read whole, since a zip's directory is at its end; `len`, the
-/// stream's size for the file, if it has one, sizes the buffer for them.
-pub fn read(wanted: Wanted, reader: impl Read, len: Option<u64>) -> Result<Option<File>, Unreadable> {
-    Ok(match wanted {
-        Wanted::Nothing => None,
-        Wanted::Icu => Some(File::Icu),
-        Wanted::Text(lines) => Some(File::Text(read_lines(reader, lines)?)),
-        Wanted::Jdk => Some(File::Jdk(match jdk::read_header_from(BufReader::new(reader)) {
-            Ok(header) => Ok(header),
-            Err(jdk::ReadError::Format(e)) => Err(e),
-            Err(jdk::ReadError::Io(e)) => return Err(e.into()),
-        })),
-        Wanted::PythonInit => {
-            let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
-            (!text.is_empty()).then_some(File::Text(text))
-        }
-        Wanted::MaybeTzif => match tzif::read(reader)? {
-            Sniffed::Tzif(bytes) => Some(File::Tzif(bytes)),
-            Sniffed::NotTzif => None,
-        },
-        Wanted::Localtime => Some(match tzif::read(reader)? {
-            Sniffed::Tzif(bytes) => File::Tzif(bytes),
-            Sniffed::NotTzif => File::NotTzif,
-        }),
-        Wanted::Archive(ArchiveKind::Tar) => Some(File::Archive(ArchiveKind::Tar, source::tar_entries(reader)?)),
-        Wanted::Archive(ArchiveKind::Zip) => {
-            let mut bytes = Vec::new();
-            // A size the stream claims but doesn't back only costs a smaller buffer.
-            if let Some(len) = len.and_then(|n| usize::try_from(n).ok()) {
-                let _ = bytes.try_reserve_exact(len);
-            }
-            let mut reader = reader;
-            reader.read_to_end(&mut bytes)?;
-            Some(File::Archive(ArchiveKind::Zip, source::zip_entries(io::Cursor::new(bytes))?))
-        }
-    })
 }
 
 /// The lines of a text that `lines` keeps, each ending in a newline. A line longer than
@@ -284,10 +248,63 @@ pub fn join(dir: &str, rel: &str) -> String {
 }
 
 impl Tree {
+    /// Read what [`wanted`] asked for of the file at `path`; `None` if the file turns out
+    /// not to be wanted. Only zips from a stream are read whole, since a zip's directory is
+    /// at its end; `len`, the stream's size for the file, if it has one, sizes the buffer for
+    /// them. A tar that breaks off gives the entries before the break, and the break is
+    /// recorded as unreadable.
+    fn read(
+        &mut self,
+        path: &str,
+        wanted: Wanted,
+        reader: impl Read,
+        len: Option<u64>,
+    ) -> Result<Option<File>, Unreadable> {
+        Ok(match wanted {
+            Wanted::Nothing => None,
+            Wanted::Icu => Some(File::Icu),
+            Wanted::Text(lines) => Some(File::Text(read_lines(reader, lines)?)),
+            Wanted::Jdk => Some(File::Jdk(match jdk::read_header_from(BufReader::new(reader)) {
+                Ok(header) => Ok(header),
+                Err(jdk::ReadError::Format(e)) => Err(e),
+                Err(jdk::ReadError::Io(e)) => return Err(e.into()),
+            })),
+            Wanted::PythonInit => {
+                let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
+                (!text.is_empty()).then_some(File::Text(text))
+            }
+            Wanted::MaybeTzif => match tzif::read(reader)? {
+                Sniffed::Tzif(bytes) => Some(File::Tzif(bytes)),
+                Sniffed::NotTzif => None,
+            },
+            Wanted::Localtime => Some(match tzif::read(reader)? {
+                Sniffed::Tzif(bytes) => File::Tzif(bytes),
+                Sniffed::NotTzif => File::NotTzif,
+            }),
+            Wanted::Archive(ArchiveKind::Tar) => {
+                let TarEntries { entries, error } = source::tar_entries(reader);
+                if let Some(e) = error {
+                    self.unreadable.push((path.to_string(), Unreadable::Tar(Arc::new(e))));
+                }
+                Some(File::Archive(ArchiveKind::Tar, entries))
+            }
+            Wanted::Archive(ArchiveKind::Zip) => {
+                let mut bytes = Vec::new();
+                // A size the stream claims but doesn't back only costs a smaller buffer.
+                if let Some(len) = len.and_then(|n| usize::try_from(n).ok()) {
+                    let _ = bytes.try_reserve_exact(len);
+                }
+                let mut reader = reader;
+                reader.read_to_end(&mut bytes)?;
+                Some(File::Archive(ArchiveKind::Zip, source::zip_entries(io::Cursor::new(bytes))?))
+            }
+        })
+    }
+
     /// Record a file found at `path`, by what [`wanted`] asks of it.
     pub fn add_file(&mut self, path: String, wanted: Wanted, reader: impl Read, len: Option<u64>) {
         self.files_seen += 1;
-        match read(wanted, reader, len) {
+        match self.read(&path, wanted, reader, len) {
             Ok(Some(File::Archive(kind, entries))) => self.add_archive(path, kind, entries),
             Ok(Some(file)) => {
                 self.files.insert(path, Arc::new(file));
@@ -500,7 +517,7 @@ mod tests {
 
     #[test]
     fn reads_only_what_is_wanted() {
-        let read = |w, b: &[u8]| read(w, b, None).unwrap();
+        let read = |w, b: &[u8]| Tree::default().read("/x", w, b, None).unwrap();
         assert!(matches!(read(Wanted::MaybeTzif, b"TZif2rest"), Some(File::Tzif(b)) if b == b"TZif2rest"));
         assert!(read(Wanted::MaybeTzif, b"#!/bin/sh").is_none());
         assert!(matches!(read(Wanted::Localtime, b"#!/bin/sh"), Some(File::NotTzif)));
@@ -528,7 +545,7 @@ mod tests {
     fn skips_long_lines() {
         let long = vec![b'x'; MAX_LINE as usize * 3];
         let input = [&long[..], b"\nDATA=2024a\n", &long[..], b"DATA=no newline after a long line"].concat();
-        let read = |lines| match super::read(Wanted::Text(lines), &input[..], None).unwrap() {
+        let read = |lines| match Tree::default().read("/x", Wanted::Text(lines), &input[..], None).unwrap() {
             Some(File::Text(t)) => t,
             other => panic!("{other:?}"),
         };
@@ -536,7 +553,7 @@ mod tests {
         assert_eq!(read(Lines::First), "");
         // A line exactly as long as the limit, without a newline, is whole.
         let exact = [b"DATA=".as_slice(), &vec![b'1'; MAX_LINE as usize - 5]].concat();
-        match super::read(Wanted::Text(Lines::Starting(&["DATA"])), &exact[..], None).unwrap() {
+        match Tree::default().read("/x", Wanted::Text(Lines::Starting(&["DATA"])), &exact[..], None).unwrap() {
             Some(File::Text(t)) => assert_eq!(t.len(), MAX_LINE as usize + 1),
             other => panic!("{other:?}"),
         }
@@ -555,5 +572,25 @@ mod tests {
         let entries = vec![(vec!["UTC".into()], Ok(b"TZif2".to_vec())), (vec!["Bad".into()], error())];
         t.add_archive("/x/zones.zip".into(), ArchiveKind::Zip, entries);
         assert!(matches!(&*t.files["/x/zones.zip"], File::Archive(_, e) if e.len() == 2));
+    }
+
+    /// A tar that breaks off keeps the entries before the break; the break is unreadable.
+    #[test]
+    fn keeps_what_a_broken_tar_holds() {
+        let mut b = tar::Builder::new(Vec::new());
+        for name in ["UTC", "Zulu"] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_cksum();
+            b.append_data(&mut h, name, &b"TZif2"[..]).unwrap();
+        }
+        let whole = b.into_inner().unwrap();
+        let mut t = Tree::default();
+        let path = "/x/zoneinfo.tar";
+        t.add_file(path.into(), wanted(path), &whole[..1024 + 100], None);
+        assert!(matches!(&*t.files[path], File::Archive(_, e) if e.len() == 1));
+        let [(at, Unreadable::Tar(e))] = &t.unreadable[..] else { panic!("{:?}", t.unreadable) };
+        assert_eq!(at, path);
+        assert!(e.to_string().starts_with("cannot read past UTC: "), "{e}");
     }
 }

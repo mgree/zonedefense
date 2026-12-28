@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -19,6 +19,8 @@ use std::process::{Command, ExitStatus, Stdio};
 use rustix::process::Signal;
 use serde::Deserialize;
 use thiserror::Error;
+
+use tzdata_formats::compression::{self, DecompressError, Unsupported};
 
 use crate::tree::{self, Tree};
 
@@ -41,9 +43,9 @@ pub enum StreamError {
     #[error("the stream holds no tar entries")]
     Empty,
     #[error("the stream is {0}-compressed, which tzscan cannot read; decompress it first")]
-    Compressed(Compression),
+    Compressed(Unsupported),
     #[error("layer {layer} is {compression}-compressed, which tzscan cannot read yet")]
-    CompressedLayer { layer: String, compression: Compression },
+    CompressedLayer { layer: String, compression: Unsupported },
     #[error("the image archive's manifest.json is not a docker-archive manifest: {0}")]
     Manifest(#[source] serde_json::Error),
     #[error("the image archive holds {0} images; save exactly one")]
@@ -147,50 +149,11 @@ pub fn from_path(path: &Path) -> Result<Tree, StreamError> {
     read_stream(file)
 }
 
-const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
-
-/// A compression tzscan recognizes but cannot read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Compression {
-    Zstd,
-    Xz,
-    Bzip2,
-}
-
-impl Compression {
-    /// The compression `head`, the start of a stream, has, by its magic number.
-    fn of(head: &[u8]) -> Option<Compression> {
-        [
-            (&[0x28, 0xb5, 0x2f, 0xfd][..], Compression::Zstd),
-            (&[0xfd, b'7', b'z', b'X', b'Z', 0], Compression::Xz),
-            (b"BZh", Compression::Bzip2),
-        ]
-        .into_iter()
-        .find_map(|(magic, c)| head.starts_with(magic).then_some(c))
-    }
-}
-
-impl fmt::Display for Compression {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Compression::Zstd => "zstd",
-            Compression::Xz => "xz",
-            Compression::Bzip2 => "bzip2",
-        })
-    }
-}
-
-/// A reader that decompresses gzip if the stream starts with its magic number.
+/// The whole stream, decompressed.
 fn decompressed<'a>(reader: impl Read + 'a) -> Result<Box<dyn Read + 'a>, StreamError> {
-    let mut reader = BufReader::with_capacity(64 << 10, reader);
-    let head = reader.fill_buf().map_err(StreamError::Read)?;
-    if let Some(c) = Compression::of(head) {
-        return Err(StreamError::Compressed(c));
-    }
-    Ok(if head.starts_with(&GZIP_MAGIC) {
-        Box::new(flate2::read::MultiGzDecoder::new(reader))
-    } else {
-        Box::new(reader)
+    compression::decompressed(reader).map_err(|e| match e {
+        DecompressError::Unsupported(c) => StreamError::Compressed(c),
+        DecompressError::Io(e) => StreamError::Read(e),
     })
 }
 
@@ -240,7 +203,7 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     let mut rootfs = Tree::default();
     let mut layers: BTreeMap<String, Tree> = BTreeMap::new();
     // Layers tzscan can't decompress, an error only if the manifest lists them.
-    let mut compressed: BTreeMap<String, Compression> = BTreeMap::new();
+    let mut compressed: BTreeMap<String, Unsupported> = BTreeMap::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut oci_layout = false;
     let mut empty = true;
@@ -261,11 +224,11 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         if ty.is_file() && layer_path(&archive_path) {
             let len = entry.size();
             let (head, rest) = peek(entry, 512).map_err(StreamError::Read)?;
-            if head.starts_with(&GZIP_MAGIC) || is_tar_start(&head) {
+            if compression::is_gzip(&head) || is_tar_start(&head) {
                 let layer =
                     read_layer(rest).map_err(|source| StreamError::Layer { layer: archive_path.clone(), source })?;
                 layers.insert(archive_path, layer);
-            } else if let Some(c) = Compression::of(&head) {
+            } else if let Some(c) = Unsupported::of(&head) {
                 compressed.insert(archive_path, c);
                 rootfs.add_file(path.clone(), tree::wanted(&path), rest, Some(len));
             } else {
@@ -315,10 +278,7 @@ fn read_all(mut reader: impl Read) -> io::Result<Vec<u8>> {
 
 /// Read one layer, a tar that may be gzipped, noting its whiteouts.
 fn read_layer(reader: impl Read) -> io::Result<Tree> {
-    let mut reader = BufReader::new(reader);
-    let gz = reader.fill_buf()?.starts_with(&GZIP_MAGIC);
-    let reader: Box<dyn Read> = if gz { Box::new(flate2::read::MultiGzDecoder::new(reader)) } else { Box::new(reader) };
-    let mut archive = tar::Archive::new(reader);
+    let mut archive = tar::Archive::new(compression::gunzipped(BufReader::new(reader))?);
     archive.set_ignore_zeros(true);
     let mut tree = Tree::default();
     for entry in archive.entries()? {
@@ -552,9 +512,9 @@ mod tests {
         // zstd.
         // Compressions tzscan can't read, of the stream and of a layer.
         for (magic, c) in [
-            (&[0x28, 0xb5, 0x2f, 0xfd][..], Compression::Zstd),
-            (b"\xfd7zXZ\0", Compression::Xz),
-            (b"BZh9", Compression::Bzip2),
+            (&[0x28, 0xb5, 0x2f, 0xfd][..], Unsupported::Zstd),
+            (b"\xfd7zXZ\0", Unsupported::Xz),
+            (b"BZh9", Unsupported::Bzip2),
         ] {
             let stream = [magic, &[0; 64]].concat();
             assert!(matches!(read_stream(&stream[..]), Err(StreamError::Compressed(x)) if x == c));
