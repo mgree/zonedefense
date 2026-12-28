@@ -31,38 +31,28 @@ use crate::tree::{self, Tree};
 /// Raise the soft limit on open files to the hard limit. The walk keeps a directory open
 /// while any of its subdirectories waits to be read, so it holds open about as many
 /// directories as its threads' paths are deep, all together; the usual soft limit of
-/// 1024 is too few for deep trees and many threads. A directory that can't be opened is
-/// reported as unreadable, so a limit that stays low is visible.
+/// 1024 is too few for deep trees and many threads. An unlimited hard limit, which Linux
+/// doesn't allow for open files (it caps them at `fs.nr_open`), leaves the soft limit as
+/// it is.
 pub fn raise_open_file_limit() -> Result<(), FileLimitError> {
-    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    let raised = rustix::process::Rlimit { current: limit.maximum, maximum: limit.maximum };
-    rustix::process::setrlimit(rustix::process::Resource::Nofile, raised).map_err(|source| FileLimitError {
-        from: Limit(limit.current),
-        to: Limit(limit.maximum),
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let Some(hard) = limit.maximum else { return Ok(()) };
+    let soft = limit.current.expect("a soft limit no higher than the hard limit");
+    setrlimit(Resource::Nofile, Rlimit { current: Some(hard), maximum: Some(hard) }).map_err(|source| FileLimitError {
+        soft,
+        hard,
         source,
     })
 }
 
 #[derive(Debug, Error)]
-#[error("cannot raise the limit on open files from {from} to {to}: {source}")]
+#[error("cannot raise the limit on open files from {soft} to {hard}: {source}")]
 pub struct FileLimitError {
-    from: Limit,
-    to: Limit,
+    soft: u64,
+    hard: u64,
     #[source]
     source: rustix::io::Errno,
-}
-
-/// A resource limit, where `None` is unlimited.
-#[derive(Debug)]
-struct Limit(Option<u64>);
-
-impl std::fmt::Display for Limit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(n) => write!(f, "{n}"),
-            None => f.write_str("unlimited"),
-        }
-    }
 }
 
 /// The default number of threads: the work is mostly waiting, so more than the cores.
