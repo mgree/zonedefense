@@ -230,6 +230,16 @@ pub enum Unreadable {
     /// An entry of an archive with no TZif entries that could be read.
     #[error("entry {entry}: {error}")]
     Entry { entry: RawPath, error: EntryError },
+    /// A hard link in a tar stream to a file read for another purpose, by its own
+    /// name, and not kept for this one; a stream can't be read again.
+    #[error("hard link to {target}, which was read for another purpose and can't be read again for this one")]
+    HardLink { target: TreePath },
+    /// A link in a tar with no target.
+    #[error("a link with no target")]
+    NoTarget,
+    /// A layer's whiteout naming no file in its directory: `.wh.`, `.wh..` or `.wh...`.
+    #[error("a whiteout that names no file")]
+    Whiteout,
 }
 
 impl From<io::Error> for Unreadable {
@@ -450,6 +460,34 @@ impl Tree {
             }
             Err(e) => self.unreadable.push((path, e)),
         }
+    }
+
+    /// Record a hard link in a tar to an earlier entry, `target`: share what was kept of
+    /// the target, and what kept it from being read, when reading it for its own path
+    /// kept what this path wants.
+    pub fn add_hard_link(&mut self, path: TreePath, target: TreePath) {
+        let failed: Vec<Unreadable> =
+            self.unreadable.iter().filter(|(p, _)| *p == target).map(|(_, e)| e.clone()).collect();
+        let kept = self.files.get(&target).cloned();
+        let kept = match (wanted(&path), wanted(&target)) {
+            (Wanted::Nothing, _) => return,
+            (link, target) if link == target => kept,
+            // Both are TZif or not: read for one, it is known for the other.
+            (link @ (Wanted::MaybeTzif | Wanted::Localtime), Wanted::MaybeTzif | Wanted::Localtime) => {
+                match kept.as_deref() {
+                    Some(File::Tzif(_)) => kept,
+                    _ => (link == Wanted::Localtime && failed.is_empty()).then(|| Arc::new(File::NotTzif)),
+                }
+            }
+            _ => {
+                self.unreadable.push((path, Unreadable::HardLink { target }));
+                return;
+            }
+        };
+        if let Some(file) = kept {
+            self.files.insert(path.clone(), file);
+        }
+        self.unreadable.extend(failed.into_iter().map(|e| (path.clone(), e)));
     }
 
     /// Record a zip archive on disk, reading only its directory and its TZif entries.

@@ -23,7 +23,7 @@ use thiserror::Error;
 use tzdata_formats::compression::{self, DecompressError, Unsupported};
 use tzdata_formats::path::RawPath;
 
-use crate::tree::{self, Tree, TreePath};
+use crate::tree::{self, Tree, TreePath, Unreadable};
 
 #[derive(Debug, Error)]
 pub enum StreamError {
@@ -51,7 +51,7 @@ pub enum StreamError {
     Manifest(#[source] serde_json::Error),
     #[error("the image archive holds {0} images; save exactly one")]
     ImageCount(usize),
-    #[error("the image archive's manifest.json lists layer {0}, which the archive lacks")]
+    #[error("the image archive's manifest.json lists layer {0}, which the archive lacks where layers go")]
     MissingLayer(String),
     #[error("this looks like an OCI image layout without a manifest.json, which tzscan cannot read yet")]
     OciWithoutManifest,
@@ -109,7 +109,8 @@ fn host_platform() -> String {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         "x86" => "386",
-        "powerpc64" => "ppc64le",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
         other => other,
     };
     format!("linux/{arch}")
@@ -166,13 +167,15 @@ struct ManifestEntry {
 }
 
 /// Whether an archive path is where `docker save` or `podman save` put a layer:
-/// `blobs/sha256/HEX`, `HEX/layer.tar` or `HEX.tar`.
-fn layer_path(path: &str) -> bool {
-    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    match path.split('/').collect::<Vec<_>>().as_slice() {
-        ["blobs", "sha256", h] => hex(h),
-        [h, "layer.tar"] => hex(h),
-        [name] => name.strip_suffix(".tar").is_some_and(hex),
+/// `blobs/sha256/HEX`, `blobs/sha512/HEX`, `HEX/layer.tar` or `HEX.tar`, where HEX is a
+/// SHA-256 digest except under `sha512`.
+fn layer_path(path: &[u8]) -> bool {
+    let hex = |s: &[u8], len: usize| s.len() == len && s.iter().all(u8::is_ascii_hexdigit);
+    match path.split(|&b| b == b'/').collect::<Vec<_>>().as_slice() {
+        [b"blobs", b"sha256", h] => hex(h, 64),
+        [b"blobs", b"sha512", h] => hex(h, 128),
+        [h, b"layer.tar"] => hex(h, 64),
+        [name] => name.strip_suffix(b".tar").is_some_and(|h| hex(h, 64)),
         _ => false,
     }
 }
@@ -197,9 +200,11 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     // a tool writing padding after the marker must finish rather than die of a broken pipe.
     archive.set_ignore_zeros(true);
     let mut rootfs = Tree::default();
-    let mut layers: BTreeMap<String, Tree> = BTreeMap::new();
-    // Layers tzscan can't decompress, an error only if the manifest lists them.
-    let mut compressed: BTreeMap<String, Unsupported> = BTreeMap::new();
+    // Layers by archive path, as tree paths: `/blobs/sha256/HEX`.
+    let mut layers: BTreeMap<TreePath, Tree> = BTreeMap::new();
+    // Layers tzscan can't decompress or read, an error only if the manifest lists them.
+    let mut compressed: BTreeMap<TreePath, Unsupported> = BTreeMap::new();
+    let mut broken: BTreeMap<TreePath, io::Error> = BTreeMap::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut oci_layout = false;
     let mut empty = true;
@@ -209,25 +214,29 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         // A tree path, `/etc/localtime`, whether the archive has `./etc/localtime` or
         // `etc/localtime`.
         let path = TreePath::new(&entry.path_bytes());
-        // The archive's own files, by name: those of an image archive are ASCII.
-        let archive_path = std::str::from_utf8(path.relative()).ok();
         let ty = entry.header().entry_type();
-        if ty.is_file() && archive_path == Some("manifest.json") {
+        if ty.is_file() && path.relative() == b"manifest.json" {
             manifest = Some(read_all(entry).map_err(StreamError::Read)?);
             continue;
         }
-        if archive_path == Some("oci-layout") {
+        if path.relative() == b"oci-layout" {
             oci_layout = true;
         }
-        if let Some(archive_path) = archive_path.filter(|p| ty.is_file() && layer_path(p)) {
-            let archive_path = archive_path.to_string();
+        if ty.is_file() && layer_path(path.relative()) {
             let (head, rest) = peek(entry, 512).map_err(StreamError::Read)?;
             if compression::is_gzip(&head) || is_tar_start(&head) {
-                let layer =
-                    read_layer(rest).map_err(|source| StreamError::Layer { layer: archive_path.clone(), source })?;
-                layers.insert(archive_path, layer);
+                // A layer that can't be read matters only if it is one; the tar reader
+                // skips what is left of it either way.
+                match read_layer(rest) {
+                    Ok(layer) => {
+                        layers.insert(path, layer);
+                    }
+                    Err(e) => {
+                        broken.insert(path, e);
+                    }
+                }
             } else if let Some(c) = Unsupported::of(&head) {
-                compressed.insert(archive_path, c);
+                compressed.insert(path.clone(), c);
                 rootfs.add_file(path.clone(), tree::wanted(&path), rest);
             } else {
                 // A config or manifest blob, or a filesystem's oddly named file.
@@ -254,16 +263,30 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
         Err(e) => return Err(StreamError::Manifest(e)),
     };
     let [image] = <[ManifestEntry; 1]>::try_from(entries).map_err(|e| StreamError::ImageCount(e.len()))?;
+    // Each layer as listed, and where it is in the archive.
+    let listed: Vec<(String, TreePath)> = image
+        .layers
+        .into_iter()
+        .map(|layer| {
+            let path = TreePath::new(layer.as_bytes());
+            (layer, path)
+        })
+        .collect();
     let mut merged = Tree::default();
-    // A layer can be listed more than once, as the empty layer often is: it is copied
-    // for all but its last use.
-    for (i, layer) in image.layers.iter().enumerate() {
-        if let Some(&compression) = compressed.get(layer) {
+    let mut remaining = listed.as_slice();
+    while let [(layer, path), rest @ ..] = remaining {
+        if let Some(&compression) = compressed.get(path) {
             return Err(StreamError::CompressedLayer { layer: layer.clone(), compression });
         }
-        let tree =
-            if image.layers[i + 1..].contains(layer) { layers.get(layer).cloned() } else { layers.remove(layer) };
+        if let Some(source) = broken.remove(path) {
+            return Err(StreamError::Layer { layer: layer.clone(), source });
+        }
+        // A layer can be listed more than once, as the empty layer often is: it is
+        // copied for all but its last use.
+        let again = rest.iter().any(|(_, p)| p == path);
+        let tree = if again { layers.get(path).cloned() } else { layers.remove(path) };
         merged.apply_layer(tree.ok_or_else(|| StreamError::MissingLayer(layer.clone()))?);
+        remaining = rest;
     }
     Ok(merged)
 }
@@ -286,7 +309,11 @@ fn read_layer(reader: impl Read) -> io::Result<Tree> {
         if name == b".wh..wh..opq" {
             tree.opaque.insert(path.parent());
         } else if let Some(hidden) = name.strip_prefix(b".wh.") {
-            tree.whiteouts.insert(path.parent().child(hidden));
+            if [&b""[..], b".", b".."].contains(&hidden) {
+                tree.unreadable.push((path, Unreadable::Whiteout));
+            } else {
+                tree.whiteouts.insert(path.parent().child(hidden));
+            }
         } else {
             add_entry(&mut tree, path, entry, Dirs::Keep)?;
         }
@@ -314,14 +341,18 @@ fn add_entry<R: Read>(tree: &mut Tree, path: TreePath, entry: tar::Entry<'_, R>,
         }
     } else if ty.is_symlink() {
         tree.files_seen += 1;
-        let target = entry.link_name_bytes().map(|t| RawPath::from(t.into_owned())).unwrap_or_default();
-        tree.symlinks.insert(path, target);
+        match entry.link_name_bytes() {
+            Some(target) => {
+                tree.symlinks.insert(path, RawPath::from(target.into_owned()));
+            }
+            None => tree.unreadable.push((path, Unreadable::NoTarget)),
+        }
     } else if ty.is_hard_link() {
-        // A hard link names an earlier entry: share what was kept of it.
+        // A hard link names an earlier entry.
         tree.files_seen += 1;
-        let target = entry.link_name_bytes().map(|t| TreePath::new(&t));
-        if let Some(file) = target.and_then(|t| tree.files.get(&t).cloned()) {
-            tree.files.insert(path, file);
+        match entry.link_name_bytes() {
+            Some(target) => tree.add_hard_link(path, TreePath::new(&target)),
+            None => tree.unreadable.push((path, Unreadable::NoTarget)),
         }
     } else if ty.is_file() {
         tree.add_file(path.clone(), tree::wanted(&path), entry);
@@ -332,6 +363,8 @@ fn add_entry<R: Read>(tree: &mut Tree, path: TreePath, entry: tar::Entry<'_, R>,
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+
+    use std::sync::Arc;
 
     use super::*;
     use crate::tree::File;
@@ -350,6 +383,24 @@ mod tests {
         for (path, target) in links {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            b.append_link(&mut h, path, target).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    /// A tar of `files`, then hard links `(path, target)`.
+    fn tar_with_hard_links(files: &[(&str, &[u8])], links: &[(&str, &str)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (path, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, path, *data).unwrap();
+        }
+        for (path, target) in links {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Link);
             h.set_size(0);
             b.append_link(&mut h, path, target).unwrap();
         }
@@ -483,6 +534,109 @@ mod tests {
         match read_stream(&junk[..]) {
             Err(StreamError::Read(_)) => {}
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn shares_hard_links_or_says_why_not() {
+        let t = read_stream(
+            &tar_with_hard_links(
+                &[("usr/share/zoneinfo/UTC", TZIF), ("srv/data", b"not tzif"), ("srv/a.zip", b"not a zip")],
+                &[
+                    // TZif or not, it is known whichever path read it.
+                    ("etc/localtime", "usr/share/zoneinfo/UTC"),
+                    ("usr/share/zoneinfo/Etc/UTC", "./usr/share/zoneinfo/UTC"),
+                    ("etc/other/localtime", "srv/data"),
+                    // Read for another purpose.
+                    ("opt/jdk/lib/tzdb.dat", "srv/data"),
+                    // Read for the same purpose, and unreadable for it.
+                    ("srv/b.zip", "srv/a.zip"),
+                ],
+            )[..],
+        )
+        .unwrap();
+        assert_eq!(paths(&t), ["/etc/localtime", "/usr/share/zoneinfo/Etc/UTC", "/usr/share/zoneinfo/UTC"]);
+        assert!(Arc::ptr_eq(&t.files["/etc/localtime".as_bytes()], &t.files["/usr/share/zoneinfo/UTC".as_bytes()]));
+        let unreadable: Vec<String> = t.unreadable.iter().map(|(p, e)| format!("{p}: {e}")).collect();
+        match &unreadable[..] {
+            [a, b, c]
+                if a.starts_with("/srv/a.zip: zip archive")
+                    && b == "/opt/jdk/lib/tzdb.dat: hard link to /srv/data, which was read for another purpose and can't be read again for this one"
+                    && c.starts_with("/srv/b.zip: zip archive") => {}
+            other => panic!("{other:?}"),
+        }
+        // /etc/localtime is noted when it isn't TZif, however it was read.
+        let t = read_stream(&tar_with_hard_links(&[("srv/data", b"not tzif")], &[("etc/localtime", "srv/data")])[..])
+            .unwrap();
+        match t.files.get("/etc/localtime".as_bytes()).map(|f| &**f) {
+            Some(File::NotTzif) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_odd_layer_entries() {
+        let layer = tar(&[("UTC", TZIF), ("dir/.wh.", b""), ("dir/.wh..", b"")], &[]);
+        // Named as written in the manifest, `./` and all.
+        let manifest = format!(r#"[{{"Layers":["./blobs/sha512/{HEX_A}{HEX_A}"]}}]"#);
+        let bytes =
+            tar(&[(&format!("blobs/sha512/{HEX_A}{HEX_A}"), &layer), ("manifest.json", manifest.as_bytes())], &[]);
+        let t = read_stream(&bytes[..]).unwrap();
+        assert_eq!(paths(&t), ["/UTC"]);
+        let unreadable: Vec<String> = t.unreadable.iter().map(|(p, e)| format!("{p}: {e}")).collect();
+        assert_eq!(
+            unreadable,
+            ["/dir/.wh.: a whiteout that names no file", "/dir/.wh..: a whiteout that names no file"]
+        );
+        // Links with no target.
+        for ty in [tar::EntryType::Symlink, tar::EntryType::Link] {
+            // The tar crate won't write an empty link name; a header left blank has one.
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(ty);
+            h.set_size(0);
+            b.append_data(&mut h, "etc/localtime", &[][..]).unwrap();
+            let t = read_stream(&b.into_inner().unwrap()[..]).unwrap();
+            let unreadable: Vec<String> = t.unreadable.iter().map(|(p, e)| format!("{p}: {e}")).collect();
+            assert_eq!(unreadable, ["/etc/localtime: a link with no target"]);
+        }
+    }
+
+    #[test]
+    fn fails_on_broken_layers_only_if_listed() {
+        let broken = [&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3][..], &[0xff; 600]].concat();
+        let good = tar(&[("UTC", TZIF)], &[]);
+        let (a, b) = (format!("{HEX_A}.tar"), format!("{HEX_B}.tar"));
+        let manifest = |layers: &str| format!(r#"[{{"Layers":[{layers}]}}]"#);
+        let unlisted = manifest(&format!(r#""{b}""#));
+        let bytes = tar(&[(&a, &broken), (&b, &good), ("manifest.json", unlisted.as_bytes())], &[]);
+        assert_eq!(paths(&read_stream(&bytes[..]).unwrap()), ["/UTC"]);
+        let listed = manifest(&format!(r#""{a}","{b}""#));
+        let bytes = tar(&[(&a, &broken), (&b, &good), ("manifest.json", listed.as_bytes())], &[]);
+        match read_stream(&bytes[..]) {
+            Err(StreamError::Layer { layer, .. }) if layer == a => {}
+            other => panic!("{other:?}"),
+        }
+        // Without a manifest, it's a filesystem's file.
+        assert!(read_stream(&tar(&[(&a, &broken)], &[])[..]).is_ok());
+    }
+
+    #[test]
+    fn knows_layer_paths() {
+        let h64 = HEX_A;
+        let h128 = format!("{HEX_A}{HEX_B}");
+        for (path, layer) in [
+            (format!("blobs/sha256/{h64}"), true),
+            (format!("blobs/sha512/{h128}"), true),
+            (format!("{h64}/layer.tar"), true),
+            (format!("{h64}.tar"), true),
+            (format!("blobs/sha256/{h128}"), false),
+            (format!("blobs/sha512/{h64}"), false),
+            (format!("blobs/md5/{h64}"), false),
+            (format!("x{h64}.tar"), false),
+            ("layer.tar".to_string(), false),
+        ] {
+            assert_eq!(layer_path(path.as_bytes()), layer, "{path}");
         }
     }
 
