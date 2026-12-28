@@ -3,7 +3,7 @@
 //! Only the header is read for now: the format version, the tzdb release labels and
 //! the zone IDs. Decoding the serialized `ZoneRules` comes later.
 
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 
 use thiserror::Error;
 
@@ -27,18 +27,17 @@ pub struct TzdbDatHeader {
     pub region_ids: Vec<String>,
 }
 
-/// A header field, or why it couldn't be read.
-enum ReadError {
-    Format(TzdbDatError),
+/// Why a header couldn't be read from a stream: what is wrong with it, or the I/O error
+/// that stopped the reading.
+#[derive(Debug, Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Format(#[from] TzdbDatError),
+    #[error(transparent)]
     Io(io::Error),
 }
 
-impl From<TzdbDatError> for ReadError {
-    fn from(e: TzdbDatError) -> Self {
-        ReadError::Format(e)
-    }
-}
-
+/// Running out of input partway is a truncated header, as for a slice.
 impl From<io::Error> for ReadError {
     fn from(e: io::Error) -> Self {
         match e.kind() {
@@ -93,17 +92,17 @@ impl<R: Read> Reader<R> {
 /// Read the header: a format version byte (1), `TZDB`, the release labels and the
 /// region IDs, as `TzdbZoneRulesProvider` reads them.
 pub fn read_header(bytes: &[u8]) -> Result<TzdbDatHeader, TzdbDatError> {
-    read_header_from(bytes).expect("reading a slice fails only at its end")
+    read_header_from(bytes).map_err(|e| match e {
+        ReadError::Format(e) => e,
+        ReadError::Io(e) => panic!("reading a slice fails only at its end, not with {e}"),
+    })
 }
 
-/// [`read_header`] from a stream, reading no further than the header: the I/O error
-/// that stopped it, or the header or what is wrong with it.
-pub fn read_header_from(reader: impl Read) -> io::Result<Result<TzdbDatHeader, TzdbDatError>> {
-    match (Reader { r: io::BufReader::new(reader) }).header() {
-        Ok(header) => Ok(Ok(header)),
-        Err(ReadError::Format(e)) => Ok(Err(e)),
-        Err(ReadError::Io(e)) => Err(e),
-    }
+/// [`read_header`] from a stream, reading no further than the header. The reads are
+/// small, so `reader` should be buffered: a slice is, and a file can be wrapped in a
+/// [`BufReader`](io::BufReader).
+pub fn read_header_from(reader: impl BufRead) -> Result<TzdbDatHeader, ReadError> {
+    Reader { r: reader }.header()
 }
 
 #[cfg(test)]
@@ -125,9 +124,10 @@ mod tests {
         b
     }
 
+    use TzdbDatError::*;
+
     #[test]
     fn rejects_bad_headers() {
-        use TzdbDatError::*;
         assert_eq!(read_header(b"PK\x03\x04"), Err(BadMagic));
         assert_eq!(read_header(b""), Err(Truncated));
         assert_eq!(read_header(&header(2, &["2024a"], &[])), Err(UnsupportedVersion(2)));
@@ -138,5 +138,31 @@ mod tests {
         let mut bad = header(1, &["2024a"], &["UTC"]);
         *bad.last_mut().unwrap() = 0xff;
         assert_eq!(read_header(&bad), Err(NotUtf8));
+    }
+
+    /// A stream that fails partway gives its error; one that ends partway, a truncated
+    /// header.
+    #[test]
+    fn reads_from_streams() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("disk on fire"))
+            }
+        }
+        let good = header(1, &["2024a"], &["UTC", "Europe/Paris"]);
+        for n in 0..good.len() {
+            let failing = io::BufReader::new((&good[..n]).chain(Fails));
+            assert!(
+                matches!(read_header_from(failing), Err(ReadError::Io(e)) if e.to_string() == "disk on fire"),
+                "cut to {n}"
+            );
+            let ended = io::BufReader::new(&good[..n]);
+            // Cut within `TZDB`, it isn't a tzdb.dat; before or after, it's truncated.
+            let expected = if (1..7).contains(&n) { BadMagic } else { Truncated };
+            assert!(matches!(read_header_from(ended), Err(ReadError::Format(e)) if e == expected), "cut to {n}");
+        }
+        let header = read_header_from(io::BufReader::new(&good[..])).unwrap();
+        assert_eq!(header.region_ids, ["UTC", "Europe/Paris"]);
     }
 }

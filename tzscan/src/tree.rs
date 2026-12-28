@@ -164,7 +164,11 @@ pub fn read(wanted: Wanted, reader: impl Read, len: Option<u64>) -> Result<Optio
         Wanted::Nothing => None,
         Wanted::Icu => Some(File::Icu),
         Wanted::Text(lines) => Some(File::Text(read_lines(reader, lines)?)),
-        Wanted::Jdk => Some(File::Jdk(jdk::read_header_from(reader)?)),
+        Wanted::Jdk => Some(File::Jdk(match jdk::read_header_from(BufReader::new(reader)) {
+            Ok(header) => Ok(header),
+            Err(jdk::ReadError::Format(e)) => Err(e),
+            Err(jdk::ReadError::Io(e)) => return Err(e.into()),
+        })),
         Wanted::PythonInit => {
             let text = read_lines(reader, Lines::Starting(&PYTHON_VERSION_NAMES))?;
             (!text.is_empty()).then_some(File::Text(text))
