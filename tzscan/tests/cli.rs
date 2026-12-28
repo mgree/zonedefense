@@ -205,6 +205,32 @@ fn scans_directory() {
     check(code, &r);
 }
 
+/// Paths and zone names are bytes: names that differ only in bytes that aren't UTF-8 are
+/// different zones, reported apart, in a copy whose path isn't UTF-8 either.
+#[test]
+fn keeps_names_apart_by_their_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    copy_tree(&testdata("debian-2026f"), &root.join("usr/share/zoneinfo"));
+    let copy = root.join(OsStr::from_bytes(b"opt/bad\xff/zoneinfo"));
+    fs::create_dir_all(copy.join("Etc")).unwrap();
+    let utc = fs::read(testdata("debian-2026f/Etc/UTC")).unwrap();
+    for name in [&b"Etc/UTC"[..], b"Etc/bad\xff", b"Etc/bad\xfe", br"Etc/bad\xff"] {
+        fs::write(copy.join(OsStr::from_bytes(name)), &utc).unwrap();
+    }
+    let (_, r) = tzscan(&[root.to_str().unwrap(), "--all-zones"]);
+    let location = r"/opt/bad\xff/zoneinfo";
+    let found = copies(&r).into_iter().find(|c| c["location"] == location).unwrap_or_else(|| panic!("{r:#}"));
+    assert_eq!(found["zones"], 4);
+    let artifact = run(&r)["artifacts"].as_array().unwrap().iter().find(|a| a["properties"]["location"] == location);
+    assert_eq!(artifact.unwrap()["location"]["uri"], "opt/bad%FF/zoneinfo");
+    let only_in_copy: Vec<String> =
+        results(&r).into_iter().filter(|(c, _, _)| c == location).map(|(_, _, zone)| zone).collect();
+    assert_eq!(only_in_copy, [r"Etc/bad\\xff", r"Etc/bad\xfe", r"Etc/bad\xff"]);
+}
+
 #[test]
 fn scans_rootfs_tar() {
     let dir = tempfile::tempdir().unwrap();

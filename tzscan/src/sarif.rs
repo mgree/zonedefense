@@ -35,6 +35,7 @@ use tzdata_model::civil::UtcDate;
 use crate::inuse::InUse;
 use crate::walk::SkippedMount;
 use crate::{Cli, CopyReport, Coverage, ProblemReport, ReleaseReport, Report, Scanned};
+use tzdata_formats::path::RawPath;
 
 const SCANROOT: &str = "SCANROOT";
 
@@ -79,7 +80,7 @@ pub struct RunProperties<'a> {
     reference_version: Option<&'a str>,
     in_use: &'a [InUse],
     /// The differences each compared copy has, by severity, reported or not.
-    counts: BTreeMap<&'a str, BTreeMap<DifferenceSeverity, usize>>,
+    counts: BTreeMap<&'a RawPath, BTreeMap<DifferenceSeverity, usize>>,
 }
 
 /// The rules besides the difference rules.
@@ -114,8 +115,8 @@ fn rules(opts: &Options) -> Rules {
 
 /// A path within the scanned root as a URI relative to it: percent-encoded, without the
 /// leading `/`.
-fn relative_uri(path: &str) -> String {
-    sarif::encode(path.trim_start_matches('/').as_bytes())
+fn relative_uri(path: &[u8]) -> String {
+    sarif::encode(path.strip_prefix(b"/").unwrap_or(path))
 }
 
 /// The scanned root as a URI base: a `file:` URI for a directory; for a tar or image,
@@ -129,8 +130,8 @@ fn scan_root(scanned: &Scanned) -> ArtifactLocation {
 }
 
 /// Where a copy is: its archive, for a tree inside one (`archive!/tree`).
-fn copy_location(location: &str, index: usize) -> ArtifactLocation {
-    let file = location.split_once("!/").map_or(location, |(archive, _)| archive);
+fn copy_location(location: &[u8], index: usize) -> ArtifactLocation {
+    let file = location.windows(2).position(|w| w == b"!/").map_or(location, |at| &location[..at]);
     ArtifactLocation {
         uri: Some(relative_uri(file)),
         uri_base_id: Some(SCANROOT),
@@ -139,11 +140,11 @@ fn copy_location(location: &str, index: usize) -> ArtifactLocation {
     }
 }
 
-fn at_copy(location: &str, index: usize, zone: Option<&str>) -> Location {
+fn at_copy(location: &[u8], index: usize, zone: Option<&str>) -> Location {
     Location::new(copy_location(location, index), zone.map(LogicalLocation::zone))
 }
 
-fn at_path(path: &str) -> Location {
+fn at_path(path: &[u8]) -> Location {
     let artifact =
         ArtifactLocation { uri: Some(relative_uri(path)), uri_base_id: Some(SCANROOT), ..ArtifactLocation::default() };
     Location::new(artifact, None)
@@ -155,9 +156,8 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
     let rules = rules(&Options::new(report.now, cli.args.recent_years));
     let mut results = Results::new("tzscan", &rules);
 
-    let index_of = |copy: &str| report.copies.iter().position(|c| c.location == copy).expect("a finding's copy");
     for f in &report.findings {
-        let i = index_of(f.copy);
+        let i = f.index;
         for d in &f.reported {
             let level = sarif::difference_level(d.severity, cli.args.fails(d.severity));
             let message = sarif::difference_message(f.copy, d, &f.diff, SIDES, cli.args.max_intervals);
@@ -259,9 +259,11 @@ mod tests {
     #[test]
     fn names_paths_relative_to_the_root() {
         assert_eq!(
-            relative_uri("/usr/share/zoneinfo/America/Port-au-Prince"),
+            relative_uri(b"/usr/share/zoneinfo/America/Port-au-Prince"),
             "usr/share/zoneinfo/America/Port-au-Prince"
         );
-        assert_eq!(relative_uri("/srv/a:b"), "srv/a%3Ab");
+        assert_eq!(relative_uri(b"/srv/a:b"), "srv/a%3Ab");
+        assert_eq!(relative_uri(b"/srv/bad\xff"), "srv/bad%FF");
+        assert_eq!(copy_location(b"/x/zones.zip!/zoneinfo", 0).uri.as_deref(), Some("x/zones.zip"));
     }
 }

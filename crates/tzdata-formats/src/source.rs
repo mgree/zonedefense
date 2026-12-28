@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::compression::{self, DecompressError};
+use crate::path::{Escaped, RawPath, zone_name};
 use crate::tzif::{Sniffed, TzifError};
 use crate::{jdk, tzif};
 
@@ -85,38 +87,40 @@ impl fmt::Display for JdkReleases {
     }
 }
 
-/// Split a TZif file's path into its zoneinfo root and its zone name:
+/// Split a TZif file's relative path into its zoneinfo root and its zone name:
 /// `usr/share/zoneinfo/America/Argentina/Salta` gives `usr/share/zoneinfo` and
 /// `America/Argentina/Salta`.
-pub fn split_zone_path(components: &[String]) -> (String, String) {
-    let mut i = components.len().checked_sub(1).expect("a path has a file name");
-    while i > 0 && AREAS.contains(&components[i - 1].as_str()) {
+pub fn split_zone_path(path: &[u8]) -> (RawPath, String) {
+    let components: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    // Splitting gives one component at least, so the name has one at least too.
+    let mut i = components.len() - 1;
+    while i > 0 && AREAS.iter().any(|area| area.as_bytes() == components[i - 1]) {
         i -= 1;
     }
-    (components[..i].join("/"), components[i..].join("/"))
+    (RawPath::from(components[..i].join(&b'/')), zone_name(&components[i..].join(&b'/')))
 }
 
 /// A file's TZif bytes, owned or lent, or why it could not be read.
 pub type Contents<B = Vec<u8>> = Result<B, EntryError>;
 
-/// A file's path components and contents.
-pub type ArchiveEntry<B = Vec<u8>> = (Vec<String>, Contents<B>);
+/// A file's path, relative and without empty or `.` components, and its contents.
+pub type ArchiveEntry<B = Vec<u8>> = (RawPath, Contents<B>);
 
 /// TZif entries that share a zoneinfo root, their contents owned (`Vec<u8>`) or lent
 /// (`&[u8]`).
 #[derive(Debug, Default)]
 pub struct Group<B = Vec<u8>> {
-    /// The root's path components joined with `/`; empty for an archive's top level.
-    pub root: String,
+    /// The root's path; empty for an archive's top level.
+    pub root: RawPath,
     /// Zone name and contents.
     pub entries: Vec<(String, Contents<B>)>,
 }
 
-/// Group entries, given by path components, by zoneinfo root.
+/// Group entries by zoneinfo root.
 pub fn group_entries<B>(entries: impl IntoIterator<Item = ArchiveEntry<B>>) -> Vec<Group<B>> {
-    let mut groups: BTreeMap<String, Group<B>> = BTreeMap::new();
-    for (components, bytes) in entries {
-        let (root, name) = split_zone_path(&components);
+    let mut groups: BTreeMap<RawPath, Group<B>> = BTreeMap::new();
+    for (path, bytes) in entries {
+        let (root, name) = split_zone_path(&path);
         let g = groups.entry(root.clone()).or_insert_with(|| Group { root, entries: Vec::new() });
         g.entries.push((name, bytes));
     }
@@ -249,10 +253,8 @@ pub fn try_read_tzif(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// skipped. Files and directories that can't be read are problems, not errors: only an
 /// unreadable `dir` is.
 pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
-    let name_of = |path: &Path| {
-        let rel = path.strip_prefix(dir).unwrap_or(path);
-        rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
-    };
+    // Walking from `dir` gives paths below it.
+    let name_of = |path: &Path| zone_name(path.strip_prefix(dir).unwrap_or(path).as_os_str().as_bytes());
     let mut entries = Vec::new();
     let walker = walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name();
     let walker = walker.into_iter().filter_entry(|e| {
@@ -307,9 +309,9 @@ pub fn zip_entries(archive: impl Read + io::Seek) -> Result<Vec<ArchiveEntry>, z
             })
         });
         match read {
-            Ok(Some(data)) => out.push((split_archive_path(&name), Ok(data))),
+            Ok(Some(data)) => out.push((archive_path(name.as_bytes()), Ok(data))),
             Ok(None) => {}
-            Err(e) => out.push((split_archive_path(&name), Err(e.into()))),
+            Err(e) => out.push((archive_path(name.as_bytes()), Err(e.into()))),
         }
     }
     Ok(out)
@@ -333,7 +335,7 @@ pub enum TarError {
 pub enum Place {
     Start,
     /// After the entry of this path.
-    After(String),
+    After(RawPath),
 }
 
 impl fmt::Display for Place {
@@ -358,8 +360,8 @@ pub struct TarEntries {
 /// archive. The archive is read as a stream, and each entry only as far as TZif could go.
 /// An archive that breaks off keeps the entries before the break.
 pub fn tar_entries(archive: impl Read) -> TarEntries {
-    let mut files: BTreeMap<Vec<String>, Contents> = BTreeMap::new();
-    let mut links: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut files: BTreeMap<RawPath, Contents> = BTreeMap::new();
+    let mut links: Vec<(RawPath, RawPath)> = Vec::new();
     let error = read_tar(archive, &mut files, &mut links).err();
     // Links to links: resolve repeatedly, a bounded number of times.
     for _ in 0..8 {
@@ -384,8 +386,8 @@ pub fn tar_entries(archive: impl Read) -> TarEntries {
 /// the break, for parsing to find truncated.
 fn read_tar(
     archive: impl Read,
-    files: &mut BTreeMap<Vec<String>, Contents>,
-    links: &mut Vec<(Vec<String>, Vec<String>)>,
+    files: &mut BTreeMap<RawPath, Contents>,
+    links: &mut Vec<(RawPath, RawPath)>,
 ) -> Result<(), TarError> {
     let reader = compression::decompressed(archive).map_err(|e| match e {
         DecompressError::Unsupported(c) => TarError::Compressed(c),
@@ -400,28 +402,27 @@ fn read_tar(
             Ok(entry) => entry,
             Err(source) => return Err(TarError::Read { at, source }),
         };
-        let raw_path = entry.path_bytes();
-        let name = String::from_utf8_lossy(&raw_path).into_owned();
-        let path = split_archive_path(&name);
-        at = Place::After(name);
+        let raw_path = entry.path_bytes().into_owned();
+        let path = archive_path(&raw_path);
+        at = Place::After(RawPath::from(raw_path));
         let ty = entry.header().entry_type();
         if ty.is_hard_link() || ty.is_symlink() {
-            let Ok(Some(target)) = entry.link_name() else { continue };
-            let target = target.to_string_lossy();
-            let target = if ty.is_symlink() && !target.starts_with('/') {
-                let mut p: Vec<String> = path[..path.len().saturating_sub(1)].to_vec();
-                for c in target.split('/') {
+            let Some(target) = entry.link_name_bytes() else { continue };
+            let target = if ty.is_symlink() && !target.starts_with(b"/") {
+                let mut p: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+                p.pop();
+                for c in target.split(|&b| b == b'/') {
                     match c {
-                        "" | "." => {}
-                        ".." => {
+                        b"" | b"." => {}
+                        b".." => {
                             p.pop();
                         }
-                        c => p.push(c.to_string()),
+                        c => p.push(c),
                     }
                 }
-                p
+                RawPath::from(p.join(&b'/'))
             } else {
-                split_archive_path(&target)
+                archive_path(&target)
             };
             links.push((path, target));
             continue;
@@ -442,8 +443,10 @@ fn read_tar(
     Ok(())
 }
 
-fn split_archive_path(p: &str) -> Vec<String> {
-    p.split('/').filter(|c| !c.is_empty() && *c != ".").map(str::to_string).collect()
+/// An archive entry's path without empty or `.` components.
+fn archive_path(p: &[u8]) -> RawPath {
+    let components: Vec<&[u8]> = p.split(|&b| b == b'/').filter(|c| !c.is_empty() && *c != b".").collect();
+    RawPath::from(components.join(&b'/'))
 }
 
 pub fn is_zip(bytes: &[u8]) -> bool {
@@ -496,12 +499,11 @@ impl Origin {
     }
 }
 
-/// Where a zoneinfo tree is in an archive: its path components joined with `/`, empty
-/// for the archive's top level. Serialized as that string; displayed as `posix/`, or
-/// `the top level`.
+/// Where a zoneinfo tree is in an archive: its path, empty for the archive's top level.
+/// Serialized as that path; displayed as `posix/`, or `the top level`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct TreeRoot(pub String);
+pub struct TreeRoot(pub RawPath);
 
 impl TreeRoot {
     pub fn is_top_level(&self) -> bool {
@@ -536,15 +538,15 @@ impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Origin::Dir(dir) => {
-                let dir = dir.display();
+                let dir = Escaped::path(dir);
                 write!(f, "zoneinfo directory {dir}")
             }
             Origin::TzifFile(path) => {
-                let path = path.display();
+                let path = Escaped::path(path);
                 write!(f, "TZif file {path}")
             }
             Origin::Archive { kind, path, root, other_trees } => {
-                let path = path.display();
+                let path = Escaped::path(path);
                 write!(f, "{kind} archive {path}")?;
                 if !root.is_top_level() {
                     write!(f, ", tree {root}")?;
@@ -596,7 +598,7 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
     let io_err = |e| LoadError::Io(path.to_path_buf(), e);
     if let Sniffed::Tzif(bytes) = tzif::read(&mut file).map_err(io_err)? {
         // A lone file is a zone, whatever its name.
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path.file_name().map(|n| zone_name(n.as_bytes())).unwrap_or_default();
         let mut tzdb = TzdbInstance::new(window);
         let mut problems = Vec::new();
         match tzif::parse_raw(&bytes) {
@@ -723,14 +725,14 @@ mod tests {
         Tzif::new(Version::V2, vec![], vec![utc], vec![], Some(PosixTz::parse("UTC0").unwrap())).unwrap().to_bytes()
     }
 
-    fn comps(p: &str) -> Vec<String> {
-        split_archive_path(p)
+    fn comps(p: &str) -> RawPath {
+        archive_path(p.as_bytes())
     }
 
     #[test]
     fn splits_zone_paths() {
-        let split = |p| split_zone_path(&comps(p));
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let split = |p: &str| split_zone_path(p.as_bytes());
+        let pair = |a: &str, b: &str| (RawPath::from(a), b.to_string());
         assert_eq!(
             split("usr/share/zoneinfo/America/Argentina/Salta"),
             pair("usr/share/zoneinfo", "America/Argentina/Salta")
@@ -738,6 +740,7 @@ mod tests {
         assert_eq!(split("usr/share/zoneinfo/posix/Europe/Kyiv"), pair("usr/share/zoneinfo/posix", "Europe/Kyiv"));
         assert_eq!(split("zoneinfo/UTC"), pair("zoneinfo", "UTC"));
         assert_eq!(split("UTC"), pair("", "UTC"));
+        assert_eq!(split_zone_path(b"zoneinfo/Etc/bad\xff"), (RawPath::from("zoneinfo"), r"Etc/bad\xff".to_string()));
     }
 
     /// Every directory in a zone or link name of the tz source is in [`AREAS`].
@@ -851,7 +854,7 @@ mod tests {
         bytes[second + 30] ^= 1;
         let entries = zip_entries(io::Cursor::new(&bytes)).unwrap();
         assert!(entries[0].1.is_ok());
-        assert_eq!(entries[1].0, ["Etc", "UTC"]);
+        assert_eq!(entries[1].0, "Etc/UTC");
         assert!(matches!(entries[1].1, Err(EntryError::Zip(_))), "{:?}", entries[1].1);
     }
 
@@ -895,7 +898,7 @@ mod tests {
         };
         assert_eq!(at, "Etc/UTC");
         assert!(entries.iter().all(|(_, c)| c.is_ok()));
-        assert_eq!(entries.iter().map(|(p, _)| p.join("/")).collect::<Vec<_>>(), ["Etc/UTC", "UTC"]);
+        assert_eq!(entries.iter().map(|(p, _)| p.to_string()).collect::<Vec<_>>(), ["Etc/UTC", "UTC"]);
 
         let data_cut = &whole[..512 + len.next_multiple_of(512) + 512 + 10];
         let TarEntries { entries, error: Some(TarError::Read { at: Place::After(at), .. }) } = tar_entries(data_cut)
@@ -903,7 +906,8 @@ mod tests {
             panic!("the tar breaks off in an entry's data")
         };
         assert_eq!(at, "Etc/UTC");
-        let (tzdb, problems) = tzdb_from_entries(entries.into_iter().map(|(p, c)| (p.join("/"), c)), Window::default());
+        let (tzdb, problems) =
+            tzdb_from_entries(entries.into_iter().map(|(p, c)| (p.to_string(), c)), Window::default());
         assert_eq!(tzdb.zones().keys().collect::<Vec<_>>(), ["UTC"]);
         assert!(matches!(&problems[..], [Problem { name, .. }] if name == "Etc/UTC"), "{problems:?}");
 
@@ -938,6 +942,31 @@ mod tests {
         assert_eq!(loaded.tzdb.zones().len(), 2);
     }
 
+    /// Names that differ only in bytes that aren't UTF-8 name different zones, in a
+    /// directory and in a tar.
+    #[test]
+    fn keeps_names_apart_by_their_bytes() {
+        use std::ffi::OsStr;
+        let names: [&[u8]; 3] = [b"Etc/bad\xff", b"Etc/bad\xfe", br"Etc/bad\xff"];
+        let expected = [r"Etc/bad\\xff", r"Etc/bad\xfe", r"Etc/bad\xff"];
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("Etc")).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        for name in names {
+            fs::write(dir.path().join(OsStr::from_bytes(name)), utc_tzif()).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(utc_tzif().len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, OsStr::from_bytes(name), utc_tzif().as_slice()).unwrap();
+        }
+        let tar_path = dir.path().join("zones.tar");
+        fs::write(&tar_path, b.into_inner().unwrap()).unwrap();
+        for path in [dir.path(), &tar_path] {
+            let loaded = load_path(path, Window::default()).unwrap();
+            assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), expected, "{}", path.display());
+        }
+    }
+
     #[test]
     fn tar_links() {
         let mut b = tar::Builder::new(Vec::new());
@@ -958,7 +987,7 @@ mod tests {
         }
         let bytes = b.into_inner().unwrap();
         let TarEntries { entries, error: None } = tar_entries(&bytes[..]) else { panic!("the tar reads whole") };
-        let names: Vec<String> = entries.into_iter().map(|(p, _)| p.join("/")).collect();
+        let names: Vec<String> = entries.into_iter().map(|(p, _)| p.to_string()).collect();
         assert_eq!(names, vec!["Etc/UTC", "Etc/Zulu", "UTC", "Zulu"]);
     }
 
@@ -981,7 +1010,7 @@ mod tests {
         };
         let names = |bytes: &[u8]| -> Vec<String> {
             let TarEntries { entries, error: None } = tar_entries(bytes) else { panic!("the tar reads whole") };
-            entries.into_iter().map(|(p, _)| p.join("/")).collect()
+            entries.into_iter().map(|(p, _)| p.to_string()).collect()
         };
         // `cat a.tar b.tar`, and `cat a.tar.gz b.tar.gz`.
         let plain = [one("UTC"), one("Etc/UTC")].concat();

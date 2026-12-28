@@ -13,19 +13,20 @@
 //! Symlinks are recorded, never followed: what a link points at is found where it is.
 
 use std::collections::HashSet;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, RawDir};
 use serde::Serialize;
 use thiserror::Error;
+use tzdata_formats::path::RawPath;
 use tzdata_formats::source::ArchiveKind;
 
 use crate::queue::{MayRetry, Outcome, WorkQueue};
@@ -75,7 +76,7 @@ enum Item {
 /// A directory still to read, and its path in the tree.
 struct Dir {
     name: Name,
-    path: String,
+    path: RawPath,
     /// Whether it may be reached through a symlink: only the root may.
     follow: bool,
 }
@@ -83,7 +84,7 @@ struct Dir {
 /// A file put off, its path in the tree, and what to read of it.
 struct File {
     name: Name,
-    path: String,
+    path: RawPath,
     wanted: tree::Wanted,
 }
 
@@ -149,7 +150,7 @@ fn out_of_fds(e: rustix::io::Errno) -> bool {
 const DIR_BUFFER: usize = 64 << 10;
 
 /// Read the tree under `root`, skipping `skip` (tree paths: absolute within the root).
-pub fn walk(root: &Path, skip: &HashSet<String>, jobs: NonZeroUsize) -> Tree {
+pub fn walk(root: &Path, skip: &HashSet<RawPath>, jobs: NonZeroUsize) -> Tree {
     // Paths from the command line and from the kernel are C strings.
     let name = CString::new(root.as_os_str().as_bytes()).expect("a path from the command line has no NUL");
     let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: "/".into(), follow: true })]);
@@ -180,19 +181,9 @@ pub fn walk(root: &Path, skip: &HashSet<String>, jobs: NonZeroUsize) -> Tree {
     out
 }
 
-/// The tree path of a path relative to the root: `/` followed by its components.
-fn tree_path(rel: &Path) -> String {
-    let mut out = String::new();
-    for c in rel.iter() {
-        out.push('/');
-        out.push_str(&c.to_string_lossy());
-    }
-    if out.is_empty() { "/".into() } else { out }
-}
-
-fn child_path(dir: &str, name: &CStr) -> String {
-    let name = String::from_utf8_lossy(name.to_bytes());
-    if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
+fn child_path(dir: &[u8], name: &CStr) -> RawPath {
+    let name = name.to_bytes();
+    RawPath::from(if dir == b"/" { [dir, name].concat() } else { [dir, b"/", name].concat() })
 }
 
 /// Record the entries of one directory in `tree`, and return its subdirectories, and
@@ -201,7 +192,7 @@ fn child_path(dir: &str, name: &CStr) -> String {
 fn read_dir(
     dir: Dir,
     may_retry: Option<MayRetry>,
-    skip: &HashSet<String>,
+    skip: &HashSet<RawPath>,
     tree: &mut Tree,
     buf: &mut Vec<u8>,
 ) -> Outcome<Item> {
@@ -256,7 +247,7 @@ fn read_dir(
                 tree.files_seen += 1;
                 match rustix::fs::readlinkat(&fd.fd, name, Vec::new()) {
                     Ok(target) => {
-                        tree.symlinks.insert(path, String::from_utf8_lossy(target.as_bytes()).into_owned());
+                        tree.symlinks.insert(path, RawPath::from(target.into_bytes()));
                     }
                     Err(e) => tree.unreadable.push((path, io::Error::from(e).into())),
                 }
@@ -296,7 +287,7 @@ fn read_file(file: File, may_retry: Option<MayRetry>, tree: &mut Tree) -> Outcom
 }
 
 /// Record a file in `tree`, or why it couldn't be opened.
-fn add_file(tree: &mut Tree, path: String, wanted: tree::Wanted, opened: rustix::io::Result<OwnedFd>) {
+fn add_file(tree: &mut Tree, path: RawPath, wanted: tree::Wanted, opened: rustix::io::Result<OwnedFd>) {
     match opened {
         // A zip on disk can be read in place, without loading it whole.
         Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => tree.add_zip_file(path, fs::File::from(file)),
@@ -345,26 +336,29 @@ pub const SKIPPED_FS_TYPES: &[&str] = &[
 /// A mount point below the scan root that wasn't walked.
 #[derive(Clone, Debug, Serialize)]
 pub struct SkippedMount {
-    pub path: PathBuf,
+    pub path: RawPath,
     pub fs_type: String,
     /// Its path in the tree.
     #[serde(skip)]
-    pub tree_path: String,
+    pub tree_path: RawPath,
 }
 
 /// The mount points strictly below `root` whose filesystem type is in
 /// [`SKIPPED_FS_TYPES`] and not in `include`, from `/proc/self/mountinfo`.
 pub fn skipped_mounts(root: &Path, include: &[String]) -> io::Result<Vec<SkippedMount>> {
-    Ok(mounts_to_skip(&fs::read_to_string("/proc/self/mountinfo")?, root, include))
+    Ok(mounts_to_skip(&fs::read("/proc/self/mountinfo")?, root, include))
 }
 
-fn mounts_to_skip(table: &str, root: &Path, include: &[String]) -> Vec<SkippedMount> {
+fn mounts_to_skip(table: &[u8], root: &Path, include: &[String]) -> Vec<SkippedMount> {
     parse_mountinfo(table)
         .into_iter()
         .filter(|(_, fs_type)| SKIPPED_FS_TYPES.contains(&fs_type.as_str()) && !include.contains(fs_type))
         .filter_map(|(path, fs_type)| {
-            let rel = path.strip_prefix(root).ok().filter(|rel| !rel.as_os_str().is_empty())?;
-            let tree_path = tree_path(rel);
+            let rel = Path::new(OsStr::from_bytes(&path))
+                .strip_prefix(root)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())?;
+            let tree_path = tree::normalize(rel.as_os_str().as_bytes());
             Some(SkippedMount { path, fs_type, tree_path })
         })
         .collect()
@@ -372,14 +366,17 @@ fn mounts_to_skip(table: &str, root: &Path, include: &[String]) -> Vec<SkippedMo
 
 /// Mount points and their filesystem types. A line is `ID PARENT MAJ:MIN ROOT MOUNT
 /// OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`; see proc_pid_mountinfo(5).
-fn parse_mountinfo(table: &str) -> Vec<(PathBuf, String)> {
+/// Mount points are bytes, as paths are; filesystem types are the kernel's ASCII names.
+fn parse_mountinfo(table: &[u8]) -> Vec<(RawPath, String)> {
+    let fields = |s: &[u8]| s.split(|&b| b == b' ').map(<[u8]>::to_vec).collect::<Vec<_>>();
     table
-        .lines()
+        .split(|&b| b == b'\n')
         .filter_map(|line| {
-            let (before, after) = line.split_once(" - ")?;
-            let mount = before.split(' ').nth(4)?;
-            let fs_type = after.split(' ').next()?;
-            Some((PathBuf::from(unescape(mount)), fs_type.to_string()))
+            let dash = line.windows(3).position(|w| w == b" - ")?;
+            let (before, after) = (fields(line.get(..dash)?), fields(line.get(dash + 3..)?));
+            let mount = before.get(4)?;
+            let fs_type = after.first()?;
+            Some((RawPath::from(unescape(mount)), String::from_utf8_lossy(fs_type).into_owned()))
         })
         .collect()
 }
@@ -387,26 +384,23 @@ fn parse_mountinfo(table: &str) -> Vec<(PathBuf, String)> {
 /// Undo mountinfo's octal escapes for space, tab, newline and backslash: `\040`. The
 /// kernel escapes a byte as its three octal digits, the first of them 0 to 3; any other
 /// backslash is itself.
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
+fn unescape(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < b.len() {
-        let octal = b.get(i + 1..i + 4).filter(|d| {
-            b[i] == b'\\' && (b'0'..=b'3').contains(&d[0]) && d[1..].iter().all(|c| (b'0'..=b'7').contains(c))
-        });
-        match octal {
-            Some(d) => {
-                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+    while let Some(&c) = b.get(i) {
+        match b.get(i + 1..i + 4) {
+            // At most 3 * 64 + 7 * 8 + 7 = 255.
+            Some(&[d0 @ b'0'..=b'3', d1 @ b'0'..=b'7', d2 @ b'0'..=b'7']) if c == b'\\' => {
+                out.push((d0 - b'0') * 64 + (d1 - b'0') * 8 + (d2 - b'0'));
                 i += 4;
             }
-            None => {
-                out.push(b[i]);
+            _ => {
+                out.push(c);
                 i += 1;
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(all(test, not(loom)))]
@@ -425,18 +419,27 @@ mod tests {
 
     #[test]
     fn reads_mountinfo() {
-        let table = "22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n\
+        let table = b"22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n\
                      25 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
-                     30 25 0:27 / /mnt/my\\040share rw - nfs4 srv:/x rw\n";
-        let mounts: Vec<(String, String)> =
-            parse_mountinfo(table).into_iter().map(|(path, fs_type)| (path.display().to_string(), fs_type)).collect();
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(mounts, [pair("/proc", "proc"), pair("/", "ext4"), pair("/mnt/my share", "nfs4")]);
+                     30 25 0:27 / /mnt/my\\040share rw - nfs4 srv:/x rw\n\
+                     31 25 0:28 / /mnt/bad\xff rw - tmpfs tmpfs rw\n";
+        let mounts: Vec<(Vec<u8>, String)> =
+            parse_mountinfo(table).into_iter().map(|(path, fs_type)| (path.into_bytes(), fs_type)).collect();
+        let pair = |a: &[u8], b: &str| (a.to_vec(), b.to_string());
+        assert_eq!(
+            mounts,
+            [
+                pair(b"/proc", "proc"),
+                pair(b"/", "ext4"),
+                pair(b"/mnt/my share", "nfs4"),
+                pair(b"/mnt/bad\xff", "tmpfs")
+            ]
+        );
     }
 
     #[test]
     fn skips_mounts_below_the_root_by_type() {
-        let table = "1 0 8:2 / / rw - ext4 /dev/sda2 rw\n\
+        let table = b"1 0 8:2 / / rw - ext4 /dev/sda2 rw\n\
                      2 1 0:5 / /proc rw - proc proc rw\n\
                      3 1 0:6 / /tmp rw - tmpfs tmpfs rw\n\
                      4 3 0:7 / /tmp/build rw - tmpfs tmpfs rw\n\
@@ -445,7 +448,7 @@ mod tests {
             let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
             mounts_to_skip(table, Path::new(root), &include)
                 .into_iter()
-                .map(|m| format!("{} at {}", m.path.display(), m.tree_path))
+                .map(|m| format!("{} at {}", m.path, m.tree_path))
                 .collect()
         };
         assert_eq!(skipped("/", &[]), ["/proc at /proc", "/tmp at /tmp", "/tmp/build at /tmp/build"]);
@@ -459,16 +462,16 @@ mod tests {
     /// Escapes are the kernel's: a byte's three octal digits. Anything else is as it is.
     #[test]
     fn unescapes_only_the_kernels_escapes() {
-        assert_eq!(unescape(r"a\040b\011c\012d\134e"), "a b\tc\nd\\e");
-        assert_eq!(unescape(r"\777 \400 \08 \12 \"), r"\777 \400 \08 \12 \");
-        assert_eq!(unescape(r"\134040"), r"\040");
+        assert_eq!(unescape(br"a\040b\011c\012d\134e"), b"a b\tc\nd\\e");
+        assert_eq!(unescape(br"\777 \400 \08 \12 \"), br"\777 \400 \08 \12 \");
+        assert_eq!(unescape(br"\134040"), br"\040");
     }
 
-    fn skip(paths: &[&str]) -> HashSet<String> {
-        paths.iter().map(|p| p.to_string()).collect()
+    fn skip(paths: &[&str]) -> HashSet<RawPath> {
+        paths.iter().map(|&p| p.into()).collect()
     }
 
-    fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
+    fn walk(root: &Path, skip: &HashSet<RawPath>, jobs: usize) -> Tree {
         super::walk(root, skip, NonZeroUsize::new(jobs).unwrap())
     }
 
@@ -490,14 +493,14 @@ mod tests {
             let tree = walk(root, &skip(&["/skip-me"]), jobs);
             assert_eq!(tree.files.len(), 100, "{jobs} threads");
             assert_eq!(tree.files_seen, 101, "{jobs} threads");
-            assert_eq!(tree.symlinks.get("/link").map(String::as_str), Some("d0/e0/f0"));
+            assert_eq!(tree.symlinks.get(&b"/link"[..]).map(RawPath::to_string).as_deref(), Some("d0/e0/f0"));
             assert!(tree.unreadable.is_empty());
         }
     }
 
     /// What walkdir, an independent walker, finds under `root`: TZif files, symlinks and
     /// their targets, and how many non-directories there are.
-    fn walkdir_view(root: &Path) -> (Vec<String>, Vec<(String, String)>, u64) {
+    fn walkdir_view(root: &Path) -> (Vec<RawPath>, Vec<(RawPath, RawPath)>, u64) {
         let (mut tzif, mut links, mut seen) = (Vec::new(), Vec::new(), 0);
         for e in walkdir::WalkDir::new(root).follow_links(false) {
             let e = e.unwrap();
@@ -505,11 +508,11 @@ mod tests {
             if ty.is_dir() {
                 continue;
             }
-            let at = tree_path(e.path().strip_prefix(root).unwrap());
+            let at = RawPath::from([b"/", e.path().strip_prefix(root).unwrap().as_os_str().as_bytes()].concat());
             if ty.is_symlink() {
                 seen += 1;
                 let target = fs::read_link(e.path()).unwrap();
-                links.push((at, String::from_utf8_lossy(target.as_os_str().as_bytes()).into_owned()));
+                links.push((at, RawPath::from(target.as_os_str().as_bytes())));
             } else if ty.is_file() {
                 seen += 1;
                 if fs::read(e.path()).unwrap().starts_with(b"TZif") {
@@ -520,6 +523,32 @@ mod tests {
         tzif.sort();
         links.sort();
         (tzif, links, seen)
+    }
+
+    /// Names that differ only in bytes that aren't UTF-8 are different files, and so are
+    /// the links to them.
+    #[test]
+    fn keeps_names_apart_by_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: [&[u8]; 3] = [b"bad\xff", b"bad\xfe", br"bad\xff"];
+        for name in names {
+            fs::write(root.join(std::ffi::OsStr::from_bytes(name)), b"TZif2").unwrap();
+            let link = [b"link-", name].concat();
+            std::os::unix::fs::symlink(
+                std::ffi::OsStr::from_bytes(name),
+                root.join(std::ffi::OsStr::from_bytes(&link)),
+            )
+            .unwrap();
+        }
+        let tree = walk(root, &HashSet::new(), 2);
+        let mut expected: Vec<RawPath> = names.iter().map(|n| RawPath::from([b"/", *n].concat())).collect();
+        expected.sort();
+        assert_eq!(tree.files.keys().cloned().collect::<Vec<_>>(), expected);
+        assert_eq!(tree.symlinks.len(), 3);
+        assert_eq!(tree.files_seen, 6);
+        let shown: Vec<String> = tree.files.keys().map(RawPath::to_string).collect();
+        assert_eq!(shown, [r"/bad\\xff", r"/bad\xfe", r"/bad\xff"]);
     }
 
     /// A pseudo-random tree of directories, TZif and other files, and links to files,
@@ -585,7 +614,7 @@ mod tests {
         }
         let tree = walk(root, &HashSet::new(), 8);
         assert_eq!(tree.files.len(), 3001);
-        assert!(tree.files.keys().any(|k| k.len() > 600 && k.ends_with("/d/d/UTC")));
+        assert!(tree.files.keys().any(|k| k.len() > 600 && k.ends_with(b"/d/d/UTC")));
         assert!(tree.unreadable.is_empty(), "{:?}", tree.unreadable);
     }
 
@@ -639,7 +668,7 @@ mod tests {
             assert!(tree.unreadable.is_empty());
         } else {
             assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/UTC"]);
-            let unreadable: Vec<&str> = tree.unreadable.iter().map(|(p, _)| p.as_str()).collect();
+            let unreadable: Vec<String> = tree.unreadable.iter().map(|(p, _)| p.to_string()).collect();
             assert_eq!(unreadable, ["/locked"]);
         }
     }

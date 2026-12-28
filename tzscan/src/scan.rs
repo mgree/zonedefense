@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use serde::Serialize;
+use tzdata_formats::path::RawPath;
 use tzdata_formats::source::{self, ArchiveEntry, ArchiveKind, Contents, Group, Problem, Release, ReleaseSource};
 use tzdata_model::{TzdbInstance, Window};
 
@@ -40,7 +41,7 @@ impl CopyKind {
 pub struct TzdataCopy {
     /// Path within the scanned root, starting with `/`; for a tree inside an archive,
     /// `archive!/tree`.
-    pub location: String,
+    pub location: RawPath,
     pub kind: CopyKind,
     /// Every release label found, most trusted first.
     pub releases: Vec<Release>,
@@ -70,12 +71,13 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
     let mut out = Scan::default();
     // Contents lent by the tree, not copied.
     let mut tzif: Vec<ArchiveEntry<&[u8]>> = Vec::new();
-    let components = |path: &str| -> Vec<String> { path.split('/').skip(1).map(str::to_string).collect() };
+    // A tree path below the root, as an archive entry's: without the leading `/`.
+    let relative = |path: &RawPath| RawPath::from(path.strip_prefix(b"/").unwrap_or(path));
     for (path, file) in &tree.files {
         let name = tree::file_name(path);
         match &**file {
-            File::Tzif(bytes) => tzif.push((components(path), Ok(bytes))),
-            File::Text(text) if name == "postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
+            File::Tzif(bytes) => tzif.push((relative(path), Ok(bytes))),
+            File::Text(text) if name == b"postgresql.conf" => out.configured.extend(postgres_zones(text, path)),
             File::Text(_) | File::NotTzif => {}
             File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone())),
             File::Icu => {
@@ -100,11 +102,12 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                 };
                 let lent = entries.iter().map(|(path, contents)| (path.clone(), lend(contents)));
                 for group in source::group_entries(lent) {
-                    let location = if group.root.is_empty() { path.clone() } else { format!("{path}!/{}", group.root) };
+                    let location =
+                        if group.root.is_empty() { path.clone() } else { tree::in_archive(path, &group.root) };
                     let Some(mut copy) = tree_copy(group, copy_kind, window) else { continue };
                     copy.location = location;
                     if *kind == ArchiveKind::Zip {
-                        let update_bash = tree::join(path, "../update.bash");
+                        let update_bash = tree::join(path, b"../update.bash");
                         copy.releases = tree.text(&update_bash).and_then(source::go_release).into_iter().collect();
                     }
                     out.copies.push(copy);
@@ -116,22 +119,22 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
     // with TZif files of its own: elsewhere, such as `/etc/localtime`, a link is a
     // setting, not a copy. Links to directories aren't followed: their files are found
     // where they are.
-    let roots: HashSet<String> = tzif.iter().map(|(c, _)| source::split_zone_path(c).0).collect();
+    let roots: HashSet<RawPath> = tzif.iter().map(|(p, _)| source::split_zone_path(p).0).collect();
     for path in tree.symlinks.keys() {
         let Some(target) = tree.resolve(path) else { continue };
-        let components = components(path);
-        if roots.contains(&source::split_zone_path(&components).0)
+        let relative = relative(path);
+        if roots.contains(&source::split_zone_path(&relative).0)
             && let Some(file) = tree.files.get(&target)
             && let File::Tzif(bytes) = &**file
         {
-            tzif.push((components, Ok(bytes)));
+            tzif.push((relative, Ok(bytes)));
         }
     }
 
     for group in source::group_entries(tzif) {
-        let dir = format!("/{}", group.root);
+        let dir = tree::normalize(&group.root);
         let Some(mut copy) = tree_copy(group, CopyKind::Zoneinfo, window) else { continue };
-        copy.releases = source::releases_from(|rel| tree.text(&tree::join(&dir, rel)).map(str::to_string));
+        copy.releases = source::releases_from(|rel| tree.text(&tree::join(&dir, rel.as_bytes())).map(str::to_string));
         copy.location = dir;
         out.copies.push(copy);
     }
@@ -153,7 +156,7 @@ fn tree_copy(group: Group<&[u8]>, kind: CopyKind, window: Window) -> Option<Tzda
         return None;
     }
     Some(TzdataCopy {
-        location: String::new(),
+        location: RawPath::default(),
         kind,
         releases: vec![],
         zone_count,
@@ -163,7 +166,7 @@ fn tree_copy(group: Group<&[u8]>, kind: CopyKind, window: Window) -> Option<Tzda
     })
 }
 
-fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: String) -> TzdataCopy {
+fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: RawPath) -> TzdataCopy {
     TzdataCopy {
         location,
         kind: CopyKind::Jdk,
@@ -176,7 +179,7 @@ fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: Strin
 }
 
 /// `timezone` and `log_timezone` settings in postgresql.conf.
-fn postgres_zones(text: &str, location: &str) -> Vec<ConfiguredZone> {
+fn postgres_zones(text: &str, location: &RawPath) -> Vec<ConfiguredZone> {
     text.lines()
         .filter_map(|line| {
             let line = line.split('#').next()?.trim();
@@ -199,7 +202,7 @@ mod tests {
     fn postgres() {
         let z = postgres_zones(
             "#timezone = 'UTC'\ntimezone = 'Europe/Kyiv'  # set by initdb\nlog_timezone='Etc/UTC'\n",
-            "/p",
+            &"/p".into(),
         );
         assert_eq!(z.len(), 2);
         assert_eq!(z[0].zone, "Europe/Kyiv");
@@ -226,7 +229,7 @@ mod tests {
             tree.symlinks.insert(link.into(), target.into());
         }
         let copies = scan(&tree, Window::default()).copies;
-        let found: Vec<(&str, usize)> = copies.iter().map(|c| (c.location.as_str(), c.zone_count)).collect();
-        assert_eq!(found, [("/usr/share/zoneinfo", 2)]);
+        let found: Vec<(String, usize)> = copies.iter().map(|c| (c.location.to_string(), c.zone_count)).collect();
+        assert_eq!(found, [("/usr/share/zoneinfo".to_string(), 2)]);
     }
 }

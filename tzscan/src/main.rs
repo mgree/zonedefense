@@ -12,6 +12,7 @@ mod walk;
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -22,6 +23,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
+use tzdata_formats::path::{Escaped, RawPath};
 use tzdata_formats::source::{EntryError, LoadError, Loaded, Release, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
@@ -138,12 +140,12 @@ impl fmt::Display for Scanned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Scanned::Dir(dir) => {
-                let dir = dir.display();
+                let dir = Escaped::path(dir);
                 write!(f, "{dir}")
             }
             Scanned::Tar(tar) if tar == Path::new("-") => f.write_str("tar from standard input"),
             Scanned::Tar(tar) => {
-                let tar = tar.display();
+                let tar = Escaped::path(tar);
                 write!(f, "tar {tar}")
             }
             Scanned::Image(tool, image) => write!(f, "image {image} ({tool})"),
@@ -154,7 +156,7 @@ impl fmt::Display for Scanned {
 /// A copy of time zone data: SARIF artifact properties.
 #[derive(Serialize)]
 struct CopyReport<'a> {
-    location: &'a str,
+    location: &'a RawPath,
     kind: CopyKind,
     /// The most trusted release label.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,7 +205,7 @@ struct ProblemReport<'a> {
 
 /// A file or directory that couldn't be read, so the scan may have missed what it holds.
 struct UnreadableReport<'a> {
-    path: &'a str,
+    path: &'a RawPath,
     error: &'a Unreadable,
 }
 
@@ -228,7 +230,9 @@ struct Coverage {
 const COVERAGE_NAMES: usize = 12;
 
 struct Finding<'a> {
-    copy: &'a str,
+    copy: &'a RawPath,
+    /// The copy's index among the copies.
+    index: usize,
     is_reference: bool,
     partial: Option<Coverage>,
     counts: Vec<(DifferenceSeverity, usize)>,
@@ -292,7 +296,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let now = opts.now;
 
     // Excluded paths as the tree sees them: absolute within the root.
-    let excludes: Vec<String> = cli.exclude.iter().map(|x| tree::normalize(&x.to_string_lossy())).collect();
+    let excludes: Vec<RawPath> = cli.exclude.iter().map(|x| tree::normalize(x.as_os_str().as_bytes())).collect();
     let mut notes = Vec::new();
     if let Err(e) = walk::raise_open_file_limit() {
         notes.push(e.to_string());
@@ -318,7 +322,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             Ok(mounts) => skipped_mounts = mounts,
             Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
         }
-        let mut skip: HashSet<String> = excludes.iter().cloned().collect();
+        let mut skip: HashSet<RawPath> = excludes.iter().cloned().collect();
         skip.extend(skipped_mounts.iter().map(|m| m.tree_path.clone()));
         let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
@@ -335,7 +339,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         None => None,
     };
     if let (Some(p), Some(Loaded { broken: Some(e), .. })) = (&cli.reference, &external_reference) {
-        let p = p.display();
+        let p = Escaped::path(p);
         notes.push(format!(
             "the reference {p} is a tar archive that breaks off ({e}); only its zones before that were compared"
         ));
@@ -352,8 +356,8 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     }
     .map(|r| r.label.as_str());
     let reference_name = match (&cli.reference, reference_idx) {
-        (Some(p), _) => Some(p.display().to_string()),
-        (None, Some(i)) => Some(scan.copies[i].location.clone()),
+        (Some(p), _) => Some(Escaped::path(p).to_string()),
+        (None, Some(i)) => Some(scan.copies[i].location.to_string()),
         _ => None,
     };
 
@@ -435,7 +439,15 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         if reported.iter().any(|d| cli.args.fails(d.severity)) {
             failed = true;
         }
-        findings.push(Finding { copy: &copy.location, is_reference, partial: coverage, counts, reported, diff });
+        findings.push(Finding {
+            copy: &copy.location,
+            index: i,
+            is_reference,
+            partial: coverage,
+            counts,
+            reported,
+            diff,
+        });
     }
 
     timings.done("compare");
@@ -487,11 +499,11 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable.len());
     if !r.unreadable.is_empty() {
         // By directory, most first: which parts of the system the scan couldn't see.
-        let by_dir = r.unreadable.iter().counts_by(|u| u.path.rsplit_once('/').map_or("/", |(d, _)| d));
-        let by_dir: Vec<(&str, usize)> =
+        let by_dir = r.unreadable.iter().counts_by(|u| tree::split_last(u.path).0);
+        let by_dir: Vec<(&[u8], usize)> =
             by_dir.into_iter().sorted_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0))).collect();
         let shown = by_dir.iter().take(UNREADABLE_SHOWN).format_with(", ", |(dir, n), f| {
-            let dir = if dir.is_empty() { "/" } else { dir };
+            let dir = Escaped(dir);
             f(&format_args!("{dir} ({n})"))
         });
         let _ = write!(out, "unreadable, by directory: {shown}");
@@ -502,10 +514,10 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         let _ = writeln!(out, " (see --format sarif)");
     }
     if !r.skipped_mounts.is_empty() {
-        let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type, .. }, f| {
-            let path = path.display();
-            f(&format_args!("{path} ({fs_type})"))
-        });
+        let mounts = r
+            .skipped_mounts
+            .iter()
+            .format_with(", ", |SkippedMount { path, fs_type, .. }, f| f(&format_args!("{path} ({fs_type})")));
         let _ = writeln!(out, "skipped mounts: {mounts} (see --include-fs)");
     }
     let _ = writeln!(out, "window {} to {}, now {}", r.window_start, r.window_end, r.now);
@@ -542,7 +554,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     let distinct =
         r.copies.iter().filter_map(|c| c.fingerprint.as_ref()).collect::<std::collections::BTreeSet<_>>().len();
     let _ = writeln!(out, "\nCopies found: {} ({} distinct readable contents)", r.copies.len(), distinct);
-    let loc_w = r.copies.iter().map(|c| c.location.len()).max().unwrap_or(0).min(70);
+    let loc_w = r.copies.iter().map(|c| c.location.to_string().chars().count()).max().unwrap_or(0).min(70);
     for c in &r.copies {
         let status = if c.is_reference {
             "reference".to_string()

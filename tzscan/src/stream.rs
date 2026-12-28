@@ -21,6 +21,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use tzdata_formats::compression::{self, DecompressError, Unsupported};
+use tzdata_formats::path::RawPath;
 
 use crate::tree::{self, Tree};
 
@@ -176,11 +177,6 @@ fn layer_path(path: &str) -> bool {
     }
 }
 
-/// An archive path without `./` or a leading `/`, as a tree path: `/etc/localtime`.
-fn tree_path(raw: &[u8]) -> String {
-    tree::normalize(&String::from_utf8_lossy(raw))
-}
-
 /// The bytes at the start of `reader` (up to `n`), and a reader for the whole stream.
 fn peek(mut reader: impl Read, n: usize) -> io::Result<(Vec<u8>, impl Read)> {
     let mut head = Vec::with_capacity(n);
@@ -210,18 +206,21 @@ pub fn read_stream(reader: impl Read) -> Result<Tree, StreamError> {
     for entry in archive.entries().map_err(StreamError::Read)? {
         let entry = entry.map_err(StreamError::Read)?;
         empty = false;
-        let raw_path = entry.path_bytes().into_owned();
-        let path = tree_path(&raw_path);
-        let archive_path = path.trim_start_matches('/').to_string();
+        // A tree path, `/etc/localtime`, whether the archive has `./etc/localtime` or
+        // `etc/localtime`.
+        let path = tree::normalize(&entry.path_bytes());
+        // The archive's own files, by name: those of an image archive are ASCII.
+        let archive_path = path.strip_prefix(b"/").and_then(|p| std::str::from_utf8(p).ok());
         let ty = entry.header().entry_type();
-        if ty.is_file() && archive_path == "manifest.json" {
+        if ty.is_file() && archive_path == Some("manifest.json") {
             manifest = Some(read_all(entry).map_err(StreamError::Read)?);
             continue;
         }
-        if archive_path == "oci-layout" {
+        if archive_path == Some("oci-layout") {
             oci_layout = true;
         }
-        if ty.is_file() && layer_path(&archive_path) {
+        if let Some(archive_path) = archive_path.filter(|p| ty.is_file() && layer_path(p)) {
+            let archive_path = archive_path.to_string();
             let len = entry.size();
             let (head, rest) = peek(entry, 512).map_err(StreamError::Read)?;
             if compression::is_gzip(&head) || is_tar_start(&head) {
@@ -283,12 +282,11 @@ fn read_layer(reader: impl Read) -> io::Result<Tree> {
     let mut tree = Tree::default();
     for entry in archive.entries()? {
         let entry = entry?;
-        let path = tree_path(&entry.path_bytes());
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        let dir = if dir.is_empty() { "/" } else { dir };
-        if name == ".wh..wh..opq" {
-            tree.opaque.push(dir.to_string());
-        } else if let Some(hidden) = name.strip_prefix(".wh.") {
+        let path = tree::normalize(&entry.path_bytes());
+        let (dir, name) = tree::split_last(&path);
+        if name == b".wh..wh..opq" {
+            tree.opaque.push(dir.into());
+        } else if let Some(hidden) = name.strip_prefix(b".wh.") {
             tree.whiteouts.push(tree::join(dir, hidden));
         } else {
             add_entry(&mut tree, path, entry, Dirs::Keep)?;
@@ -306,7 +304,7 @@ enum Dirs {
 }
 
 /// Record one tar entry in `tree`.
-fn add_entry<R: Read>(tree: &mut Tree, path: String, entry: tar::Entry<'_, R>, dirs: Dirs) -> io::Result<()> {
+fn add_entry<R: Read>(tree: &mut Tree, path: RawPath, entry: tar::Entry<'_, R>, dirs: Dirs) -> io::Result<()> {
     let ty = entry.header().entry_type();
     if path == "/" {
         return Ok(());
@@ -317,12 +315,12 @@ fn add_entry<R: Read>(tree: &mut Tree, path: String, entry: tar::Entry<'_, R>, d
         }
     } else if ty.is_symlink() {
         tree.files_seen += 1;
-        let target = entry.link_name_bytes().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+        let target = entry.link_name_bytes().map(|t| RawPath::from(t.into_owned())).unwrap_or_default();
         tree.symlinks.insert(path, target);
     } else if ty.is_hard_link() {
         // A hard link names an earlier entry: share what was kept of it.
         tree.files_seen += 1;
-        let target = entry.link_name_bytes().map(|t| tree_path(&t));
+        let target = entry.link_name_bytes().map(|t| tree::normalize(&t));
         if let Some(file) = target.and_then(|t| tree.files.get(&t).cloned()) {
             tree.files.insert(path, file);
         }
@@ -366,8 +364,8 @@ mod tests {
         e.finish().unwrap()
     }
 
-    fn paths(t: &Tree) -> Vec<&str> {
-        t.files.keys().chain(t.symlinks.keys()).map(String::as_str).collect()
+    fn paths(t: &Tree) -> Vec<String> {
+        t.files.keys().chain(t.symlinks.keys()).map(RawPath::to_string).collect()
     }
 
     const HEX_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -450,7 +448,7 @@ mod tests {
         for bytes in [rootfs.clone(), gzip(&rootfs)] {
             let t = read_stream(&bytes[..]).unwrap();
             assert_eq!(paths(&t), ["/usr/share/zoneinfo/UTC", "/etc/localtime"]);
-            assert!(matches!(&*t.files["/usr/share/zoneinfo/UTC"], File::Tzif(b) if b == TZIF));
+            assert!(matches!(&*t.files[&b"/usr/share/zoneinfo/UTC"[..]], File::Tzif(b) if b == TZIF));
             assert_eq!(t.files_seen, 3);
         }
     }

@@ -15,6 +15,7 @@ use tzdata_cli::sarif::{
 };
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
+use tzdata_formats::path::Escaped;
 use tzdata_formats::source::{EntryError, LoadError, Loaded, Origin, Release, TreeRoot, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp};
@@ -311,7 +312,7 @@ fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -
     );
     let mut results = Results::new("tzdiff", &rules);
     let [_, copy] = sources;
-    let copy_name = copy.path.display().to_string();
+    let copy_name = Escaped::path(copy.path).to_string();
 
     // Differences, at the copy; differences in the defaults never fail the run.
     let zones = diff.diffs.iter().map(|d| (d, LogicalLocation::zone(&d.name), cli.args.fails(d.severity)));

@@ -311,7 +311,7 @@ fn quiet(severity: DifferenceSeverity) -> Level {
 /// One zone's difference in `copy`: a sentence, then its intervals as text output shows
 /// them, with every severity, since SARIF has no `--all` to ask for more.
 pub fn difference_message(
-    copy: &str,
+    copy: impl fmt::Display,
     d: &ZoneDiff,
     diff: &TzdbDiff,
     sides: render::Sides<'_>,

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
+use itertools::Itertools as _;
 use serde::Serialize;
+use tzdata_formats::path::{RawPath, zone_name};
 use tzdata_formats::tzif;
 use tzdata_model::{PosixTz, TzdbInstance};
 
@@ -17,10 +19,12 @@ pub struct InUse {
 }
 
 /// The zone name in a path such as `/usr/share/zoneinfo/posix/Europe/Kyiv`.
-pub fn zone_from_path(p: &str) -> Option<String> {
-    let rest = p.rsplit_once("zoneinfo/")?.1;
-    let rest = rest.strip_prefix("posix/").or_else(|| rest.strip_prefix("right/")).unwrap_or(rest);
-    (!rest.is_empty()).then(|| rest.to_string())
+pub fn zone_from_path(p: &[u8]) -> Option<String> {
+    const ZONEINFO: &[u8] = b"zoneinfo/";
+    let at = p.windows(ZONEINFO.len()).rposition(|w| w == ZONEINFO)?;
+    let rest = &p[at + ZONEINFO.len()..];
+    let rest = rest.strip_prefix(b"posix/").or_else(|| rest.strip_prefix(b"right/")).unwrap_or(rest);
+    (!rest.is_empty()).then(|| zone_name(rest))
 }
 
 /// Collect zones named by `/etc/localtime`, `/etc/timezone`, `/etc/sysconfig/clock`,
@@ -37,25 +41,29 @@ pub fn detect(
     let mut notes = Vec::new();
 
     localtime(tree, reference, &mut found, &mut notes);
-    if let Some(text) = tree.text("/etc/timezone")
+    if let Some(text) = tree.text(b"/etc/timezone")
         && let Some(z) = text.lines().next().map(str::trim).filter(|z| !z.is_empty())
     {
         found.push((z.to_string(), "/etc/timezone".into()));
     }
-    if let Some(text) = tree.text("/etc/sysconfig/clock") {
+    if let Some(text) = tree.text(b"/etc/sysconfig/clock") {
         for line in text.lines() {
             if let Some(v) = line.trim().strip_prefix("ZONE=") {
                 found.push((v.trim_matches('"').to_string(), "/etc/sysconfig/clock ZONE".into()));
             }
         }
     }
-    if live && let Ok(tz) = std::env::var("TZ") {
-        let name = tz.strip_prefix(':').unwrap_or(&tz);
+    if live && let Some(tz) = std::env::var_os("TZ") {
+        use std::os::unix::ffi::OsStrExt;
+        let tz = tz.as_bytes();
+        let name = tz.strip_prefix(b":").unwrap_or(tz);
+        let is_rule = std::str::from_utf8(name).is_ok_and(|rule| PosixTz::parse(rule).is_ok());
         if let Some(z) = zone_from_path(name) {
             found.push((z, "TZ".into()));
-        } else if reference.is_some_and(|r| r.zones().contains_key(name)) || PosixTz::parse(name).is_err() {
-            found.push((name.to_string(), "TZ".into()));
+        } else if !is_rule || reference.is_some_and(|r| r.zones().contains_key(&zone_name(name))) {
+            found.push((zone_name(name), "TZ".into()));
         } else {
+            let tz = RawPath::from(tz);
             notes.push(format!("TZ={tz} is a POSIX rule, not a zone name"));
         }
     }
@@ -85,17 +93,17 @@ fn localtime(
     found: &mut Vec<(String, String)>,
     notes: &mut Vec<String>,
 ) {
-    let mut chain = vec!["/etc/localtime".to_string()];
+    let localtime = RawPath::from("/etc/localtime");
+    let mut at = &localtime;
+    let mut chain: Vec<RawPath> = Vec::new();
     let too_many = || format!("/etc/localtime: more than {} links", tree::MAX_SYMLINKS);
-    loop {
-        let at = chain.last().expect("the chain starts with /etc/localtime");
-        let Some(target) = tree.symlinks.get(at) else { break };
-        if chain.len() > tree::MAX_SYMLINKS {
+    let shown = |chain: &[RawPath]| std::iter::once(&localtime).chain(chain).join(" -> ");
+    while let Some(target) = tree.symlinks.get(at) {
+        if chain.len() >= tree::MAX_SYMLINKS {
             notes.push(too_many());
             return;
         }
-        let (dir, _) = at.rsplit_once('/').expect("tree paths are absolute");
-        let next = tree::join(dir, target);
+        let next = tree::join(tree::split_last(at).0, target);
         // As written, or with the directories on the way resolved.
         let Some(resolved) = tree.resolve_parent(&next) else {
             notes.push(too_many());
@@ -103,13 +111,13 @@ fn localtime(
         };
         if let Some(zone) = zone_from_path(&next).or_else(|| zone_from_path(&resolved)) {
             chain.push(next);
-            found.push((zone, chain.join(" -> ")));
+            found.push((zone, shown(&chain)));
             return;
         }
         chain.push(resolved);
+        at = chain.last().unwrap_or(&localtime);
     }
-    let at = chain.last().expect("the chain starts with /etc/localtime");
-    let path = chain.join(" -> ");
+    let path = shown(&chain);
     match tree.files.get(at).map(|f| &**f) {
         Some(File::Tzif(bytes)) => match (reference, tzif::parse_raw(bytes)) {
             (Some(r), Ok(raw)) => {
@@ -123,7 +131,7 @@ fn localtime(
             (_, Err(e)) => notes.push(format!("{path}: {e}")),
         },
         Some(File::NotTzif) => notes.push(format!("{path}: not a TZif file")),
-        _ if chain.len() > 1 => notes.push(format!("{path}: names no zone, and is not a TZif file")),
+        _ if !chain.is_empty() => notes.push(format!("{path}: names no zone, and is not a TZif file")),
         _ => {}
     }
 }
@@ -134,15 +142,17 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(zone_from_path("../usr/share/zoneinfo/America/New_York").as_deref(), Some("America/New_York"));
-        assert_eq!(zone_from_path("/usr/share/zoneinfo/posix/UTC").as_deref(), Some("UTC"));
-        assert_eq!(zone_from_path("/etc/foo"), None);
+        assert_eq!(zone_from_path(b"../usr/share/zoneinfo/America/New_York").as_deref(), Some("America/New_York"));
+        assert_eq!(zone_from_path(b"/usr/share/zoneinfo/posix/UTC").as_deref(), Some("UTC"));
+        assert_eq!(zone_from_path(b"/etc/foo"), None);
+        assert_eq!(zone_from_path(b"/etc/zoneinfo/"), None);
+        assert_eq!(zone_from_path(b"/a/zoneinfo/b/zoneinfo/Etc/bad\xff").as_deref(), Some(r"Etc/bad\xff"));
     }
 
     fn tree(links: &[(&str, &str)], files: &[(&str, File)]) -> Tree {
         let mut t = Tree::default();
         for (from, to) in links {
-            t.symlinks.insert(from.to_string(), to.to_string());
+            t.symlinks.insert((*from).into(), (*to).into());
         }
         for (path, file) in files {
             let file = match file {
@@ -150,7 +160,7 @@ mod tests {
                 File::NotTzif => File::NotTzif,
                 _ => unreachable!(),
             };
-            t.files.insert(path.to_string(), std::sync::Arc::new(file));
+            t.files.insert((*path).into(), std::sync::Arc::new(file));
         }
         t
     }
