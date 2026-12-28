@@ -110,4 +110,4 @@ In priority order. Tick items off in the commit that does them.
 - [ ] macOS and Windows: tz data locations, paths skipped on a live scan, symlinks.
 - [x] No size limits: each file is read only as far as its format says.
 - [x] Clear reporting of permission errors and partial reads.
-- [ ] A hard link in a tar stream to a file tzscan didn't keep loses the file under its linked name (a hard-linked `postgresql.conf`, say). Read the tar again for the files such links name.
+- [ ] A hard link in a tar stream to a file read for another purpose by its first name (a `tzdb.dat` hard-linked from elsewhere, say) is reported unreadable. Read a tar file again for the files such links name; a pipe can't be.
