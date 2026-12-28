@@ -145,9 +145,9 @@ struct Report<'a> {
 enum Error {
     #[error(transparent)]
     Args(#[from] ArgsError),
-    #[error("cannot load the {side} copy: {source}")]
+    #[error("cannot load the {} copy: {source}", SIDES.name(*side))]
     Load {
-        side: &'static str,
+        side: Side,
         #[source]
         source: LoadError,
     },
@@ -168,8 +168,8 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, Error> {
     let window = cli.args.window()?;
     let opts = cli.args.options()?;
-    let left = load_path(&cli.left, window).map_err(|source| Error::Load { side: "left", source })?;
-    let right = load_path(&cli.right, window).map_err(|source| Error::Load { side: "right", source })?;
+    let left = load_path(&cli.left, window).map_err(|source| Error::Load { side: Side::Left, source })?;
+    let right = load_path(&cli.right, window).map_err(|source| Error::Load { side: Side::Right, source })?;
     let only = (!cli.zones.is_empty()).then_some(cli.zones.as_slice());
     let diff = compare_tzdbs(&left.tzdb, &right.tzdb, &opts, only);
 
@@ -210,7 +210,8 @@ impl fmt::Display for Text<'_> {
         writeln!(f, "left:  {left}")?;
         writeln!(f, "right: {right}")?;
         writeln!(f, "window {start} to {end}, now {now}")?;
-        for (side, s) in [("left", left), ("right", right)] {
+        for (side, s) in [(Side::Left, left), (Side::Right, right)] {
+            let side = SIDES.name(side);
             if s.releases_disagree {
                 let labels = s
                     .releases
@@ -232,8 +233,8 @@ impl fmt::Display for Text<'_> {
         let counts = render::SeverityCounts(d);
         let compared = render::Count(*compared, "zone");
         write!(f, "\n{compared} in both, {identical} identical")?;
-        for (name, side) in [("left", Side::Left), ("right", Side::Right)] {
-            let only = d.only_in(side);
+        for side in [Side::Left, Side::Right] {
+            let (only, name) = (d.only_in(side), SIDES.name(side));
             if only > 0 {
                 write!(f, ", {only} only in {name}")?;
             }

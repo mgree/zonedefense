@@ -27,7 +27,7 @@ pub struct CompareArgs {
     #[arg(long, allow_hyphen_values = true)]
     pub now: Option<String>,
     /// Past differences ending within this many years count as "recent".
-    #[arg(long, default_value_t = 5, allow_negative_numbers = true)]
+    #[arg(long, default_value_t = 5, allow_negative_numbers = true, value_parser = clap::value_parser!(u32).range(0..))]
     pub recent_years: u32,
     /// Exit 1 if a reported difference has one of these severities: current, future,
     /// limit-2038, missing, alias, recent, past, historical or metadata; or actionable

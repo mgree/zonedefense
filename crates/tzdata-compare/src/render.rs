@@ -41,7 +41,8 @@ pub struct Sides<'a> {
 }
 
 impl<'a> Sides<'a> {
-    fn name(self, side: Side) -> &'a str {
+    /// The name of `side`.
+    pub fn name(self, side: Side) -> &'a str {
         if side == Side::Left { self.left } else { self.right }
     }
 
