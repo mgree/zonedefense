@@ -86,7 +86,8 @@ pub fn detect(
 
 /// The zone `/etc/localtime` names. It is usually a symlink, perhaps by way of others, into
 /// a zoneinfo tree: the first link whose target names a zone is the setting. Otherwise
-/// the file it ends at is identified by content against the reference.
+/// the file it ends at is identified by content against the reference; when there is no
+/// TZif file there, programs (glibc's and musl's) use UTC.
 fn localtime(
     tree: &Tree,
     reference: Option<&TzdbInstance>,
@@ -136,8 +137,15 @@ fn localtime(
             (None, Ok(_)) => notes.push(format!("{path} is a copy of a zone; no reference to identify it")),
             (_, Err(e)) => notes.push(format!("{path}: {e}")),
         },
-        Some(File::NotTzif) => notes.push(format!("{path}: not a TZif file")),
-        _ if !chain.is_empty() => notes.push(format!("{path}: names no zone, and is not a TZif file")),
+        Some(File::NotTzif) => found.push(("UTC".into(), format!("{path} is not a TZif file, so programs use UTC"))),
+        // Whatever it is, it couldn't be read: unknown.
+        _ if tree.unreadable.iter().any(|(p, _)| *p == at) => {
+            notes.push(format!("{path} could not be read, so the zone it sets is unknown"))
+        }
+        // Missing, a directory, or a file read as something else.
+        _ if !chain.is_empty() => {
+            found.push(("UTC".into(), format!("{path} names no zone and ends at no TZif file, so programs use UTC")))
+        }
         _ => {}
     }
 }
@@ -215,16 +223,24 @@ mod tests {
             File::Tzif(Tzif::new(Version::V2, vec![], vec![utc], vec![], footer).unwrap().to_bytes())
         };
         let notes = |t: &Tree| localtime_of(t).unwrap_err();
+        let utc = |why: &str| Ok(("UTC".to_string(), why.to_string()));
         assert_eq!(notes(&tree(&[], &[])), Vec::<String>::new());
         assert_eq!(notes(&tree(&[("/etc/localtime", "/etc/localtime")], &[])), ["/etc/localtime: more than 40 links"]);
-        assert_eq!(notes(&tree(&[], &[("/etc/localtime", File::NotTzif)])), ["/etc/localtime: not a TZif file"]);
+        assert_eq!(
+            localtime_of(&tree(&[], &[("/etc/localtime", File::NotTzif)])),
+            utc("/etc/localtime is not a TZif file, so programs use UTC")
+        );
         assert_eq!(
             notes(&tree(&[("/etc/localtime", "/opt/tz")], &[("/opt/tz", tzif())])),
             ["/etc/localtime -> /opt/tz is a copy of a zone; no reference to identify it"]
         );
         assert_eq!(
-            notes(&tree(&[("/etc/localtime", "/nowhere")], &[])),
-            ["/etc/localtime -> /nowhere: names no zone, and is not a TZif file"]
+            localtime_of(&tree(&[("/etc/localtime", "/nowhere")], &[])),
+            utc("/etc/localtime -> /nowhere names no zone and ends at no TZif file, so programs use UTC")
         );
+        let mut t = tree(&[("/etc/localtime", "/opt/tz")], &[]);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        t.unreadable.push((TreePath::new(b"/opt/tz"), tree::Unreadable::from(denied)));
+        assert_eq!(notes(&t), ["/etc/localtime -> /opt/tz could not be read, so the zone it sets is unknown"]);
     }
 }
