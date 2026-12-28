@@ -84,7 +84,7 @@ struct Cli {
     include_fs: Vec<String>,
     /// Threads reading a directory scan [default: twice the cores, from 4 to 32].
     #[arg(long, value_name = "N")]
-    jobs: Option<usize>,
+    jobs: Option<std::num::NonZeroUsize>,
     /// Fail if a partial copy lacks a zone in use.
     #[arg(long)]
     strict_partial: bool,
@@ -319,7 +319,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
         }
         let mut skip: HashSet<String> = excludes.iter().cloned().collect();
-        skip.extend(skipped_mounts.iter().map(|m| walk::tree_path(&root, &m.path)));
+        skip.extend(skipped_mounts.iter().map(|m| m.tree_path.clone()));
         let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
         (tree, Scanned::Dir(root), live)
@@ -502,7 +502,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         let _ = writeln!(out, " (see --format sarif)");
     }
     if !r.skipped_mounts.is_empty() {
-        let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type }, f| {
+        let mounts = r.skipped_mounts.iter().format_with(", ", |SkippedMount { path, fs_type, .. }, f| {
             let path = path.display();
             f(&format_args!("{path} ({fs_type})"))
         });

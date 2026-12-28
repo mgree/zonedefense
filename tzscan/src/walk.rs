@@ -8,12 +8,15 @@
 //! Every directory is opened relative to its parent's descriptor, and every file relative
 //! to its directory's, so the kernel never resolves a full path again. A directory still
 //! to read holds its parent open; a parent closes once all its subdirectories are read.
+//! What can't be opened for want of file descriptors is put off by its whole path,
+//! holding nothing open, and tried again as others finish.
 //! Symlinks are recorded, never followed: what a link points at is found where it is.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -33,12 +36,11 @@ use crate::tree::{self, Tree};
 /// directories as its threads' paths are deep, all together; the usual soft limit of
 /// 1024 is too few for deep trees and many threads. An unlimited hard limit, which Linux
 /// doesn't allow for open files (it caps them at `fs.nr_open`), leaves the soft limit as
-/// it is.
+/// it is. (So would an unlimited soft limit, which a finite hard limit rules out.)
 pub fn raise_open_file_limit() -> Result<(), FileLimitError> {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     let limit = getrlimit(Resource::Nofile);
-    let Some(hard) = limit.maximum else { return Ok(()) };
-    let soft = limit.current.expect("a soft limit no higher than the hard limit");
+    let (Some(soft), Some(hard)) = (limit.current, limit.maximum) else { return Ok(()) };
     setrlimit(Resource::Nofile, Rlimit { current: Some(hard), maximum: Some(hard) }).map_err(|source| FileLimitError {
         soft,
         hard,
@@ -56,9 +58,11 @@ pub struct FileLimitError {
 }
 
 /// The default number of threads: the work is mostly waiting, so more than the cores.
-pub fn default_jobs() -> usize {
-    let cores = thread::available_parallelism().map_or(4, |n| n.get());
-    (cores * 2).clamp(4, 32)
+pub fn default_jobs() -> NonZeroUsize {
+    const FEWEST: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+    const MOST: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+    const PER_CORE: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    thread::available_parallelism().map_or(FEWEST, |cores| cores.saturating_mul(PER_CORE).clamp(FEWEST, MOST))
 }
 
 /// What the walk has still to read.
@@ -72,6 +76,8 @@ enum Item {
 struct Dir {
     name: Name,
     path: String,
+    /// Whether it may be reached through a symlink: only the root may.
+    follow: bool,
 }
 
 /// A file put off, its path in the tree, and what to read of it.
@@ -123,6 +129,8 @@ impl Name {
     /// The same place, by its whole path: holding nothing open.
     fn detach(self) -> Name {
         match self {
+            // Every byte of the path comes from the root's C string or from directory
+            // entries' names, which are C strings too.
             Name::In(..) => Name::Path(CString::new(self.machine_path()).expect("names hold no NUL")),
             path @ Name::Path(_) => path,
         }
@@ -141,11 +149,12 @@ fn out_of_fds(e: rustix::io::Errno) -> bool {
 const DIR_BUFFER: usize = 64 << 10;
 
 /// Read the tree under `root`, skipping `skip` (tree paths: absolute within the root).
-pub fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
+pub fn walk(root: &Path, skip: &HashSet<String>, jobs: NonZeroUsize) -> Tree {
+    // Paths from the command line and from the kernel are C strings.
     let name = CString::new(root.as_os_str().as_bytes()).expect("a path from the command line has no NUL");
-    let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: "/".into() })]);
+    let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: "/".into(), follow: true })]);
     let trees: Vec<Tree> = thread::scope(|s| {
-        let workers: Vec<_> = (0..jobs.max(1))
+        let workers: Vec<_> = (0..jobs.get())
             .map(|_| {
                 s.spawn(|| {
                     let mut tree = Tree::default();
@@ -171,10 +180,8 @@ pub fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
     out
 }
 
-/// The tree path of a mount point or excluded path on this machine: `/` followed by its
-/// components below `root`.
-pub fn tree_path(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+/// The tree path of a path relative to the root: `/` followed by its components.
+fn tree_path(rel: &Path) -> String {
     let mut out = String::new();
     for c in rel.iter() {
         out.push('/');
@@ -199,13 +206,12 @@ fn read_dir(
     buf: &mut Vec<u8>,
 ) -> Outcome<Item> {
     let mut more = Vec::new();
-    // The root may be reached through a link; below it, the walk follows none.
-    let follow = if dir.path == "/" { OFlags::empty() } else { OFlags::NOFOLLOW };
+    let follow = if dir.follow { OFlags::empty() } else { OFlags::NOFOLLOW };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | follow;
     let fd = match (dir.name.open(flags), may_retry) {
         (Ok(fd), _) => Arc::new(OpenDir { fd, path: dir.name.machine_path() }),
         (Err(e), Some(may)) if out_of_fds(e) => {
-            return Outcome::PutOff(Item::Dir(Dir { name: dir.name.detach(), path: dir.path }), may);
+            return Outcome::PutOff(Item::Dir(Dir { name: dir.name.detach(), ..dir }), may);
         }
         (Err(e), _) => {
             tree.unreadable.push((dir.path, io::Error::from(e).into()));
@@ -243,7 +249,9 @@ fn read_dir(
             ty => ty,
         };
         match ty {
-            FileType::Directory => more.push(Item::Dir(Dir { name: Name::In(fd.clone(), name.to_owned()), path })),
+            FileType::Directory => {
+                more.push(Item::Dir(Dir { name: Name::In(fd.clone(), name.to_owned()), path, follow: false }))
+            }
             FileType::Symlink => {
                 tree.files_seen += 1;
                 match rustix::fs::readlinkat(&fd.fd, name, Vec::new()) {
@@ -339,6 +347,9 @@ pub const SKIPPED_FS_TYPES: &[&str] = &[
 pub struct SkippedMount {
     pub path: PathBuf,
     pub fs_type: String,
+    /// Its path in the tree.
+    #[serde(skip)]
+    pub tree_path: String,
 }
 
 /// The mount points strictly below `root` whose filesystem type is in
@@ -350,32 +361,40 @@ pub fn skipped_mounts(root: &Path, include: &[String]) -> io::Result<Vec<Skipped
 fn mounts_to_skip(table: &str, root: &Path, include: &[String]) -> Vec<SkippedMount> {
     parse_mountinfo(table)
         .into_iter()
-        .filter(|m| m.path != root && m.path.starts_with(root))
-        .filter(|m| SKIPPED_FS_TYPES.contains(&m.fs_type.as_str()) && !include.contains(&m.fs_type))
+        .filter(|(_, fs_type)| SKIPPED_FS_TYPES.contains(&fs_type.as_str()) && !include.contains(fs_type))
+        .filter_map(|(path, fs_type)| {
+            let rel = path.strip_prefix(root).ok().filter(|rel| !rel.as_os_str().is_empty())?;
+            let tree_path = tree_path(rel);
+            Some(SkippedMount { path, fs_type, tree_path })
+        })
         .collect()
 }
 
 /// Mount points and their filesystem types. A line is `ID PARENT MAJ:MIN ROOT MOUNT
 /// OPTIONS [OPTIONAL...] - TYPE SOURCE SUPER`; see proc_pid_mountinfo(5).
-fn parse_mountinfo(table: &str) -> Vec<SkippedMount> {
+fn parse_mountinfo(table: &str) -> Vec<(PathBuf, String)> {
     table
         .lines()
         .filter_map(|line| {
             let (before, after) = line.split_once(" - ")?;
             let mount = before.split(' ').nth(4)?;
             let fs_type = after.split(' ').next()?;
-            Some(SkippedMount { path: PathBuf::from(unescape(mount)), fs_type: fs_type.to_string() })
+            Some((PathBuf::from(unescape(mount)), fs_type.to_string()))
         })
         .collect()
 }
 
-/// Undo mountinfo's octal escapes for space, tab, newline and backslash: `\040`.
+/// Undo mountinfo's octal escapes for space, tab, newline and backslash: `\040`. The
+/// kernel escapes a byte as its three octal digits, the first of them 0 to 3; any other
+/// backslash is itself.
 fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        let octal = b.get(i + 1..i + 4).filter(|d| b[i] == b'\\' && d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        let octal = b.get(i + 1..i + 4).filter(|d| {
+            b[i] == b'\\' && (b'0'..=b'3').contains(&d[0]) && d[1..].iter().all(|c| (b'0'..=b'7').contains(c))
+        });
         match octal {
             Some(d) => {
                 out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
@@ -410,7 +429,7 @@ mod tests {
                      25 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n\
                      30 25 0:27 / /mnt/my\\040share rw - nfs4 srv:/x rw\n";
         let mounts: Vec<(String, String)> =
-            parse_mountinfo(table).into_iter().map(|m| (m.path.display().to_string(), m.fs_type)).collect();
+            parse_mountinfo(table).into_iter().map(|(path, fs_type)| (path.display().to_string(), fs_type)).collect();
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(mounts, [pair("/proc", "proc"), pair("/", "ext4"), pair("/mnt/my share", "nfs4")]);
     }
@@ -424,16 +443,33 @@ mod tests {
                      5 1 8:3 / /usr rw - ext4 /dev/sda3 rw\n";
         let skipped = |root: &str, include: &[&str]| -> Vec<String> {
             let include: Vec<String> = include.iter().map(|s| s.to_string()).collect();
-            mounts_to_skip(table, Path::new(root), &include).into_iter().map(|m| m.path.display().to_string()).collect()
+            mounts_to_skip(table, Path::new(root), &include)
+                .into_iter()
+                .map(|m| format!("{} at {}", m.path.display(), m.tree_path))
+                .collect()
         };
-        assert_eq!(skipped("/", &[]), ["/proc", "/tmp", "/tmp/build"]);
-        assert_eq!(skipped("/", &["tmpfs"]), ["/proc"]);
+        assert_eq!(skipped("/", &[]), ["/proc at /proc", "/tmp at /tmp", "/tmp/build at /tmp/build"]);
+        assert_eq!(skipped("/", &["tmpfs"]), ["/proc at /proc"]);
         // The root itself is walked even when it is a skipped type: only mounts below it go.
-        assert_eq!(skipped("/tmp", &[]), ["/tmp/build"]);
+        assert_eq!(skipped("/tmp", &[]), ["/tmp/build at /build"]);
+        // A path that merely starts with the root's name is not below it.
+        assert_eq!(skipped("/tm", &[]), Vec::<String>::new());
+    }
+
+    /// Escapes are the kernel's: a byte's three octal digits. Anything else is as it is.
+    #[test]
+    fn unescapes_only_the_kernels_escapes() {
+        assert_eq!(unescape(r"a\040b\011c\012d\134e"), "a b\tc\nd\\e");
+        assert_eq!(unescape(r"\777 \400 \08 \12 \"), r"\777 \400 \08 \12 \");
+        assert_eq!(unescape(r"\134040"), r"\040");
     }
 
     fn skip(paths: &[&str]) -> HashSet<String> {
         paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
+        super::walk(root, skip, NonZeroUsize::new(jobs).unwrap())
     }
 
     /// Every file is found, whatever the number of threads.
@@ -469,7 +505,7 @@ mod tests {
             if ty.is_dir() {
                 continue;
             }
-            let at = tree_path(root, e.path());
+            let at = tree_path(e.path().strip_prefix(root).unwrap());
             if ty.is_symlink() {
                 seen += 1;
                 let target = fs::read_link(e.path()).unwrap();
@@ -622,7 +658,7 @@ mod tests {
         assert_eq!(tree.files_seen, 1);
     }
 
-    /// The root can be any directory, named by any path, and `/` names itself.
+    /// The root can be any directory, named by any path.
     #[test]
     fn names_paths_from_the_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,8 +666,5 @@ mod tests {
         fs::write(dir.path().join("sub/UTC"), b"TZif2").unwrap();
         let tree = walk(&dir.path().join("sub/../sub"), &HashSet::new(), 1);
         assert_eq!(tree.files.keys().collect::<Vec<_>>(), ["/UTC"]);
-        assert_eq!(tree_path(Path::new("/"), Path::new("/proc")), "/proc");
-        assert_eq!(tree_path(Path::new("/srv/img"), Path::new("/srv/img")), "/");
-        assert_eq!(tree_path(Path::new("/srv/img"), Path::new("/srv/img/tmp/x")), "/tmp/x");
     }
 }

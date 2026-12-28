@@ -363,6 +363,15 @@ fn rejects_an_empty_stream() {
     assert_eq!(String::from_utf8(out.stderr).unwrap(), "tzscan: the stream holds no tar entries\n");
 }
 
+/// A walk needs a thread at least.
+#[test]
+fn refuses_no_threads() {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--jobs", "0", "/"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("invalid value '0' for '--jobs <N>'"), "{stderr}");
+}
+
 /// The schema check rejects what isn't SARIF, so the reports it passes are.
 #[test]
 fn schema_check_rejects_invalid_sarif() {
