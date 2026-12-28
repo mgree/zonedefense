@@ -400,3 +400,31 @@ fn stops_quietly_when_the_reader_does() {
         assert!(out.stderr.is_empty(), "{format}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// With few file descriptors, the walk puts off what it can't open and tries again, so a
+/// deep tree read by many threads comes out whole.
+#[test]
+fn walks_whole_with_few_file_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut level = dir.path().to_path_buf();
+    for _ in 0..200 {
+        for sibling in ["a", "b", "c"] {
+            fs::create_dir(level.join(sibling)).unwrap();
+            fs::write(level.join(sibling).join("file"), "not a zone").unwrap();
+        }
+        level = level.join("a");
+    }
+    // The shell's own limit, soft and hard, which tzscan can't raise.
+    let out = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 8 && exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_tzscan"))
+        .args(["--jobs", "32", "--format", "sarif"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    common::check_sarif(&report);
+    let invocation = &run(&report)["invocations"][0];
+    assert_eq!(invocation["toolExecutionNotifications"], serde_json::json!([]), "{invocation:#}");
+    assert_eq!(invocation["properties"]["files_seen"], 600);
+}

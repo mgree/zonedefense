@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_formats::source::ArchiveKind;
 
-use crate::queue::WorkQueue;
+use crate::queue::{MayRetry, Outcome, WorkQueue};
 use crate::tree::{self, Tree};
 
 /// Raise the soft limit on open files to the hard limit. The walk keeps a directory open
@@ -61,12 +61,80 @@ pub fn default_jobs() -> usize {
     (cores * 2).clamp(4, 32)
 }
 
-/// A directory still to read: its name in its parent, which is held open, and its path
-/// in the tree. The root has no parent and is named by its path on this machine.
+/// What the walk has still to read.
+enum Item {
+    Dir(Dir),
+    /// A file put off because it couldn't be opened for want of file descriptors.
+    File(File),
+}
+
+/// A directory still to read, and its path in the tree.
 struct Dir {
-    parent: Option<Arc<OwnedFd>>,
-    name: CString,
+    name: Name,
     path: String,
+}
+
+/// A file put off, its path in the tree, and what to read of it.
+struct File {
+    name: Name,
+    path: String,
+    wanted: tree::Wanted,
+}
+
+/// A directory the walk holds open, and its path on this machine, which its entries'
+/// paths extend.
+struct OpenDir {
+    fd: OwnedFd,
+    path: Vec<u8>,
+}
+
+/// Where something to read is on this machine.
+enum Name {
+    /// A name in a directory held open: what the walk reads by.
+    In(Arc<OpenDir>, CString),
+    /// A whole path, which holds nothing open: the root's, and that of an item put off,
+    /// so that the items put off can't keep the others from opening.
+    Path(CString),
+}
+
+impl Name {
+    fn open(&self, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+        match self {
+            Name::In(dir, name) => rustix::fs::openat(&dir.fd, name, flags, Mode::empty()),
+            Name::Path(path) => rustix::fs::openat(CWD, path, flags, Mode::empty()),
+        }
+    }
+
+    /// The path on this machine.
+    fn machine_path(&self) -> Vec<u8> {
+        match self {
+            Name::In(dir, name) => {
+                let mut path = dir.path.clone();
+                if !path.ends_with(b"/") {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name.to_bytes());
+                path
+            }
+            Name::Path(path) => path.to_bytes().to_vec(),
+        }
+    }
+
+    /// The same place, by its whole path: holding nothing open.
+    fn detach(self) -> Name {
+        match self {
+            Name::In(..) => Name::Path(CString::new(self.machine_path()).expect("names hold no NUL")),
+            path @ Name::Path(_) => path,
+        }
+    }
+}
+
+const FILE_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::CLOEXEC).union(OFlags::NOFOLLOW);
+
+/// Whether opening failed for want of file descriptors, this process's or the system's,
+/// which other items free as they finish: worth trying again.
+fn out_of_fds(e: rustix::io::Errno) -> bool {
+    e == rustix::io::Errno::MFILE || e == rustix::io::Errno::NFILE
 }
 
 /// Room for a batch of directory entries; one entry takes at most 280 bytes.
@@ -75,14 +143,17 @@ const DIR_BUFFER: usize = 64 << 10;
 /// Read the tree under `root`, skipping `skip` (tree paths: absolute within the root).
 pub fn walk(root: &Path, skip: &HashSet<String>, jobs: usize) -> Tree {
     let name = CString::new(root.as_os_str().as_bytes()).expect("a path from the command line has no NUL");
-    let queue = WorkQueue::new(vec![Dir { parent: None, name, path: "/".into() }]);
+    let queue = WorkQueue::new(vec![Item::Dir(Dir { name: Name::Path(name), path: "/".into() })]);
     let trees: Vec<Tree> = thread::scope(|s| {
         let workers: Vec<_> = (0..jobs.max(1))
             .map(|_| {
                 s.spawn(|| {
                     let mut tree = Tree::default();
                     let mut buf = Vec::with_capacity(DIR_BUFFER);
-                    queue.run(|dir| read_dir(dir, skip, &mut tree, &mut buf));
+                    queue.run(|item, may_retry| match item {
+                        Item::Dir(dir) => read_dir(dir, may_retry, skip, &mut tree, &mut buf),
+                        Item::File(file) => read_file(file, may_retry, &mut tree),
+                    });
                     tree
                 })
             })
@@ -117,22 +188,31 @@ fn child_path(dir: &str, name: &CStr) -> String {
     if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
 }
 
-/// Record the entries of one directory in `tree`, and return its subdirectories.
-fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>) -> Vec<Dir> {
-    let mut subdirs = Vec::new();
-    let (at, follow) = match &dir.parent {
-        Some(parent) => (parent.as_fd(), OFlags::NOFOLLOW),
-        None => (CWD, OFlags::empty()),
-    };
+/// Record the entries of one directory in `tree`, and return its subdirectories, and
+/// the files that couldn't be opened for want of file descriptors. A directory that
+/// can't be opened for want of them is put off, if it may be.
+fn read_dir(
+    dir: Dir,
+    may_retry: Option<MayRetry>,
+    skip: &HashSet<String>,
+    tree: &mut Tree,
+    buf: &mut Vec<u8>,
+) -> Outcome<Item> {
+    let mut more = Vec::new();
+    // The root may be reached through a link; below it, the walk follows none.
+    let follow = if dir.path == "/" { OFlags::empty() } else { OFlags::NOFOLLOW };
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | follow;
-    let fd = match rustix::fs::openat(at, &dir.name, flags, Mode::empty()) {
-        Ok(fd) => Arc::new(fd),
-        Err(e) => {
+    let fd = match (dir.name.open(flags), may_retry) {
+        (Ok(fd), _) => Arc::new(OpenDir { fd, path: dir.name.machine_path() }),
+        (Err(e), Some(may)) if out_of_fds(e) => {
+            return Outcome::PutOff(Item::Dir(Dir { name: dir.name.detach(), path: dir.path }), may);
+        }
+        (Err(e), _) => {
             tree.unreadable.push((dir.path, io::Error::from(e).into()));
-            return subdirs;
+            return Outcome::Done(more);
         }
     };
-    let mut entries = RawDir::new(&*fd, buf.spare_capacity_mut());
+    let mut entries = RawDir::new(&fd.fd, buf.spare_capacity_mut());
     while let Some(entry) = entries.next() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -152,7 +232,7 @@ fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>
         }
         let ty = match entry.file_type() {
             // Some filesystems don't say in the directory: ask the inode.
-            FileType::Unknown => match rustix::fs::statat(&*fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            FileType::Unknown => match rustix::fs::statat(&fd.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => FileType::from_raw_mode(stat.st_mode),
                 Err(e) => {
                     tree.files_seen += 1;
@@ -163,10 +243,10 @@ fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>
             ty => ty,
         };
         match ty {
-            FileType::Directory => subdirs.push(Dir { parent: Some(fd.clone()), name: name.to_owned(), path }),
+            FileType::Directory => more.push(Item::Dir(Dir { name: Name::In(fd.clone(), name.to_owned()), path })),
             FileType::Symlink => {
                 tree.files_seen += 1;
-                match rustix::fs::readlinkat(&*fd, name, Vec::new()) {
+                match rustix::fs::readlinkat(&fd.fd, name, Vec::new()) {
                     Ok(target) => {
                         tree.symlinks.insert(path, String::from_utf8_lossy(target.as_bytes()).into_owned());
                     }
@@ -179,24 +259,45 @@ fn read_dir(dir: Dir, skip: &HashSet<String>, tree: &mut Tree, buf: &mut Vec<u8>
                     tree.files_seen += 1;
                     continue;
                 }
-                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-                match rustix::fs::openat(&*fd, name, flags, Mode::empty()) {
-                    // A zip on disk can be read in place, without loading it whole.
-                    Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => {
-                        tree.add_zip_file(path, fs::File::from(file))
+                match rustix::fs::openat(&fd.fd, name, FILE_FLAGS, Mode::empty()) {
+                    Err(e) if out_of_fds(e) => {
+                        more.push(Item::File(File { name: Name::In(fd.clone(), name.to_owned()), path, wanted }))
                     }
-                    Ok(file) => tree.add_file(path, wanted, fs::File::from(file), None),
-                    Err(e) => {
-                        tree.files_seen += 1;
-                        tree.unreadable.push((path, io::Error::from(e).into()));
-                    }
+                    opened => add_file(tree, path, wanted, opened),
                 }
             }
             // Sockets, pipes and devices hold no files.
             _ => {}
         }
     }
-    subdirs
+    Outcome::Done(more)
+}
+
+/// Read a file put off for want of file descriptors, putting it off again if it may be.
+fn read_file(file: File, may_retry: Option<MayRetry>, tree: &mut Tree) -> Outcome<Item> {
+    match (file.name.open(FILE_FLAGS), may_retry) {
+        (Err(e), Some(may)) if out_of_fds(e) => {
+            let File { name, path, wanted } = file;
+            Outcome::PutOff(Item::File(File { name: name.detach(), path, wanted }), may)
+        }
+        (opened, _) => {
+            add_file(tree, file.path, file.wanted, opened);
+            Outcome::Done(Vec::new())
+        }
+    }
+}
+
+/// Record a file in `tree`, or why it couldn't be opened.
+fn add_file(tree: &mut Tree, path: String, wanted: tree::Wanted, opened: rustix::io::Result<OwnedFd>) {
+    match opened {
+        // A zip on disk can be read in place, without loading it whole.
+        Ok(file) if wanted == tree::Wanted::Archive(ArchiveKind::Zip) => tree.add_zip_file(path, fs::File::from(file)),
+        Ok(file) => tree.add_file(path, wanted, fs::File::from(file), None),
+        Err(e) => {
+            tree.files_seen += 1;
+            tree.unreadable.push((path, io::Error::from(e).into()));
+        }
+    }
 }
 
 /// Filesystem types not walked unless asked for: the kernel's views of itself, memory,
