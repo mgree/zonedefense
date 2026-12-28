@@ -196,29 +196,49 @@ impl Node {
 }
 
 /// Test work over binary trees: node `n` above `depth` adds `2n` and `2n + 1`, so every
-/// item is distinct. `done` gets the tree and node of each item done.
+/// item is distinct. `done` gets each item done.
 #[cfg(test)]
 fn tree_work(
     depth: u32,
     policy: Policy,
-    mut done: impl FnMut(usize, u32),
+    mut done: impl FnMut(Done),
 ) -> impl FnMut(Node, Option<MayRetry>) -> Outcome<Node> {
     move |node, may_retry| match (policy, may_retry) {
         (Policy::Once, Some(may)) if node.put_off == 0 => Outcome::PutOff(Node { put_off: 1, ..node }, may),
         (Policy::Always, Some(may)) => Outcome::PutOff(Node { put_off: node.put_off + 1, ..node }, may),
-        _ => {
-            let Node { tree, n, .. } = node;
-            done(tree, n);
+        (_, may_retry) => {
+            let Node { tree, n, put_off } = node;
+            done((tree, n, put_off, may_retry.is_none()));
             let child = |n| Node { tree, n, put_off: 0 };
             Outcome::Done(if n < 1 << depth { vec![child(2 * n), child(2 * n + 1)] } else { vec![] })
         }
     }
 }
 
-/// The items of `trees` trees of `depth`, as [`tree_work`] reports them done.
+/// An item done: its tree and node, how often it was put off, and whether it was done
+/// on its last try.
 #[cfg(test)]
-fn every_item(trees: usize, depth: u32) -> Vec<(usize, u32)> {
-    (0..trees).flat_map(|tree| (1..1 << (depth + 1)).map(move |n| (tree, n))).collect()
+type Done = (usize, u32, u32, bool);
+
+/// Check what [`tree_work`] did over `trees` trees of `depth` under `policy`: it did each
+/// item exactly once, and as the policy has it.
+/// - Never: never put off, so never on a last try.
+/// - Once: put off once, then done on its next try, whichever kind that was.
+/// - Always: put off until its last try, and done on that.
+#[cfg(test)]
+fn check_done(mut done: Vec<Done>, trees: usize, depth: u32, policy: Policy) {
+    done.sort_unstable();
+    let items: Vec<(usize, u32)> = done.iter().map(|&(tree, n, ..)| (tree, n)).collect();
+    let every: Vec<(usize, u32)> = (0..trees).flat_map(|tree| (1..1 << (depth + 1)).map(move |n| (tree, n))).collect();
+    assert_eq!(items, every, "{policy:?}");
+    for &(tree, n, put_off, last) in &done {
+        let as_it_should = match policy {
+            Policy::Never => put_off == 0 && !last,
+            Policy::Once => put_off == 1,
+            Policy::Always => put_off >= 1 && last,
+        };
+        assert!(as_it_should, "{policy:?}: tree {tree} node {n} was put off {put_off} times; last try: {last}");
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -228,33 +248,32 @@ mod tests {
 
     use super::*;
 
-    /// Run `threads` threads over `trees` trees of `depth`; the items done, sorted.
-    fn run(threads: usize, trees: usize, depth: u32, policy: Policy) -> Vec<(usize, u32)> {
+    /// Run `threads` threads over `trees` trees of `depth`, and check what they did.
+    fn run(threads: usize, trees: usize, depth: u32, policy: Policy) {
         let queue = WorkQueue::new((0..trees).map(Node::root).collect());
         let done = Mutex::new(Vec::new());
         thread::scope(|s| {
             for _ in 0..threads {
-                s.spawn(|| queue.run(tree_work(depth, policy, |tree, n| done.lock().unwrap().push((tree, n)))));
+                s.spawn(|| queue.run(tree_work(depth, policy, |d| done.lock().unwrap().push(d))));
             }
         });
-        let mut done = done.into_inner().unwrap();
-        done.sort_unstable();
-        done
+        check_done(done.into_inner().unwrap(), trees, depth, policy);
     }
 
     #[test]
     fn does_every_item_once() {
         for policy in [Policy::Never, Policy::Once, Policy::Always] {
             for threads in [1, 2, 3, 8, 64] {
-                assert_eq!(run(threads, 1, 10, policy), every_item(1, 10), "{threads} threads, {policy:?}");
+                run(threads, 1, 10, policy);
             }
         }
     }
 
     #[test]
     fn starts_empty_or_with_many() {
-        assert_eq!(run(4, 0, 3, Policy::Never), []);
-        assert_eq!(run(4, 5, 0, Policy::Once), every_item(5, 0));
+        run(4, 0, 3, Policy::Never);
+        run(4, 5, 0, Policy::Once);
+        run(4, 5, 0, Policy::Always);
     }
 
     /// Items put off whenever they may be end on their last tries, which come once no
@@ -290,7 +309,7 @@ mod tests {
                 let workers: Vec<_> = (0..4)
                     .map(|_| {
                         s.spawn(|| {
-                            queue.run(tree_work(12, Policy::Once, |_, n| {
+                            queue.run(tree_work(12, Policy::Once, |(_, n, ..)| {
                                 if n == 9 {
                                     panic!("injected");
                                 }
@@ -326,7 +345,7 @@ mod loom_tests {
             let done = Arc::new(Mutex::new(Vec::new()));
             let work = || {
                 let done = done.clone();
-                tree_work(depth, policy, move |tree, n| done.lock().unwrap().push((tree, n)))
+                tree_work(depth, policy, move |d| done.lock().unwrap().push(d))
             };
             let workers: Vec<_> = (1..threads)
                 .map(|_| {
@@ -338,9 +357,7 @@ mod loom_tests {
             for w in workers {
                 w.join().unwrap();
             }
-            let mut done = done.lock().unwrap().clone();
-            done.sort_unstable();
-            assert_eq!(done, every_item(trees, depth));
+            check_done(done.lock().unwrap().clone(), trees, depth, policy);
         });
     }
 
