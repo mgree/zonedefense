@@ -48,7 +48,7 @@ In priority order. Tick items off in the commit that does them.
 - [x] Report in SARIF, the standard for analysis results (tzscan).
 - [ ] Consider SARIF for tzdiff too.
 - [ ] CycloneDX output: copies as `data` components, for software bills of materials.
-- [ ] Check tzscan's SARIF against the OASIS schema in the tests.
+- [x] Check tzscan's SARIF against the OASIS schema in the tests.
 - [ ] Order release labels (`2024a` < `2026f`) so a JDK or ICU label can be called older or newer, not just different.
 - [x] Recognize backward-compatibility names (`US/Eastern`) as aliases and name the current zone.
 - [ ] Text report:
