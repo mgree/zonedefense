@@ -22,7 +22,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
-use tzdata_formats::source::{EntryError, LoadError, Release, ReleaseSource, load_path, releases_disagree};
+use tzdata_formats::source::{EntryError, LoadError, Loaded, Release, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
@@ -333,6 +333,12 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         Some(p) => Some(load_path(p, window).map_err(Error::Reference)?),
         None => None,
     };
+    if let (Some(p), Some(Loaded { broken: Some(e), .. })) = (&cli.reference, &external_reference) {
+        let p = p.display();
+        notes.push(format!(
+            "the reference {p} is a tar archive that breaks off ({e}); only its zones before that were compared"
+        ));
+    }
     timings.done("load the reference");
     let reference_idx = if external_reference.is_some() { None } else { pick_reference(&scan) };
     let reference: Option<&TzdbInstance> = match &external_reference {

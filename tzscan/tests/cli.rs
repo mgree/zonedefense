@@ -296,6 +296,31 @@ fn in_use_filter_and_fail_on() {
     assert_eq!(code, 1);
 }
 
+/// A --reference tar that breaks off is compared as far as it goes, with a note.
+#[test]
+fn notes_a_broken_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    make_rootfs(&root);
+    let mut b = tar::Builder::new(Vec::new());
+    b.append_path_with_name(testdata("debian-2026f/Etc/UTC"), "Etc/UTC").unwrap();
+    b.append_path_with_name(testdata("debian-2026f/America/New_York"), "America/New_York").unwrap();
+    let whole = b.into_inner().unwrap();
+    let reference = dir.path().join("reference.tar");
+    fs::write(&reference, &whole[..1024 + 300]).unwrap();
+    let (_, r) = tzscan(&["--reference", reference.to_str().unwrap(), root.to_str().unwrap()]);
+    let notes: Vec<&str> = run(&r)["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["descriptor"]["id"] == "note")
+        .map(|n| n["message"]["text"].as_str().unwrap())
+        .collect();
+    let want =
+        format!("the reference {} is a tar archive that breaks off (cannot read past Etc/UTC: ", reference.display());
+    assert!(notes.iter().any(|n| n.starts_with(&want)), "{notes:?}");
+}
+
 /// Run tzscan --docker REF with a fake `docker` on PATH, a shell script; the exit code
 /// and what tzscan says on standard error.
 fn tzscan_with_fake_docker(script: &str) -> (i32, String) {

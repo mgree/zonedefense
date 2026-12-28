@@ -20,3 +20,4 @@ serde_json.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 zip.workspace = true
+tar.workspace = true

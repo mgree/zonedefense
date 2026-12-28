@@ -281,7 +281,8 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         return Err(LoadError::Empty(dir.to_path_buf()));
     }
     let (tzdb, problems) = tzdb_from_entries(entries, window);
-    Ok(Loaded { tzdb, origin: Origin::Dir(dir.to_path_buf()), releases: detect_dir_releases(dir), problems })
+    let releases = detect_dir_releases(dir);
+    Ok(Loaded { tzdb, origin: Origin::Dir(dir.to_path_buf()), releases, problems, broken: None })
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
@@ -466,6 +467,9 @@ pub struct Loaded {
     pub releases: Vec<Release>,
     /// Entries that looked like zones but could not be read.
     pub problems: Vec<Problem>,
+    /// Why a tar archive could not be read to its end, if it couldn't: the instance holds
+    /// the zones before the break.
+    pub broken: Option<TarError>,
 }
 
 /// What an instance was read from.
@@ -600,7 +604,7 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
         let origin = Origin::TzifFile(path.to_path_buf());
-        return Ok(Loaded { tzdb, origin, releases: vec![], problems });
+        return Ok(Loaded { tzdb, origin, releases: vec![], problems, broken: None });
     }
     file.rewind().map_err(io_err)?;
     match jdk::read_header_from(BufReader::new(&mut file)) {
@@ -614,16 +618,18 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
     let mut head = Vec::with_capacity(TAR_MAGIC_END);
     (&mut file).take(TAR_MAGIC_END as u64).read_to_end(&mut head).map_err(io_err)?;
     file.rewind().map_err(io_err)?;
-    let (kind, entries) = if is_zip(&head) {
+    let (kind, entries, broken) = if is_zip(&head) {
         let entries = zip_entries(BufReader::new(file)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?;
-        (ArchiveKind::Zip, entries)
+        (ArchiveKind::Zip, entries, None)
     } else if let Some(c) = compression::Unsupported::of(&head) {
         return Err(LoadError::Compressed(path.to_path_buf(), c));
     } else if is_tar(&head) {
-        // An instance missing the zones past a break would pass for a whole one.
+        // A break with nothing before it is no instance; else it's a warning.
         match tar_entries(file) {
-            TarEntries { entries, error: None } => (ArchiveKind::Tar, entries),
-            TarEntries { error: Some(e), .. } => return Err(LoadError::Tar(path.to_path_buf(), e)),
+            TarEntries { entries, error: Some(e) } if entries.is_empty() => {
+                return Err(LoadError::Tar(path.to_path_buf(), e));
+            }
+            TarEntries { entries, error } => (ArchiveKind::Tar, entries, error),
         }
     } else {
         return Err(LoadError::UnknownFormat(path.to_path_buf()));
@@ -640,7 +646,7 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
         ArchiveKind::Tar => vec![],
     };
     let origin = Origin::Archive { kind, path: path.to_path_buf(), root, other_trees };
-    Ok(Loaded { tzdb, origin, releases, problems })
+    Ok(Loaded { tzdb, origin, releases, problems, broken })
 }
 
 /// `2024a` from the first line of `tzdata.zi`, `# version 2024a`.
@@ -915,11 +921,17 @@ mod tests {
     }
 
     #[test]
-    fn loads_a_broken_tar_as_an_error_and_a_piped_one_whole() {
+    fn loads_a_broken_tar_as_far_as_it_goes_and_a_piped_one_whole() {
         let dir = tempfile::tempdir().unwrap();
         let whole = tar_of(&["UTC", "Etc/UTC"]);
         let path = dir.path().join("zones.tar");
-        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        fs::write(&path, &whole[..whole.len() / 2 + 100]).unwrap();
+        let loaded = load_path(&path, Window::default()).unwrap();
+        assert_eq!(loaded.tzdb.zones().keys().collect::<Vec<_>>(), ["UTC"]);
+        assert!(matches!(loaded.broken, Some(TarError::Read { at: Place::After(ref at), .. }) if at == "Etc/UTC"));
+        assert!(matches!(&loaded.problems[..], [Problem { name, .. }] if name == "Etc/UTC"));
+        // Broken before any zone.
+        fs::write(&path, &whole[..300]).unwrap(); // past the magic, within the first header
         assert!(matches!(load_path(&path, Window::default()), Err(LoadError::Tar(..))));
         // A file that can't seek, read through the same code from memory.
         let loaded = load_file(&path, io::Cursor::new(whole), Window::default()).unwrap();

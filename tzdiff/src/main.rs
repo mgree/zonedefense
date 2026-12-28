@@ -12,7 +12,7 @@ use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Side, TzdbDiff, compare_tzdbs, render};
 use tzdata_formats::source::{
-    EntryError, LoadError, Loaded, Origin, ReleaseSource, TreeRoot, load_path, releases_disagree,
+    EntryError, LoadError, Loaded, Origin, ReleaseSource, TarError, TreeRoot, load_path, releases_disagree,
 };
 use tzdata_model::ContentHash;
 
@@ -62,6 +62,10 @@ struct SourceSummary<'a> {
     fingerprint: ContentHash,
     /// Entries that could not be read.
     problems: Vec<Unreadable<'a>>,
+    /// Why a tar archive could not be read to its end: only the zones before the break
+    /// were compared.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "display_some")]
+    broken: Option<&'a TarError>,
     /// An archive's other zoneinfo trees, by root, which weren't compared; `""` is its
     /// top level.
     other_trees: &'a [TreeRoot],
@@ -87,6 +91,11 @@ fn display<T: fmt::Display, S: serde::Serializer>(value: &T, s: S) -> Result<S::
     s.collect_str(value)
 }
 
+fn display_some<T: fmt::Display, S: serde::Serializer>(value: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+    let value = value.as_ref().expect("skipped when None");
+    s.collect_str(value)
+}
+
 fn lossy_path<S: serde::Serializer>(path: &&Path, s: S) -> Result<S::Ok, S::Error> {
     s.collect_str(&path.display())
 }
@@ -101,6 +110,7 @@ impl<'a> SourceSummary<'a> {
             zones: l.tzdb.zones().len(),
             fingerprint: l.tzdb.fingerprint(),
             problems: l.problems.iter().map(|p| Unreadable { name: &p.name, reason: &p.error }).collect(),
+            broken: l.broken.as_ref(),
             other_trees: l.origin.other_trees(),
         }
     }
@@ -210,6 +220,9 @@ impl fmt::Display for Text<'_> {
             }
             for Unreadable { name, reason } in &s.problems {
                 writeln!(f, "warning: {side} {name}: {reason}")?;
+            }
+            if let Some(e) = s.broken {
+                writeln!(f, "warning: {side} tar archive: {e}; only the zones before that were compared")?;
             }
             if !s.other_trees.is_empty() {
                 let trees = s.other_trees.iter().format(", ");

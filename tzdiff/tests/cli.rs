@@ -120,6 +120,32 @@ fn other_trees_are_named() {
     assert_eq!(report["right"]["other_trees"], serde_json::json!(["right"]));
 }
 
+/// A tar that breaks off is compared as far as it goes, with a warning.
+#[test]
+fn broken_tars_warn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = tar::Builder::new(Vec::new());
+    for zone in ["America/New_York", "Etc/UTC"] {
+        b.append_path_with_name(testdata("debian-2026f").join(zone), zone).unwrap();
+    }
+    let whole = b.into_inner().unwrap();
+    let (whole_path, broken_path) = (dir.path().join("whole.tar"), dir.path().join("broken.tar"));
+    std::fs::write(&whole_path, &whole).unwrap();
+    // Within the second entry's header.
+    let second =
+        512 + std::fs::metadata(testdata("debian-2026f/America/New_York")).unwrap().len().next_multiple_of(512);
+    std::fs::write(&broken_path, &whole[..second as usize + 300]).unwrap();
+    let (whole_p, broken_p) = (whole_path.to_str().unwrap(), broken_path.to_str().unwrap());
+    let (_, out) = tzdiff(&[whole_p, broken_p]);
+    assert!(out.contains("warning: right tar archive: cannot read past America/New_York: "), "{out}");
+    assert!(out.contains("; only the zones before that were compared\n"), "{out}");
+    assert!(out.contains("1 only in left"), "{out}");
+    let (_, out) = tzdiff(&["--format", "json", whole_p, broken_p]);
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert!(report["left"].get("broken").is_none(), "{report}");
+    assert!(report["right"]["broken"].as_str().unwrap().starts_with("cannot read past America/New_York: "));
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
