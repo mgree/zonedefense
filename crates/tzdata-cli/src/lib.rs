@@ -18,7 +18,7 @@ pub mod sarif;
 /// The exit status of a process that the default action of SIGPIPE stops: what a tool
 /// exits with, quietly, when the reader of its output stops early, as `head` does. Rust
 /// ignores SIGPIPE, so writing fails with [`io::ErrorKind::BrokenPipe`] instead.
-pub const BROKEN_PIPE_STATUS: u8 = 128 + 13;
+pub const BROKEN_PIPE_STATUS: u8 = 128 + rustix::process::Signal::PIPE.as_raw() as u8;
 
 /// Write a report to standard output.
 pub fn print(report: impl fmt::Display) -> io::Result<()> {
