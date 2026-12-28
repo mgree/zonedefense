@@ -14,7 +14,7 @@ use tzdata_cli::sarif::{
     self, Artifact, ArtifactLocation, Invocation, Level, Location, LogicalLocation, Notification, Results, Rules, Run,
 };
 use tzdata_cli::{ArgsError, CompareArgs};
-use tzdata_compare::{DifferenceSeverity, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
+use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
 use tzdata_formats::source::{EntryError, LoadError, Loaded, Origin, Release, TreeRoot, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp};
@@ -294,14 +294,18 @@ fn source_location(s: &Source<'_>) -> ArtifactLocation {
 }
 
 fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -> Log<'a> {
-    let rules = Rules::new(&[
-        (
-            LABELS_DISAGREE,
-            "A source's release labels name different releases, as after a partial upgrade.",
-            Level::Warning,
-        ),
-        (UNREADABLE_ZONE, "An entry of a source looks like a zone but can't be read.", Level::Warning),
-    ]);
+    let opts = Options::new(diff.now, cli.args.recent_years);
+    let rules = Rules::new(
+        &opts,
+        &[
+            (
+                LABELS_DISAGREE,
+                "A source's release labels name different releases, as after a partial upgrade.",
+                Level::Warning,
+            ),
+            (UNREADABLE_ZONE, "An entry of a source looks like a zone but can't be read.", Level::Warning),
+        ],
+    );
     let mut results = Results::new("tzdiff", &rules);
     let [_, copy] = sources;
     let copy_name = copy.path.display().to_string();

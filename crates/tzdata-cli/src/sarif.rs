@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use serde::Serialize;
-use tzdata_compare::{DifferenceSeverity, TzdbDiff, ZoneDiff, render};
+use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, ZoneDiff, render};
 
 const SCHEMA: &str = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 
@@ -201,15 +201,18 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The difference rules, then `others`: each an id, a description and a level.
-    pub fn new(others: &[(&str, &str, Level)]) -> Self {
-        let rule = |id: String, text: &str, level| Rule {
+    /// The difference rules, described for a comparison with `opts`, then `others`: each
+    /// an id, a description and a level.
+    pub fn new(opts: &Options, others: &[(&str, &str, Level)]) -> Self {
+        let rule = |id: String, text: String, level| Rule {
             id,
             short_description: Message::new(text),
             default_configuration: Configuration { level },
         };
-        let differences = DifferenceSeverity::ALL.iter().map(|&s| rule(difference_rule(s), s.description(), quiet(s)));
-        let others = others.iter().map(|&(id, text, level)| rule(id.to_string(), text, level));
+        let differences = DifferenceSeverity::ALL
+            .iter()
+            .map(|&s| rule(difference_rule(s), DifferenceHelp(s, *opts).to_string(), quiet(s)));
+        let others = others.iter().map(|&(id, text, level)| rule(id.to_string(), text.to_string(), level));
         Rules { rules: differences.chain(others).collect() }
     }
 
@@ -264,6 +267,28 @@ impl<'a, R> Results<'a, R> {
 
     pub fn into_vec(self) -> Vec<SarifResult<R>> {
         self.results
+    }
+}
+
+/// What a difference rule's severity means, and the options that set the times it names.
+struct DifferenceHelp(DifferenceSeverity, Options);
+
+impl fmt::Display for DifferenceHelp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let DifferenceHelp(severity, opts) = self;
+        let description = severity.description(opts);
+        write!(f, "{description}")?;
+        match severity {
+            DifferenceSeverity::Current | DifferenceSeverity::Future => f.write_str(" (--now sets the time.)"),
+            DifferenceSeverity::Recent | DifferenceSeverity::Past => {
+                f.write_str(" (--now and --recent-years set these times.)")
+            }
+            DifferenceSeverity::Limit2038
+            | DifferenceSeverity::Missing
+            | DifferenceSeverity::Alias
+            | DifferenceSeverity::Historical
+            | DifferenceSeverity::Metadata => Ok(()),
+        }
     }
 }
 
@@ -348,7 +373,8 @@ mod tests {
 
     #[test]
     fn rules_are_indexed_in_order() {
-        let rules = Rules::new(&[("one", "One.", Level::Warning), ("two", "Two.", Level::Note)]);
+        let opts = Options::new(tzdata_model::Timestamp::UNIX_EPOCH, 5);
+        let rules = Rules::new(&opts, &[("one", "One.", Level::Warning), ("two", "Two.", Level::Note)]);
         for (i, r) in rules.rules.iter().enumerate() {
             assert_eq!(rules.index(&r.id), i, "{}", r.id);
         }

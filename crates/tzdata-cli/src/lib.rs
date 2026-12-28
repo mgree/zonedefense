@@ -42,21 +42,27 @@ fn write_out(write: impl FnOnce(&mut io::BufWriter<io::StdoutLock<'static>>) -> 
 #[derive(Args)]
 pub struct CompareArgs {
     /// First year of the comparison window, from -9999 to 9999.
-    #[arg(long, default_value_t = 1970, allow_negative_numbers = true, value_parser = years())]
+    #[arg(long, default_value_t = Window::DEFAULT_FROM_YEAR, allow_negative_numbers = true, value_parser = years())]
     pub from_year: i64,
     /// Year at which the comparison window ends (exclusive), from -9999 to 9999.
-    #[arg(long, default_value_t = 2100, allow_negative_numbers = true, value_parser = years())]
+    #[arg(long, default_value_t = Window::DEFAULT_TO_YEAR, allow_negative_numbers = true, value_parser = years())]
     pub to_year: i64,
     /// Classify relative to this time instead of the clock: YYYY-MM-DD, an RFC 3339 UTC
     /// time, or Unix seconds.
     #[arg(long, allow_hyphen_values = true)]
     pub now: Option<String>,
     /// Past differences ending within this many years count as "recent".
-    #[arg(long, default_value_t = 5, allow_negative_numbers = true, value_parser = clap::value_parser!(u32).range(0..))]
+    #[arg(
+        long,
+        default_value_t = Options::DEFAULT_RECENT_YEARS,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(u32).range(0..)
+    )]
     pub recent_years: u32,
     /// Exit 1 if a reported difference has one of these severities: current, future,
-    /// limit-2038, missing, alias, recent, past, historical or metadata; or actionable
-    /// (current through alias), any, or never. Repeatable, or separate with commas.
+    /// limit-2038, missing, alias, recent, past, historical or metadata; or a group of them:
+    /// actionable (current through alias), any, or never (none). Items add up: repeat the
+    /// option, or separate items with commas.
     #[arg(long, value_name = "SEVERITY", value_delimiter = ',', default_value = "actionable", value_parser = parse_fail_on)]
     pub fail_on: Vec<FailOn>,
     /// Show every severity, including past, historical and metadata.

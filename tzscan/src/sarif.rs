@@ -27,7 +27,7 @@ use tzdata_cli::sarif::{
     self, Artifact, ArtifactLocation, Invocation, Level, Location, LogicalLocation, Message, Notification, Results,
     Rules, Run,
 };
-use tzdata_compare::{DifferenceSeverity, ZoneDiff, render};
+use tzdata_compare::{DifferenceSeverity, Options, ZoneDiff, render};
 use tzdata_formats::source::EntryError;
 use tzdata_model::Timestamp;
 use tzdata_model::civil::UtcDate;
@@ -88,25 +88,28 @@ const LABELS_DISAGREE: &str = "release-labels-disagree";
 const RELEASE_DIFFERS: &str = "release-differs-from-reference";
 const UNREADABLE_ZONE: &str = "unreadable-zone";
 
-fn rules() -> Rules {
-    Rules::new(&[
-        (
-            PARTIAL,
-            "A copy with under half the reference's zones lacks a zone in use; whatever loads zones from it can't find that one.",
-            Level::Warning,
-        ),
-        (
-            LABELS_DISAGREE,
-            "A copy's release labels name different releases, as after a partial upgrade.",
-            Level::Warning,
-        ),
-        (
-            RELEASE_DIFFERS,
-            "A copy whose contents tzscan doesn't compare yet is labeled with a release other than the reference's.",
-            Level::Warning,
-        ),
-        (UNREADABLE_ZONE, "An entry of a copy looks like a zone but can't be read.", Level::Warning),
-    ])
+fn rules(opts: &Options) -> Rules {
+    Rules::new(
+        opts,
+        &[
+            (
+                PARTIAL,
+                "A copy with under half the reference's zones lacks a zone in use; whatever loads zones from it can't find that one.",
+                Level::Warning,
+            ),
+            (
+                LABELS_DISAGREE,
+                "A copy's release labels name different releases, as after a partial upgrade.",
+                Level::Warning,
+            ),
+            (
+                RELEASE_DIFFERS,
+                "A copy whose contents tzscan doesn't compare yet is labeled with a release other than the reference's.",
+                Level::Warning,
+            ),
+            (UNREADABLE_ZONE, "An entry of a copy looks like a zone but can't be read.", Level::Warning),
+        ],
+    )
 }
 
 /// A path within the scanned root as a URI relative to it: percent-encoded, without the
@@ -149,7 +152,7 @@ fn at_path(path: &str) -> Location {
 const SIDES: render::Sides<'static> = render::Sides { reference: "reference", copy: "this copy" };
 
 pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
-    let rules = rules();
+    let rules = rules(&Options::new(report.now, cli.args.recent_years));
     let mut results = Results::new("tzscan", &rules);
 
     let index_of = |copy: &str| report.copies.iter().position(|c| c.location == copy).expect("a finding's copy");

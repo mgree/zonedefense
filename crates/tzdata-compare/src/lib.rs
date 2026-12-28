@@ -67,24 +67,50 @@ impl DifferenceSeverity {
         }
     }
 
-    /// What a difference of this severity means, in a sentence.
-    pub fn description(self) -> &'static str {
-        match self {
-            DifferenceSeverity::Current => "The copies give different UTC offsets right now.",
+    /// What a difference of this severity means, in a sentence, in a comparison with
+    /// `opts`: the times it names are those `opts` classifies against.
+    pub fn description(self, opts: &Options) -> Description {
+        Description { severity: self, opts: *opts }
+    }
+}
+
+/// See [`DifferenceSeverity::description`].
+pub struct Description {
+    severity: DifferenceSeverity,
+    opts: Options,
+}
+
+impl fmt::Display for Description {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Description { severity, opts: Options { now, recent_since } } = *self;
+        let (recent_since, historical_before) = (recent_since.date(), HISTORICAL_BEFORE.date());
+        match severity {
+            DifferenceSeverity::Current => write!(f, "The copies give different UTC offsets at {now}."),
             DifferenceSeverity::Future => {
-                "The copies will give different UTC offsets in the future: a rule change one of them lacks."
+                write!(f, "The copies will give different UTC offsets after {now}: a rule change one of them lacks.")
             }
-            DifferenceSeverity::Limit2038 => {
-                "Future differences that start in 2038 because one copy is 32-bit data with no rule for later times."
-            }
-            DifferenceSeverity::Missing => "The zone exists in only one copy.",
-            DifferenceSeverity::Alias => {
+            DifferenceSeverity::Limit2038 => write!(
+                f,
+                "The copies will give different UTC offsets from {LIMITED_DATA_END_YEAR} on, because one copy is 32-bit data with no rule for later times."
+            ),
+            DifferenceSeverity::Missing => write!(f, "The zone exists in only one copy."),
+            DifferenceSeverity::Alias => write!(
+                f,
                 "The zone exists in only one copy under this name, and the other has it under a name the tz database links to it."
+            ),
+            DifferenceSeverity::Recent => write!(
+                f,
+                "The copies disagreed over a time that ended between {recent_since} and {now}: one lacks a recent correction."
+            ),
+            DifferenceSeverity::Past => {
+                write!(f, "The copies disagreed over a time that ended between {historical_before} and {recent_since}.")
             }
-            DifferenceSeverity::Recent => "The copies disagreed in the recent past: one lacks a correction.",
-            DifferenceSeverity::Past => "The copies disagree about older times since 1970.",
-            DifferenceSeverity::Historical => "The copies disagree only about times before 1970.",
-            DifferenceSeverity::Metadata => "Same UTC offsets throughout; only abbreviations or DST flags differ.",
+            DifferenceSeverity::Historical => {
+                write!(f, "The copies disagree only about times before {historical_before}.")
+            }
+            DifferenceSeverity::Metadata => {
+                write!(f, "The copies give the same UTC offsets throughout; only abbreviations or DST flags differ.")
+            }
         }
     }
 }
@@ -124,7 +150,18 @@ pub struct Options {
     pub recent_since: Timestamp,
 }
 
+/// Differences that ended before this are [`DifferenceSeverity::Historical`]: the tz
+/// database's data before 1970 is less certain, and other copies vary there.
+pub const HISTORICAL_BEFORE: Timestamp = Timestamp::UNIX_EPOCH;
+
+/// The year from which a 32-bit-only copy can lack transitions; see
+/// [`DifferenceSeverity::Limit2038`].
+pub const LIMITED_DATA_END_YEAR: i64 = 2038;
+
 impl Options {
+    /// The years before now whose differences count as recent, unless told otherwise.
+    pub const DEFAULT_RECENT_YEARS: u32 = 5;
+
     /// Differences in the `recent_years` before `now` count as recent.
     pub fn new(now: Timestamp, recent_years: u32) -> Options {
         Options { now, recent_since: years_before(now, recent_years) }
@@ -303,7 +340,7 @@ pub fn divergences(reference: &Zone, copy: &Zone, opts: &Options) -> Vec<Diverge
                 }
             } else if end > opts.recent_since {
                 DifferenceSeverity::Recent
-            } else if end > Timestamp::UNIX_EPOCH {
+            } else if end > HISTORICAL_BEFORE {
                 DifferenceSeverity::Past
             } else {
                 DifferenceSeverity::Historical
@@ -318,7 +355,7 @@ pub fn divergences(reference: &Zone, copy: &Zone, opts: &Options) -> Vec<Diverge
 /// own comment), so a rule's transitions from January 1, 2038 are missing. Current zic's
 /// 32-bit block runs to [`Y2038`](tzdata_model::Y2038). A difference that starts earlier is a real one.
 fn limited_data_end() -> Timestamp {
-    year_start(2038)
+    year_start(LIMITED_DATA_END_YEAR)
 }
 
 pub fn compare_zones(name: &str, reference: &Zone, copy: &Zone, opts: &Options) -> Option<ZoneDiff> {
