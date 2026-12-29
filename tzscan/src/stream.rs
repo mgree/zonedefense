@@ -13,7 +13,6 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use rustix::process::Signal;
@@ -29,7 +28,7 @@ use crate::tree::{self, Tree, TreePath, Unreadable};
 pub enum StreamError {
     #[error("cannot open {path}: {source}")]
     Open {
-        path: PathBuf,
+        path: RawPath,
         #[source]
         source: io::Error,
     },
@@ -143,11 +142,11 @@ pub fn from_tool(tool: Tool, reference: &str) -> Result<Tree, StreamError> {
 }
 
 /// Read a tar file, or standard input for `-`.
-pub fn from_path(path: &Path) -> Result<Tree, StreamError> {
-    if path == Path::new("-") {
+pub fn from_path(path: &RawPath) -> Result<Tree, StreamError> {
+    if *path == "-" {
         return read_stream(io::stdin().lock());
     }
-    let file = File::open(path).map_err(|source| StreamError::Open { path: path.to_path_buf(), source })?;
+    let file = File::open(path).map_err(|source| StreamError::Open { path: path.clone(), source })?;
     read_stream(file)
 }
 

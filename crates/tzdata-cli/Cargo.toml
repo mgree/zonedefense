@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 tzdata-model.workspace = true
 tzdata-compare.workspace = true
+tzdata-formats.workspace = true
 clap.workspace = true
 itertools.workspace = true
 thiserror.workspace = true

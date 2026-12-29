@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
@@ -15,7 +14,7 @@ use tzdata_cli::sarif::{
 };
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Options, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
-use tzdata_formats::path::Escaped;
+use tzdata_formats::path::RawPath;
 use tzdata_formats::source::{EntryError, LoadError, Loaded, Origin, Release, TreeRoot, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp};
@@ -33,9 +32,11 @@ use tzdata_model::{ContentHash, Timestamp};
 #[command(version)]
 struct Cli {
     /// The copy to judge the other by.
-    reference: PathBuf,
+    #[arg(value_parser = tzdata_cli::raw_path())]
+    reference: RawPath,
     /// The copy to judge.
-    copy: PathBuf,
+    #[arg(value_parser = tzdata_cli::raw_path())]
+    copy: RawPath,
     /// Compare only this zone; repeatable to specify multiple zones of interest.
     #[arg(long = "zone", value_name = "NAME")]
     zones: Vec<String>,
@@ -85,7 +86,7 @@ const SIDES: render::Sides<'static> = render::Sides { reference: "reference", co
 /// What was loaded on one side.
 struct Source<'a> {
     side: Side,
-    path: &'a Path,
+    path: &'a RawPath,
     loaded: Loaded,
 }
 
@@ -98,7 +99,7 @@ impl Source<'_> {
 fn run(cli: Cli) -> Result<ExitCode, Error> {
     let window = cli.args.window()?;
     let opts = cli.args.options()?;
-    let load = |side, path: &Path| load_path(path, window).map_err(|source| Error::Load { side, source });
+    let load = |side, path: &RawPath| load_path(path.as_path(), window).map_err(|source| Error::Load { side, source });
     let reference =
         Source { side: Side::Reference, path: &cli.reference, loaded: load(Side::Reference, &cli.reference)? };
     let copy = Source { side: Side::Copy, path: &cli.copy, loaded: load(Side::Copy, &cli.copy)? };
@@ -285,13 +286,14 @@ fn releases(loaded: &Loaded) -> Vec<ReleaseLabel<'_>> {
 
 /// Where a source is: its path, made absolute, as a `file:` URI.
 fn source_location(s: &Source<'_>) -> ArtifactLocation {
-    let path = std::path::absolute(s.path).unwrap_or_else(|_| s.path.to_path_buf());
+    // As given, should there be no working directory to make it absolute by.
+    let path = std::path::absolute(s.path).map_or_else(|_| s.path.clone(), RawPath::from);
     let index = match s.side {
         Side::Reference => 0,
         Side::Copy => 1,
     };
     ArtifactLocation {
-        uri: Some(sarif::file_uri(&path, path.is_dir())),
+        uri: Some(sarif::file_uri(&path, path.as_path().is_dir())),
         index: Some(index),
         ..ArtifactLocation::default()
     }
@@ -312,7 +314,7 @@ fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -
     );
     let mut results = Results::new("tzdiff", &rules);
     let [_, copy] = sources;
-    let copy_name = Escaped::path(copy.path).to_string();
+    let copy_name = copy.path.to_string();
 
     // Differences, at the copy; differences in the defaults never fail the run.
     let zones = diff.diffs.iter().map(|d| (d, LogicalLocation::zone(&d.name), cli.args.fails(d.severity)));

@@ -12,8 +12,6 @@ mod walk;
 
 use std::collections::HashSet;
 use std::fmt::{self, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -23,7 +21,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
-use tzdata_formats::path::{Escaped, RawPath};
+use tzdata_formats::path::RawPath;
 use tzdata_formats::source::{EntryError, LoadError, Loaded, Release, ReleaseSource, load_path, releases_disagree};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
@@ -52,12 +50,13 @@ use crate::walk::SkippedMount;
 #[command(version, group(ArgGroup::new("source").args(["root", "tar", "registry", "docker", "podman"])))]
 struct Cli {
     /// Directory to scan as a filesystem root (default /).
-    root: Option<PathBuf>,
+    #[arg(value_parser = tzdata_cli::raw_path())]
+    root: Option<RawPath>,
     /// Tar to scan, or - for standard input: a root filesystem (such as `crane export`
     /// output) or an image archive of layers (`docker save`, `podman save`), gzipped or
     /// not.
-    #[arg(long, value_name = "FILE")]
-    tar: Option<PathBuf>,
+    #[arg(long, value_name = "FILE", value_parser = tzdata_cli::raw_path())]
+    tar: Option<RawPath>,
     /// Image in a registry to scan, streamed with `crane export`.
     #[arg(long, value_name = "REF")]
     registry: Option<String>,
@@ -68,8 +67,8 @@ struct Cli {
     #[arg(long, value_name = "REF")]
     podman: Option<String>,
     /// Copy of time zone data to compare every copy against, on the host running tzscan.
-    #[arg(long, value_name = "PATH")]
-    reference: Option<PathBuf>,
+    #[arg(long, value_name = "PATH", value_parser = tzdata_cli::raw_path())]
+    reference: Option<RawPath>,
     /// Treat this zone as in use; repeatable.
     #[arg(long = "zone", value_name = "NAME")]
     zones: Vec<String>,
@@ -77,8 +76,8 @@ struct Cli {
     #[arg(long)]
     all_zones: bool,
     /// Skip this path (as seen inside the root); repeatable.
-    #[arg(long, value_name = "PATH")]
-    exclude: Vec<PathBuf>,
+    #[arg(long, value_name = "PATH", value_parser = tzdata_cli::raw_path())]
+    exclude: Vec<RawPath>,
     /// Walk mounts of this filesystem type, which a directory scan skips by default
     /// (tmpfs, network filesystems, and the kernel's proc, sysfs and the like);
     /// repeatable.
@@ -131,23 +130,17 @@ impl Timings {
 
 /// What was scanned.
 enum Scanned {
-    Dir(PathBuf),
-    Tar(PathBuf),
+    Dir(RawPath),
+    Tar(RawPath),
     Image(Tool, String),
 }
 
 impl fmt::Display for Scanned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Scanned::Dir(dir) => {
-                let dir = Escaped::path(dir);
-                write!(f, "{dir}")
-            }
-            Scanned::Tar(tar) if tar == Path::new("-") => f.write_str("tar from standard input"),
-            Scanned::Tar(tar) => {
-                let tar = Escaped::path(tar);
-                write!(f, "tar {tar}")
-            }
+            Scanned::Dir(dir) => write!(f, "{dir}"),
+            Scanned::Tar(tar) if *tar == "-" => f.write_str("tar from standard input"),
+            Scanned::Tar(tar) => write!(f, "tar {tar}"),
             Scanned::Image(tool, image) => write!(f, "image {image} ({tool})"),
         }
     }
@@ -264,7 +257,7 @@ enum Error {
     Args(#[from] ArgsError),
     #[error("cannot open the scan root {path}: {source}")]
     Root {
-        path: PathBuf,
+        path: RawPath,
         #[source]
         source: std::io::Error,
     },
@@ -296,7 +289,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let now = opts.now;
 
     // Excluded paths as the tree sees them: absolute within the root.
-    let excludes: Vec<TreePath> = cli.exclude.iter().map(|x| TreePath::new(x.as_os_str().as_bytes())).collect();
+    let excludes: Vec<TreePath> = cli.exclude.iter().map(|x| TreePath::new(x)).collect();
     let mut notes = Vec::new();
     if let Err(e) = walk::raise_open_file_limit() {
         notes.push(e.to_string());
@@ -316,15 +309,15 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         let (tree, scanned) = image(Tool::PodmanSave, reference);
         (tree?, scanned, false)
     } else {
-        let root = cli.root.clone().unwrap_or_else(|| PathBuf::from("/"));
-        let root = root.canonicalize().map_err(|source| Error::Root { path: root.clone(), source })?;
-        match walk::skipped_mounts(&root, &cli.include_fs) {
+        let root = cli.root.clone().unwrap_or_else(|| RawPath::from("/"));
+        let root = RawPath::from(root.as_path().canonicalize().map_err(|source| Error::Root { path: root, source })?);
+        match walk::skipped_mounts(root.as_path(), &cli.include_fs) {
             Ok(mounts) => skipped_mounts = mounts,
             Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
         }
         let mut skip: HashSet<TreePath> = excludes.iter().cloned().collect();
         skip.extend(skipped_mounts.iter().map(|m| m.tree_path.clone()));
-        let tree = walk::walk(&root, &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
+        let tree = walk::walk(root.as_path(), &skip, cli.jobs.unwrap_or_else(walk::default_jobs));
         let live = root == *"/";
         (tree, Scanned::Dir(root), live)
     };
@@ -335,11 +328,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     timings.done("scan");
 
     let external_reference = match &cli.reference {
-        Some(p) => Some(load_path(p, window).map_err(Error::Reference)?),
+        Some(p) => Some(load_path(p.as_path(), window).map_err(Error::Reference)?),
         None => None,
     };
     if let (Some(p), Some(Loaded { broken: Some(e), .. })) = (&cli.reference, &external_reference) {
-        let p = Escaped::path(p);
         notes.push(format!(
             "the reference {p} is a tar archive that breaks off ({e}); only its zones before that were compared"
         ));
@@ -356,7 +348,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     }
     .map(|r| r.label.as_str());
     let reference_name = match (&cli.reference, reference_idx) {
-        (Some(p), _) => Some(Escaped::path(p).to_string()),
+        (Some(p), _) => Some(p.to_string()),
         (None, Some(i)) => Some(scan.copies[i].location.to_string()),
         _ => None,
     };

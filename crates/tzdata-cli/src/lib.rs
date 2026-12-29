@@ -7,13 +7,20 @@ use std::io::{self, Write as _};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Args;
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use itertools::Itertools as _;
 use thiserror::Error;
 use tzdata_compare::{DifferenceSeverity, Options, UnknownSeverity};
+use tzdata_formats::path::RawPath;
 use tzdata_model::civil::parse_time;
 use tzdata_model::{Timestamp, Window};
 
 pub mod sarif;
+
+/// A path argument as its bytes, which need not be UTF-8: `#[arg(value_parser = raw_path())]`.
+pub fn raw_path() -> impl TypedValueParser<Value = RawPath> {
+    OsStringValueParser::new().map(RawPath::from)
+}
 
 /// The exit status of a process that the default action of SIGPIPE stops: what a tool
 /// exits with, quietly, when the reader of its output stops early, as `head` does. Rust

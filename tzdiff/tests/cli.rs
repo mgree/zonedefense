@@ -310,3 +310,18 @@ fn stops_quietly_when_the_reader_does() {
         assert!(out.stderr.is_empty(), "{format}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+/// Paths from the command line are shown as their bytes, in errors as everywhere.
+#[test]
+fn shows_argument_paths_by_their_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join(OsStr::from_bytes(b"bad\xff"));
+    let utc = testdata("debian-2026f/Etc/UTC");
+    let out = Command::new(env!("CARGO_BIN_EXE_tzdiff")).arg(&utc).arg(&missing).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let shown = format!(r"{}/bad\xff", dir.path().to_str().unwrap());
+    assert!(stderr.contains(&shown), "{stderr}");
+}

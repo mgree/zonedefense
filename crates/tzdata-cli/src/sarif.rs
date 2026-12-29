@@ -8,8 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 use serde::Serialize;
 use tzdata_compare::{DifferenceSeverity, Options, TzdbDiff, ZoneDiff, render};
@@ -347,8 +345,8 @@ pub fn encode(path: &[u8]) -> String {
 }
 
 /// A `file:` URI for an absolute path; a directory's ends in `/`, as a base must.
-pub fn file_uri(path: &Path, is_dir: bool) -> String {
-    let path = encode(path.as_os_str().as_bytes());
+pub fn file_uri(path: &[u8], is_dir: bool) -> String {
+    let path = encode(path);
     if is_dir && !path.ends_with('/') { format!("file://{path}/") } else { format!("file://{path}") }
 }
 
@@ -366,9 +364,9 @@ mod tests {
         assert_eq!(encode(b"usr/share/zoneinfo/America/Port-au-Prince"), "usr/share/zoneinfo/America/Port-au-Prince");
         assert_eq!(encode("srv/my app/caf\u{e9}/a:b#c?d%e".as_bytes()), "srv/my%20app/caf%C3%A9/a%3Ab%23c%3Fd%25e");
         assert_eq!(encode(b"zone\xffinfo"), "zone%FFinfo");
-        assert_eq!(file_uri(Path::new("/"), true), "file:///");
-        assert_eq!(file_uri(Path::new("/mnt/root fs"), true), "file:///mnt/root%20fs/");
-        assert_eq!(file_uri(Path::new("/x/zoneinfo.zip"), false), "file:///x/zoneinfo.zip");
+        assert_eq!(file_uri(b"/", true), "file:///");
+        assert_eq!(file_uri(b"/mnt/root fs", true), "file:///mnt/root%20fs/");
+        assert_eq!(file_uri(b"/x/zoneinfo.zip", false), "file:///x/zoneinfo.zip");
     }
 
     #[test]

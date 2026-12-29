@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use itertools::Itertools as _;
@@ -14,7 +14,7 @@ use thiserror::Error;
 use tzdata_model::{TzdbInstance, Window};
 
 use crate::compression::{self, DecompressError};
-use crate::path::{Escaped, RawPath, zone_name};
+use crate::path::{RawPath, zone_name};
 use crate::tzif::{Sniffed, TzifError};
 use crate::{jdk, tzif};
 
@@ -55,21 +55,21 @@ const NOT_ZONES: &[(&str, &str)] =
 #[derive(Debug, Error)]
 pub enum LoadError {
     #[error("{0}: {1}")]
-    Io(PathBuf, #[source] io::Error),
+    Io(RawPath, #[source] io::Error),
     #[error("{0}: zip archive: {1}")]
-    Zip(PathBuf, #[source] zip::result::ZipError),
+    Zip(RawPath, #[source] zip::result::ZipError),
     #[error("{0}: tar archive: {1}")]
-    Tar(PathBuf, #[source] TarError),
+    Tar(RawPath, #[source] TarError),
     #[error("{0}: {1}-compressed, which can't be read yet; decompress it first")]
-    Compressed(PathBuf, compression::Unsupported),
+    Compressed(RawPath, compression::Unsupported),
     #[error("{0}: not a directory, TZif file, zip or tar archive")]
-    UnknownFormat(PathBuf),
+    UnknownFormat(RawPath),
     #[error("{0}: no TZif data found")]
-    Empty(PathBuf),
+    Empty(RawPath),
     #[error("{0}: JDK tzdb.dat: {1}")]
-    BadJdk(PathBuf, #[source] jdk::TzdbDatError),
+    BadJdk(RawPath, #[source] jdk::TzdbDatError),
     #[error("{path}: JDK tzdb.dat (tzdb {releases}) is not supported yet")]
-    UnsupportedJdk { path: PathBuf, releases: JdkReleases },
+    UnsupportedJdk { path: RawPath, releases: JdkReleases },
 }
 
 /// The releases a JDK `tzdb.dat` names.
@@ -265,7 +265,7 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(e) if e.depth() == 0 => return Err(LoadError::Io(dir.to_path_buf(), e.into())),
+            Err(e) if e.depth() == 0 => return Err(LoadError::Io(dir.into(), e.into())),
             Err(e) => {
                 let name = e.path().map(name_of).unwrap_or_default();
                 entries.push((name, Err(io::Error::from(e).into())));
@@ -282,11 +282,11 @@ pub fn load_dir(dir: &Path, window: Window) -> Result<Loaded, LoadError> {
         }
     }
     if entries.is_empty() {
-        return Err(LoadError::Empty(dir.to_path_buf()));
+        return Err(LoadError::Empty(dir.into()));
     }
     let (tzdb, problems) = tzdb_from_entries(entries, window);
     let releases = detect_dir_releases(dir);
-    Ok(Loaded { tzdb, origin: Origin::Dir(dir.to_path_buf()), releases, problems, broken: None })
+    Ok(Loaded { tzdb, origin: Origin::Dir(dir.into()), releases, problems, broken: None })
 }
 
 /// TZif entries of a zip archive, as path components. Entries that can't be read are
@@ -610,12 +610,12 @@ pub struct Loaded {
 /// What an instance was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
-    Dir(PathBuf),
-    TzifFile(PathBuf),
+    Dir(RawPath),
+    TzifFile(RawPath),
     /// An archive's largest tree, and the roots of its other trees, which weren't loaded.
     Archive {
         kind: ArchiveKind,
-        path: PathBuf,
+        path: RawPath,
         root: TreeRoot,
         other_trees: Vec<TreeRoot>,
     },
@@ -670,15 +670,12 @@ impl fmt::Display for Origin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Origin::Dir(dir) => {
-                let dir = Escaped::path(dir);
                 write!(f, "zoneinfo directory {dir}")
             }
             Origin::TzifFile(path) => {
-                let path = Escaped::path(path);
                 write!(f, "TZif file {path}")
             }
             Origin::Archive { kind, path, root, other_trees } => {
-                let path = Escaped::path(path);
                 write!(f, "{kind} archive {path}")?;
                 if !root.is_top_level() {
                     write!(f, ", tree {root}")?;
@@ -697,12 +694,12 @@ impl fmt::Display for Origin {
 /// (whose zone is named after the file). An archive holding several zoneinfo trees
 /// yields its largest.
 pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
-    let io_err = |e| LoadError::Io(path.to_path_buf(), e);
+    let io_err = |e| LoadError::Io(path.into(), e);
     let meta = fs::metadata(path).map_err(io_err)?;
     if meta.is_dir() {
         for jdk_file in ["lib/tzdb.dat", "jre/lib/tzdb.dat", "tzdb.dat"] {
-            let p = path.join(jdk_file);
-            if p.is_file() && !path.join("America").exists() {
+            let p = RawPath::from(path.join(jdk_file));
+            if p.as_path().is_file() && !path.join("America").exists() {
                 let file = File::open(&p).map_err(|e| LoadError::Io(p.clone(), e))?;
                 let header = jdk::read_header_from(BufReader::new(file)).map_err(|e| match e {
                     jdk::ReadError::Format(e) => LoadError::BadJdk(p.clone(), e),
@@ -727,7 +724,7 @@ pub fn load_path(path: &Path, window: Window) -> Result<Loaded, LoadError> {
 
 /// [`load_path`] for a file, read as far as its format needs.
 fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<Loaded, LoadError> {
-    let io_err = |e| LoadError::Io(path.to_path_buf(), e);
+    let io_err = |e| LoadError::Io(path.into(), e);
     if let Sniffed::Tzif(bytes) = tzif::read(&mut file).map_err(io_err)? {
         // A lone file is a zone, whatever its name.
         let name = path.file_name().map(|n| zone_name(n.as_bytes())).unwrap_or_default();
@@ -737,13 +734,13 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
             Ok(raw) => tzdb.insert(name, &raw),
             Err(error) => problems.push(Problem { name, error: error.into() }),
         }
-        let origin = Origin::TzifFile(path.to_path_buf());
+        let origin = Origin::TzifFile(path.into());
         return Ok(Loaded { tzdb, origin, releases: vec![], problems, broken: None });
     }
     file.rewind().map_err(io_err)?;
     match jdk::read_header_from(BufReader::new(&mut file)) {
         Ok(header) => {
-            return Err(LoadError::UnsupportedJdk { path: path.to_path_buf(), releases: JdkReleases(header.releases) });
+            return Err(LoadError::UnsupportedJdk { path: path.into(), releases: JdkReleases(header.releases) });
         }
         Err(jdk::ReadError::Format(_)) => {}
         Err(jdk::ReadError::Io(e)) => return Err(io_err(e)),
@@ -753,33 +750,42 @@ fn load_file(path: &Path, mut file: impl Read + Seek, window: Window) -> Result<
     (&mut file).take(TAR_MAGIC_END as u64).read_to_end(&mut head).map_err(io_err)?;
     file.rewind().map_err(io_err)?;
     let (kind, entries, broken) = if is_zip(&head) {
-        let entries = zip_entries(BufReader::new(file)).map_err(|e| LoadError::Zip(path.to_path_buf(), e))?;
+        let entries = zip_entries(BufReader::new(file)).map_err(|e| LoadError::Zip(path.into(), e))?;
         (ArchiveKind::Zip, entries, None)
     } else if let Some(c) = compression::Unsupported::of(&head) {
-        return Err(LoadError::Compressed(path.to_path_buf(), c));
+        return Err(LoadError::Compressed(path.into(), c));
     } else if is_tar(&head) {
         // A break with nothing before it is no instance; else it's a warning.
         match tar_entries(file) {
             TarEntries { entries, error: Some(e) } if entries.is_empty() => {
-                return Err(LoadError::Tar(path.to_path_buf(), e));
+                return Err(LoadError::Tar(path.into(), e));
             }
             TarEntries { entries, error } => (ArchiveKind::Tar, entries, error),
         }
     } else {
-        return Err(LoadError::UnknownFormat(path.to_path_buf()));
+        return Err(LoadError::UnknownFormat(path.into()));
     };
-    let mut groups = group_entries(entries);
-    let largest =
-        (0..groups.len()).max_by_key(|&i| groups[i].entries.len()).ok_or(LoadError::Empty(path.to_path_buf()))?;
-    let group = groups.remove(largest);
-    let other_trees = groups.into_iter().map(|g| TreeRoot(g.root)).collect();
+    // The largest tree, the last of those as large; the others in order by root.
+    let mut groups = group_entries(entries).into_iter();
+    let first = groups.next().ok_or(LoadError::Empty(path.into()))?;
+    let (group, mut others) = groups.fold((first, Vec::new()), |(largest, mut others), g| {
+        if g.entries.len() >= largest.entries.len() {
+            others.push(largest.root);
+            (g, others)
+        } else {
+            others.push(g.root);
+            (largest, others)
+        }
+    });
+    others.sort();
+    let other_trees = others.into_iter().map(TreeRoot).collect();
     let root = TreeRoot(group.root);
     let (tzdb, problems) = tzdb_from_entries(group.entries, window);
     let releases = match kind {
         ArchiveKind::Zip => detect_zip_releases(path),
         ArchiveKind::Tar => vec![],
     };
-    let origin = Origin::Archive { kind, path: path.to_path_buf(), root, other_trees };
+    let origin = Origin::Archive { kind, path: path.into(), root, other_trees };
     Ok(Loaded { tzdb, origin, releases, problems, broken })
 }
 

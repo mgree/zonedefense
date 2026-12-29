@@ -1,11 +1,14 @@
 //! Paths as filesystems and archives hold them: bytes, which need not be UTF-8. Two
 //! paths are the same only if their bytes are, so no two files are ever taken for one.
+//! Paths are held as [`RawPath`]s, from the command line on; [`Path`] is only the view
+//! the filesystem's calls take.
 
 use std::borrow::Borrow;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::ops::Deref;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -20,6 +23,35 @@ impl RawPath {
 
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
+    }
+
+    /// The path as the filesystem's calls take it.
+    pub fn as_path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.0))
+    }
+}
+
+impl AsRef<Path> for RawPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl From<OsString> for RawPath {
+    fn from(s: OsString) -> Self {
+        RawPath(s.into_vec())
+    }
+}
+
+impl From<PathBuf> for RawPath {
+    fn from(path: PathBuf) -> Self {
+        path.into_os_string().into()
+    }
+}
+
+impl From<&Path> for RawPath {
+    fn from(path: &Path) -> Self {
+        RawPath(path.as_os_str().as_bytes().to_vec())
     }
 }
 
@@ -99,13 +131,6 @@ impl Serialize for RawPath {
 /// the escaped text.
 #[derive(Clone, Copy)]
 pub struct Escaped<'a>(pub &'a [u8]);
-
-impl<'a> Escaped<'a> {
-    /// A path on this machine, such as one from the command line.
-    pub fn path(path: &'a Path) -> Self {
-        Escaped(path.as_os_str().as_bytes())
-    }
-}
 
 impl fmt::Display for Escaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

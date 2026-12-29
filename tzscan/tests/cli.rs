@@ -231,6 +231,26 @@ fn keeps_names_apart_by_their_bytes() {
     assert_eq!(only_in_copy, [r"Etc/bad\\xff", r"Etc/bad\xfe", r"Etc/bad\xff"]);
 }
 
+/// Paths from the command line are shown as their bytes, in errors as everywhere.
+#[test]
+fn shows_argument_paths_by_their_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join(OsStr::from_bytes(b"bad\xff"));
+    let shown = format!(r"{}/bad\xff", dir.path().to_str().unwrap());
+    for flag in ["--reference", "--tar"] {
+        let out =
+            Command::new(env!("CARGO_BIN_EXE_tzscan")).arg(flag).arg(&missing).arg("--format=sarif").output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(&shown), "{flag}: {stderr}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).arg(&missing).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.starts_with(&format!("tzscan: cannot open the scan root {shown}: ")), "{stderr}");
+}
+
 #[test]
 fn scans_rootfs_tar() {
     let dir = tempfile::tempdir().unwrap();
