@@ -26,7 +26,7 @@ use itertools::Itertools as _;
 use serde::Serialize;
 use tzdata_cli::sarif::{
     self, Artifact, ArtifactLocation, Invocation, Level, Location, LogicalLocation, Message, Notification, Results,
-    Rules, Run,
+    RuleId, Rules, Run,
 };
 use tzdata_compare::{DifferenceSeverity, Options, ZoneDiff, render};
 use tzdata_formats::source::EntryError;
@@ -91,10 +91,12 @@ const LABELS_DISAGREE: &str = "release-labels-disagree";
 const RELEASE_DIFFERS: &str = "release-differs-from-reference";
 const UNREADABLE_ZONE: &str = "unreadable-zone";
 
-fn rules(opts: &Options) -> Rules {
+/// The rules, and the ids of the partial-copy, labels-disagree, release-differs and
+/// unreadable-zone rules.
+fn rules(opts: &Options) -> (Rules, [RuleId; 4]) {
     Rules::new(
         opts,
-        &[
+        [
             (
                 PARTIAL,
                 "A copy with under half the reference's zones lacks a zone in use; whatever loads zones from it can't find that one.",
@@ -154,8 +156,9 @@ fn at_path(path: &[u8]) -> Location {
 const SIDES: render::Sides<'static> = render::Sides { reference: "reference", copy: "this copy" };
 
 pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
-    let rules = rules(&Options::new(report.now, cli.args.recent_years));
-    let mut results = Results::new("tzscan", &rules);
+    let (rules, [partial, labels_disagree, release_differs, unreadable_zone]) =
+        rules(&Options::new(report.now, cli.args.recent_years));
+    let mut results = Results::new("tzscan");
 
     for f in &report.findings {
         let Finding { copy, artifact, index: i, .. } = f;
@@ -164,8 +167,14 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
             let level = sarif::difference_level(d.severity, cli.args.fails(d.severity));
             let message = sarif::difference_message(copy, d, &f.diff, SIDES, cli.args.max_intervals);
             let properties = ResultProperties::Difference { difference: d };
-            let rule = sarif::difference_rule(d.severity);
-            results.push(&rule, level, message, at_copy(artifact, i, Some(&d.name)), &d.name, properties);
+            results.push(
+                &Rules::difference(d.severity),
+                level,
+                message,
+                at_copy(artifact, i, Some(&d.name)),
+                &d.name,
+                properties,
+            );
         }
         if let Some(coverage) = &f.partial {
             for zone in &coverage.lacks_in_use {
@@ -175,7 +184,7 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
                     "{copy} is a partial copy ({zones} of the reference's {reference_zones} zones) and lacks {zone}, a zone in use"
                 );
                 let properties = ResultProperties::Partial { coverage };
-                results.push(PARTIAL, level, message, at_copy(artifact, i, Some(zone)), zone, properties);
+                results.push(&partial, level, message, at_copy(artifact, i, Some(zone)), zone, properties);
             }
         }
     }
@@ -188,7 +197,7 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
                 .format_with(", ", |ReleaseReport { label, source }, f| f(&format_args!("{label} ({source})")));
             let message = format!("{copy}: release labels disagree: {labels}");
             let properties = ResultProperties::Releases { releases: &c.releases };
-            results.push(LABELS_DISAGREE, Level::Warning, message, at_copy(artifact, i, None), "", properties);
+            results.push(&labels_disagree, Level::Warning, message, at_copy(artifact, i, None), "", properties);
         }
         if c.label_differs {
             let version = c.version.unwrap_or("?");
@@ -197,13 +206,13 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
                 "{copy} is labeled tzdata {version}, the reference {reference}; its contents aren't compared yet"
             );
             let properties = ResultProperties::Releases { releases: &c.releases };
-            results.push(RELEASE_DIFFERS, Level::Warning, message, at_copy(artifact, i, None), "", properties);
+            results.push(&release_differs, Level::Warning, message, at_copy(artifact, i, None), "", properties);
         }
         for &ProblemReport { name, error } in &c.problems {
             let message = format!("{copy}: {name}: {error}");
             let properties = ResultProperties::Problem { name, error };
             let location = at_copy(artifact, i, Some(name));
-            results.push(UNREADABLE_ZONE, Level::Warning, message, location, name, properties);
+            results.push(&unreadable_zone, Level::Warning, message, location, name, properties);
         }
     }
     let results = results.into_vec();

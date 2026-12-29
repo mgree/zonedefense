@@ -301,9 +301,9 @@ fn source_location(s: &Source<'_>) -> ArtifactLocation {
 
 fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -> Log<'a> {
     let opts = Options::new(diff.now, cli.args.recent_years);
-    let rules = Rules::new(
+    let (rules, [labels_disagree, unreadable_zone]) = Rules::new(
         &opts,
-        &[
+        [
             (
                 LABELS_DISAGREE,
                 "A source's release labels name different releases, as after a partial upgrade.",
@@ -312,7 +312,7 @@ fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -
             (UNREADABLE_ZONE, "An entry of a source looks like a zone but can't be read.", Level::Warning),
         ],
     );
-    let mut results = Results::new("tzdiff", &rules);
+    let mut results = Results::new("tzdiff");
     let [_, copy] = sources;
     let copy_name = copy.path.to_string();
 
@@ -324,7 +324,7 @@ fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -
         let message = sarif::difference_message(&copy_name, d, diff, SIDES, cli.args.max_intervals);
         let location = Location::new(source_location(copy), Some(logical));
         let properties = ResultProperties::Difference { difference: d };
-        results.push(&sarif::difference_rule(d.severity), level, message, location, &d.name, properties);
+        results.push(&Rules::difference(d.severity), level, message, location, &d.name, properties);
     }
     let mut notifications = Vec::new();
     for s in sources {
@@ -334,14 +334,14 @@ fn log<'a>(sources: &'a [&'a Source<'a>; 2], diff: &'a TzdbDiff, cli: &'a Cli) -
             let message = format!("the {side}'s release labels disagree: {labels}");
             let location = Location::new(source_location(s), None);
             let properties = ResultProperties::Releases { releases: releases(&s.loaded) };
-            results.push(LABELS_DISAGREE, Level::Warning, message, location, "", properties);
+            results.push(&labels_disagree, Level::Warning, message, location, "", properties);
         }
         for p in &s.loaded.problems {
             let (name, error) = (p.name.as_str(), &p.error);
             let message = format!("the {side}'s {name}: {error}");
             let location = Location::new(source_location(s), Some(LogicalLocation::zone(name)));
             results.push(
-                UNREADABLE_ZONE,
+                &unreadable_zone,
                 Level::Warning,
                 message,
                 location,

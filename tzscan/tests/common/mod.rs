@@ -16,6 +16,14 @@ pub fn check_sarif(report: &Value) {
     });
     let errors: Vec<String> = validator.iter_errors(report).map(|e| format!("{}: {e}", e.instance_path())).collect();
     assert!(errors.is_empty(), "not valid SARIF 2.1.0:\n{}", errors.join("\n"));
+    // Each result's rule index is its rule's, which the schema can't say.
+    for run in report["runs"].as_array().unwrap() {
+        let rules = &run["tool"]["driver"]["rules"];
+        for result in run["results"].as_array().unwrap() {
+            let index = result["ruleIndex"].as_u64().unwrap();
+            assert_eq!(rules[usize::try_from(index).unwrap()]["id"], result["ruleId"], "{result:#}");
+        }
+    }
 }
 
 /// The exit status a shell reports for a process that writes to a pipe whose reader has

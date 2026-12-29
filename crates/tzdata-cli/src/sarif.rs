@@ -198,10 +198,18 @@ pub struct Rules {
     rules: Vec<Rule>,
 }
 
+/// A rule, as a result names it: its id, and its index among the tool's rules. Only
+/// [`Rules`] makes one, so a result can only name a rule there is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleId {
+    id: String,
+    index: usize,
+}
+
 impl Rules {
     /// The difference rules, described for a comparison with `opts`, then `others`: each
-    /// an id, a description and a level.
-    pub fn new(opts: &Options, others: &[(&str, &str, Level)]) -> Self {
+    /// an id, a description and a level. Returns the rules, and the ids of `others`.
+    pub fn new<const N: usize>(opts: &Options, others: [(&str, &str, Level); N]) -> (Self, [RuleId; N]) {
         let rule = |id: String, text: String, level| Rule {
             id,
             short_description: Message::new(text),
@@ -210,13 +218,20 @@ impl Rules {
         let differences = DifferenceSeverity::ALL
             .iter()
             .map(|&s| rule(difference_rule(s), DifferenceHelp(s, *opts).to_string(), quiet(s)));
-        let others = others.iter().map(|&(id, text, level)| rule(id.to_string(), text.to_string(), level));
-        Rules { rules: differences.chain(others).collect() }
+        let mut rules: Vec<Rule> = differences.collect();
+        let others = others.map(|(id, text, level)| {
+            let index = rules.len();
+            rules.push(rule(id.to_string(), text.to_string(), level));
+            RuleId { id: id.to_string(), index }
+        });
+        (Rules { rules }, others)
     }
 
-    /// The index of the rule `id`, which must be one of them.
-    fn index(&self, id: &str) -> usize {
-        self.rules.iter().position(|r| r.id == id).expect("a known rule")
+    /// The rule for differences of `severity`: the difference rules come first, in the
+    /// order of [`DifferenceSeverity::ALL`], which is the order the severities are
+    /// declared in.
+    pub fn difference(severity: DifferenceSeverity) -> RuleId {
+        RuleId { id: difference_rule(severity), index: severity as usize }
     }
 
     /// The tool's description in the log: its name, version and home, and these rules.
@@ -226,35 +241,35 @@ impl Rules {
 }
 
 /// The results of a run, as they are found.
-pub struct Results<'a, R> {
+pub struct Results<R> {
     tool: &'static str,
-    rules: &'a Rules,
     results: Vec<SarifResult<R>>,
 }
 
-impl<'a, R> Results<'a, R> {
-    /// Results of `tool`, under `rules`.
-    pub fn new(tool: &'static str, rules: &'a Rules) -> Self {
-        Results { tool, rules, results: Vec::new() }
+impl<R> Results<R> {
+    /// Results of `tool`.
+    pub fn new(tool: &'static str) -> Self {
+        Results { tool, results: Vec::new() }
     }
 
-    /// A finding of rule `rule_id`. `detail`, such as a zone, tells it apart from the
-    /// rule's other findings at the same artifact, across runs.
+    /// A finding of `rule`. `detail`, such as a zone, tells it apart from the rule's
+    /// other findings at the same artifact, across runs.
     pub fn push(
         &mut self,
-        rule_id: &str,
+        rule: &RuleId,
         level: Level,
         message: impl Into<String>,
         location: Location,
         detail: &str,
         properties: R,
     ) {
+        let Results { tool, results } = self;
+        let RuleId { id, index } = rule;
         let uri = location.physical_location.artifact_location.uri.as_deref().unwrap_or_default();
-        let fingerprint =
-            BTreeMap::from([(format!("{tool}/v1", tool = self.tool), format!("{rule_id}:{uri}:{detail}"))]);
-        self.results.push(SarifResult {
-            rule_id: rule_id.to_string(),
-            rule_index: self.rules.index(rule_id),
+        let fingerprint = BTreeMap::from([(format!("{tool}/v1"), format!("{id}:{uri}:{detail}"))]);
+        results.push(SarifResult {
+            rule_id: id.clone(),
+            rule_index: *index,
             level,
             message: Message::new(message),
             locations: [location],
@@ -370,13 +385,15 @@ mod tests {
     }
 
     #[test]
-    fn rules_are_indexed_in_order() {
+    fn rule_ids_name_their_rules() {
         let opts = Options::new(tzdata_model::Timestamp::UNIX_EPOCH, 5);
-        let rules = Rules::new(&opts, &[("one", "One.", Level::Warning), ("two", "Two.", Level::Note)]);
-        for (i, r) in rules.rules.iter().enumerate() {
-            assert_eq!(rules.index(&r.id), i, "{}", r.id);
-        }
-        assert_eq!(rules.rules[0].id, "difference-current");
-        assert_eq!(rules.rules.last().map(|r| r.id.as_str()), Some("two"));
+        let (rules, [one, two]) = Rules::new(&opts, [("one", "One.", Level::Warning), ("two", "Two.", Level::Note)]);
+        let ids: Vec<RuleId> =
+            DifferenceSeverity::ALL.iter().map(|&s| Rules::difference(s)).chain([one, two]).collect();
+        let named: Vec<(&str, usize)> = ids.iter().map(|RuleId { id, index }| (id.as_str(), *index)).collect();
+        let listed: Vec<(&str, usize)> = rules.rules.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+        assert_eq!(named, listed);
+        assert_eq!(listed.first(), Some(&("difference-current", 0)));
+        assert_eq!(listed.last(), Some(&("two", DifferenceSeverity::ALL.len() + 1)));
     }
 }
