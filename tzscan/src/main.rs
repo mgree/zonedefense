@@ -333,6 +333,16 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     if let Err(e) = walk::raise_open_file_limit() {
         notes.push(RunNote::OpenFileLimit(e));
     }
+    // Before the scan, which can take a while, so a reference that can't be loaded fails
+    // at once.
+    let external_reference = match &cli.reference {
+        Some(path) => Some((path, load_path(path.as_path(), window).map_err(Error::Reference)?)),
+        None => None,
+    };
+    if let Some((path, Loaded { broken: Some(error), .. })) = &external_reference {
+        notes.push(RunNote::ReferenceBreaks { path, error });
+    }
+    timings.done("load the reference");
     let mut skipped_mounts = Vec::new();
     let image =
         |tool, reference: &String| (stream::from_tool(tool, reference), Scanned::Image(tool, reference.clone()));
@@ -366,14 +376,6 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let scan = scan::scan(&tree, window);
     timings.done("scan");
 
-    let external_reference = match &cli.reference {
-        Some(path) => Some((path, load_path(path.as_path(), window).map_err(Error::Reference)?)),
-        None => None,
-    };
-    if let Some((path, Loaded { broken: Some(error), .. })) = &external_reference {
-        notes.push(RunNote::ReferenceBreaks { path, error });
-    }
-    timings.done("load the reference");
     let reference = match &external_reference {
         Some((path, loaded)) => Some(Reference {
             name: path,

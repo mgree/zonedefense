@@ -239,12 +239,16 @@ fn shows_argument_paths_by_their_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join(OsStr::from_bytes(b"bad\xff"));
     let shown = format!(r"{}/bad\xff", dir.path().to_str().unwrap());
-    for flag in ["--reference", "--tar"] {
-        let out =
-            Command::new(env!("CARGO_BIN_EXE_tzscan")).arg(flag).arg(&missing).arg("--format=sarif").output().unwrap();
+    // A reference, beside a root that is quick to scan, and a tar.
+    let empty = tempfile::tempdir().unwrap();
+    for args in [
+        [empty.path().as_os_str(), "--reference".as_ref(), missing.as_os_str()],
+        ["--tar".as_ref(), missing.as_os_str(), "--format=sarif".as_ref()],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8(out.stderr).unwrap();
-        assert!(stderr.contains(&shown), "{flag}: {stderr}");
+        assert!(stderr.contains(&shown), "{args:?}: {stderr}");
     }
     let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).arg(&missing).output().unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
