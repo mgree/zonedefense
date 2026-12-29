@@ -1,10 +1,32 @@
-//! Checks shared by the CLI and live tests.
+//! Checks and helpers shared by the CLI and live tests.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 use serde_json::Value;
+
+/// A path in the test data.
+#[allow(dead_code, reason = "not every test crate that includes this module uses it")]
+pub fn testdata(p: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
+}
+
+/// Copy the directory `from` to `to`, made as needed.
+#[allow(dead_code, reason = "not every test crate that includes this module uses it")]
+pub fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
 
 /// Check a report against OASIS's schema for SARIF 2.1.0, kept in the test data.
 pub fn check_sarif(report: &Value) {

@@ -1,11 +1,17 @@
-//! Scans of real images, pinned by digest. These need the network and `crane`, `docker`
-//! or `podman`, so they are ignored by default; run them with `cargo test -p tzscan
-//! --test live -- --ignored`. A missing tool fails the test rather than skipping it.
+//! Scans of real images, pinned by digest. These need the network and `crane`, and
+//! `docker` or `podman`, so they are ignored by default; run them with `cargo test -p
+//! tzscan --test live -- --ignored`. A missing tool fails the test rather than skipping
+//! it.
+//!
+//! What a scan must find is read from the image by the test itself, from `crane
+//! export`'s stream: the system's zoneinfo, its release, and the zone `/etc/localtime`
+//! links to.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Read as _;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -93,31 +99,127 @@ fn check_expected(image: &Image, report: &Value) {
     }
 }
 
+/// The platform tzscan asks crane for: this machine's.
+fn platform() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "linux/amd64",
+        "aarch64" => "linux/arm64",
+        other => panic!("no image platform known for {other}"),
+    }
+}
+
+/// What the test reads of an image's filesystem itself.
+#[derive(Debug, Default)]
+struct Facts {
+    /// TZif files in `/usr/share/zoneinfo`'s tree, but for its `posix` and `right` trees
+    /// and its defaults: the system copy has at least these zones.
+    system_zones: usize,
+    /// The release the first line of `/usr/share/zoneinfo/tzdata.zi` names.
+    release: Option<String>,
+    /// The zone `/etc/localtime` links to: its target after the last `zoneinfo/`.
+    localtime: Option<String>,
+}
+
+fn facts(image: &Image) -> Facts {
+    let mut child = Command::new("crane")
+        .args(["export", "--platform", platform(), image.reference, "-"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut archive = tar::Archive::new(child.stdout.take().unwrap());
+    let mut facts = Facts::default();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().trim_start_matches("./").to_string();
+        let ty = entry.header().entry_type();
+        if path == "etc/localtime" && ty.is_symlink() {
+            let target = entry.link_name().unwrap().unwrap().to_string_lossy().into_owned();
+            let zone = target.rsplit_once("zoneinfo/").map(|(_, zone)| zone);
+            let zone = zone.map(|z| z.strip_prefix("posix/").or_else(|| z.strip_prefix("right/")).unwrap_or(z));
+            facts.localtime = zone.map(str::to_string);
+            continue;
+        }
+        let Some(rel) = path.strip_prefix("usr/share/zoneinfo/") else { continue };
+        if !ty.is_file() || rel.starts_with("posix/") || rel.starts_with("right/") {
+            continue;
+        }
+        // Defaults and other files that aren't zones: no zone's name has a `.`.
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let not_a_zone = ["localtime", "posixrules"].contains(&name) || name.contains('.');
+        let mut head = Vec::new();
+        (&mut entry).take(64).read_to_end(&mut head).unwrap();
+        if head.starts_with(b"TZif") && !not_a_zone {
+            facts.system_zones += 1;
+        } else if rel == "tzdata.zi" {
+            let mut text = String::from_utf8(head).unwrap();
+            entry.read_to_string(&mut text).unwrap();
+            let first = text.lines().next().unwrap_or_default();
+            facts.release = first.strip_prefix("# version ").map(str::to_string);
+        }
+    }
+    assert!(child.wait().unwrap().success(), "crane export {}", image.reference);
+    facts
+}
+
+/// The scan agrees with what the image holds.
+fn check_facts(image: &Image, facts: &Facts, report: &Value) {
+    let reference = image.reference;
+    let system = report["runs"][0]["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| &a["properties"])
+        .find(|c| c["location"] == "/usr/share/zoneinfo");
+    match (facts.system_zones, system) {
+        (0, None) => {}
+        (0, Some(system)) => panic!("{reference}: a system copy without TZif files: {system:#}"),
+        (n, None) => panic!("{reference}: {n} TZif files in /usr/share/zoneinfo, but no copy: {report:#}"),
+        (n, Some(system)) => {
+            let zones = system["zones"].as_u64().unwrap();
+            assert!(zones >= u64::try_from(n).unwrap(), "{reference}: {zones} zones, {n} TZif files");
+            if let Some(release) = &facts.release {
+                let from_zi = serde_json::json!({"label": release, "source": "tzdata.zi"});
+                let releases = system["releases"].as_array().unwrap();
+                assert!(releases.contains(&from_zi), "{reference}: {release} not among {releases:?}");
+            }
+        }
+    }
+    if let Some(zone) = &facts.localtime {
+        let in_use = report["runs"][0]["properties"]["in_use"].as_array().unwrap();
+        let found = in_use.iter().any(|u| {
+            u["zone"] == zone.as_str()
+                && u["sources"].as_array().unwrap().iter().any(|s| s.as_str().unwrap().starts_with("/etc/localtime"))
+        });
+        assert!(found, "{reference}: /etc/localtime links to {zone}, but in use: {in_use:#?}");
+    }
+}
+
 fn registry(image: &Image) -> Value {
     require("crane");
     let report = tzscan(&["--registry", image.reference]);
     check_expected(image, &report);
+    check_facts(image, &facts(image), &report);
     report
 }
 
-/// Scan through the Docker daemon, pulling the image first, and check that it finds what
-/// the registry scan finds.
-fn docker(image: &Image) {
-    require("docker");
-    let pulled = Command::new("docker").args(["pull", "--quiet", image.reference]).status().unwrap();
-    assert!(pulled.success(), "docker pull {}", image.reference);
-    let report = tzscan(&["--docker", image.reference]);
+/// Scan through the Docker daemon or podman, pulling the image first, and check that it
+/// finds what the registry scan finds.
+fn local(tool: &str, flag: &str, image: &Image) {
+    require(tool);
+    require("crane");
+    let pulled = Command::new(tool).args(["pull", "--quiet", image.reference]).status().unwrap();
+    assert!(pulled.success(), "{tool} pull {}", image.reference);
+    let report = tzscan(&[flag, image.reference]);
     check_expected(image, &report);
-    if Command::new("crane").arg("--help").output().is_ok() {
-        assert_eq!(copies(&report), copies(&registry(image)), "{}: docker and registry disagree", image.reference);
-    }
+    assert_eq!(copies(&report), copies(&registry(image)), "{}: {tool} and registry disagree", image.reference);
+}
+
+fn docker(image: &Image) {
+    local("docker", "--docker", image);
 }
 
 fn podman(image: &Image) {
-    require("podman");
-    let pulled = Command::new("podman").args(["pull", "--quiet", image.reference]).status().unwrap();
-    assert!(pulled.success(), "podman pull {}", image.reference);
-    check_expected(image, &tzscan(&["--podman", image.reference]));
+    local("podman", "--podman", image);
 }
 
 macro_rules! live {
@@ -128,11 +230,11 @@ macro_rules! live {
         }
         mod docker {
             use super::*;
-            $(#[test] #[ignore = "needs the network and docker"] fn $name() { docker(&$image); })*
+            $(#[test] #[ignore = "needs the network, docker and crane"] fn $name() { docker(&$image); })*
         }
         mod podman {
             use super::*;
-            $(#[test] #[ignore = "needs the network and podman"] fn $name() { podman(&$image); })*
+            $(#[test] #[ignore = "needs the network, podman and crane"] fn $name() { podman(&$image); })*
         }
     };
 }

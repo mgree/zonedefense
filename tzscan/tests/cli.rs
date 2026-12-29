@@ -2,27 +2,13 @@ mod common;
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use itertools::Itertools as _;
 use serde_json::Value;
 
-fn testdata(p: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
-}
-
-fn copy_tree(from: &Path, to: &Path) {
-    for entry in walkdir::WalkDir::new(from) {
-        let entry = entry.unwrap();
-        let dest = to.join(entry.path().strip_prefix(from).unwrap());
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&dest).unwrap();
-        } else {
-            fs::copy(entry.path(), &dest).unwrap();
-        }
-    }
-}
+use common::{copy_tree, testdata};
 
 /// A root filesystem with the system zoneinfo, /etc/localtime pointing into it, an
 /// application bundling an older pytz, a Go zoneinfo.zip, a JDK tzdb.dat and a
@@ -387,7 +373,8 @@ fn notes_a_broken_reference() {
     let whole = b.into_inner().unwrap();
     let reference = dir.path().join("reference.tar");
     fs::write(&reference, &whole[..1024 + 300]).unwrap();
-    let (_, r) = tzscan(&["--reference", reference.to_str().unwrap(), root.to_str().unwrap()]);
+    let reference = reference.to_str().unwrap();
+    let (_, r) = tzscan(&["--reference", reference, root.to_str().unwrap()]);
     let notes: Vec<&str> = run(&r)["invocations"][0]["toolExecutionNotifications"]
         .as_array()
         .unwrap()
@@ -395,8 +382,7 @@ fn notes_a_broken_reference() {
         .filter(|n| n["descriptor"]["id"] == "note")
         .map(|n| n["message"]["text"].as_str().unwrap())
         .collect();
-    let want =
-        format!("the reference {} is a tar archive that breaks off (cannot read past Etc/UTC: ", reference.display());
+    let want = format!("the reference {reference} is a tar archive that breaks off (cannot read past Etc/UTC: ");
     assert!(notes.iter().any(|n| n.starts_with(&want)), "{notes:?}");
 }
 
@@ -533,4 +519,100 @@ fn counts_other_zones_through_the_level_shown() {
     };
     assert_eq!(other_zones(&[]), "  other zones: 1 current, 1 alias (use --all-zones)");
     assert_eq!(other_zones(&["--all"]), "  other zones: 1 current, 1 alias, 1 metadata (use --all-zones)");
+}
+
+/// Run tzscan for text output: the exit code and the report.
+fn tzscan_text(args: &[&str]) -> (i32, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tzscan")).args(["--now", "2026-12-21"]).args(args).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// The text report of `make_rootfs`, whole: each part of it, as people read it.
+#[test]
+fn shows_text_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    make_rootfs(dir.path());
+    let (code, text) = tzscan_text(&[root]);
+    assert_eq!(code, 1);
+    let want = r"tzscan: ROOT (27 files, 0 unreadable)
+window 1970-01-01 to 2100-01-01, now 2026-12-21T00:00:00Z
+reference: /usr/share/zoneinfo (tzdata 2026f)
+
+Zones in use:
+  America/Winnipeg  (/etc/localtime -> /usr/share/zoneinfo/America/Winnipeg)
+  Europe/Kiev [not in reference]  (/etc/postgresql/16/main/postgresql.conf timezone)
+
+Copies found: 4 (3 distinct readable contents)
+  /opt/app/lib/python3.12/site-packages/pytz/zoneinfo  zoneinfo 2024a      10 zones  833ede6ec89c  differs; release labels disagree: 2024a (+VERSION), 2023c (../__init__.py OLSON_VERSION)
+  /usr/lib/jvm/jdk-17/lib/tzdb.dat                     jdk      2024a       0 zones  -             rules not read yet; release differs from reference
+  /usr/local/go/lib/time/zoneinfo.zip                  zip      2026f       3 zones  65526ff3fef5  partial; see findings
+  /usr/share/zoneinfo                                  zoneinfo 2026f       9 zones  e7686ef05ba6  reference
+
+Findings:
+
+/opt/app/lib/python3.12/site-packages/pytz/zoneinfo vs reference: 1 current, 1 alias, 1 metadata
+  zones in use:
+  current     America/Winnipeg
+      2026-11-01T07:00:00Z to 2027-03-14T08:00:00Z: UTC-05:00 EST vs UTC-06:00 CST
+      2027-11-07T07:00:00Z to 2028-03-12T08:00:00Z: UTC-05:00 EST vs UTC-06:00 CST
+      2028-11-05T07:00:00Z to 2029-03-11T08:00:00Z: UTC-05:00 EST vs UTC-06:00 CST
+      ... 71 more intervals (and 73 metadata; use --all)
+  alias       only in this copy; reference has them under other names (1):
+      Europe/Kiev
+
+/usr/local/go/lib/time/zoneinfo.zip vs reference: no differences
+  partial copy: 3 of the reference's 9 zones (America/New_York, Etc/UTC, Europe/Kyiv)
+  lacks zones in use: America/Winnipeg, Europe/Kiev (not failing; see --strict-partial)
+  zones in use: no differences
+
+/usr/share/zoneinfo (the reference): 1 missing
+  zones in use:
+  missing     Europe/Kiev: in neither this copy nor reference (this copy has it as Europe/Kyiv)
+";
+    assert_eq!(text.replacen(root, "ROOT", 1), want);
+}
+
+/// A zone in use shows its first few sources, and says how many more there are.
+#[test]
+fn shows_a_few_sources_of_each_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    make_rootfs(dir.path());
+    for version in [13, 14, 15] {
+        let conf = dir.path().join(format!("etc/postgresql/{version}/main"));
+        fs::create_dir_all(&conf).unwrap();
+        fs::write(conf.join("postgresql.conf"), "timezone = 'Europe/Kiev'\nlog_timezone = 'Europe/Kiev'\n").unwrap();
+    }
+    let (_, text) = tzscan_text(&[dir.path().to_str().unwrap()]);
+    let kiev = text.lines().find(|l| l.starts_with("  Europe/Kiev")).unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(
+        kiev,
+        "  Europe/Kiev [not in reference]  (/etc/postgresql/13/main/postgresql.conf timezone, log_timezone; \
+         /etc/postgresql/14/main/postgresql.conf timezone, log_timezone; \
+         /etc/postgresql/15/main/postgresql.conf timezone, log_timezone; and 1 more (see --format sarif))"
+    );
+}
+
+/// `--exclude` takes a path within the root, absolute or not, and leaves out what is
+/// there, from a walk and from a stream alike.
+#[test]
+fn excludes_paths_within_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    make_rootfs(&root);
+    let tar = dir.path().join("rootfs.tar");
+    fs::write(&tar, tar_of(&root)).unwrap();
+    let pytz = "/opt/app/lib/python3.12/site-packages/pytz/zoneinfo";
+    for exclude in ["opt/app", "/opt/app"] {
+        for source in [&[root.to_str().unwrap()][..], &["--tar", tar.to_str().unwrap()]] {
+            let (_, r) = tzscan(&[source, &["--exclude", exclude]].concat());
+            let locations: Vec<&str> = copies(&r).iter().map(|c| c["location"].as_str().unwrap()).collect();
+            assert_eq!(
+                locations,
+                ["/usr/lib/jvm/jdk-17/lib/tzdb.dat", "/usr/local/go/lib/time/zoneinfo.zip", "/usr/share/zoneinfo"],
+                "{source:?} --exclude {exclude}"
+            );
+            assert!(results(&r).iter().all(|(copy, _, _)| copy != pytz), "{r:#}");
+        }
+    }
 }

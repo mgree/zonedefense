@@ -1,13 +1,8 @@
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 use tzdata_formats::tzif::{Tzif, Version};
 use tzdata_model::Timestamp;
-
-fn testdata(p: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata").join(p)
-}
 
 fn tzdiff(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_tzdiff")).args(args).output().unwrap();
@@ -22,6 +17,8 @@ fn tzdiff_error(args: &[&str]) -> (i32, String) {
 
 #[path = "../../tzscan/tests/common/mod.rs"]
 mod common;
+
+use common::{copy_tree, testdata};
 
 /// The exit status and the SARIF log, checked against the schema.
 fn tzdiff_sarif(args: &[&str]) -> (i32, Value) {
@@ -187,26 +184,13 @@ fn broken_tars_warn() {
     assert!(uri.ends_with("/broken.tar"), "{uri}");
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
-
 /// A copy whose `+VERSION` and `tzdata.zi` name different releases, as after a partial
 /// upgrade, gets a warning.
 #[test]
 fn release_labels_disagree() {
     let dir = tempfile::tempdir().unwrap();
     let mixed = dir.path().join("zoneinfo");
-    copy_dir(&testdata("debian-2026f"), &mixed);
+    copy_tree(&testdata("debian-2026f"), &mixed);
     std::fs::write(mixed.join("+VERSION"), "2024a\n").unwrap();
     let (mixed, clean) = (mixed.to_str().unwrap(), testdata("debian-2026f"));
     let (_, out) = tzdiff(&[mixed, clean.to_str().unwrap()]);
