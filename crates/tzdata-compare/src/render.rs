@@ -36,17 +36,24 @@ impl Display for Count {
 /// The names the output gives the two copies.
 #[derive(Clone, Copy)]
 pub struct Sides<'a> {
-    pub left: &'a str,
-    pub right: &'a str,
+    pub reference: &'a str,
+    pub copy: &'a str,
 }
 
 impl<'a> Sides<'a> {
-    fn name(self, side: Side) -> &'a str {
-        if side == Side::Left { self.left } else { self.right }
+    /// The name of `side`.
+    pub fn name(self, side: Side) -> &'a str {
+        match side {
+            Side::Reference => self.reference,
+            Side::Copy => self.copy,
+        }
     }
 
     fn other(self, side: Side) -> &'a str {
-        if side == Side::Left { self.right } else { self.left }
+        match side {
+            Side::Reference => self.copy,
+            Side::Copy => self.reference,
+        }
     }
 }
 
@@ -136,8 +143,8 @@ impl Display for ZoneHeader<'_> {
                 }
             }
             Presence::Neither { alias } => {
-                let Sides { left, right } = sides;
-                write!(f, ": in neither {left} nor {right}")?;
+                let Sides { reference, copy } = sides;
+                write!(f, ": in neither {copy} nor {reference}")?;
                 match alias {
                     Some(Alias { side, name }) => {
                         let has = sides.name(*side);
@@ -197,7 +204,7 @@ impl Display for ZoneDiffs<'_> {
                 let group = ZoneGroup { group: &group, window: diff.window, sides, detail_through, max_intervals };
                 write!(f, "{group}")?;
             }
-            for side in [Side::Left, Side::Right] {
+            for side in [Side::Copy, Side::Reference] {
                 let names: Vec<&str> =
                     compact.iter().filter(|d| d.only_in() == Some(side)).map(|d| d.name.as_str()).collect();
                 let (only, other) = (sides.name(side), sides.other(side));

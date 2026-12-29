@@ -1,0 +1,18 @@
+[package]
+name = "tzdata-cli"
+description = "Command-line options and SARIF reports shared by tzdiff and tzscan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tzdata-model.workspace = true
+tzdata-compare.workspace = true
+tzdata-formats.workspace = true
+clap.workspace = true
+itertools.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustix.workspace = true

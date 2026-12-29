@@ -1,12 +1,12 @@
 //! TZif (RFC 9636) reading and writing.
 
-use std::io::Write as _;
+use std::io::{self, BufRead, BufReader, Read, Write as _};
 
 use thiserror::Error;
 use tzdata_model::posix::ParseError;
 use tzdata_model::{LocalTimeType, PosixTz, RawZone, Timestamp};
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum TzifError {
     #[error("not a TZif file")]
     BadMagic,
@@ -98,6 +98,56 @@ pub fn is_tzif(bytes: &[u8]) -> bool {
     bytes.starts_with(b"TZif")
 }
 
+/// What [`read`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sniffed {
+    /// Input that starts with the TZif magic number: a whole TZif file, or, when the
+    /// input ends early, the part there was, for [`Tzif::parse`] to find truncated.
+    Tzif(Vec<u8>),
+    /// Input that doesn't start with the magic number.
+    NotTzif,
+}
+
+/// Read one TZif file from `reader`: exactly the bytes its headers say it holds, so a
+/// file that only starts like TZif, or data after one, is never read. Input that isn't
+/// TZif costs a read of 4 bytes.
+pub fn read(mut reader: impl Read) -> io::Result<Sniffed> {
+    /// Read `n` more bytes into `out`; false if the input ended first.
+    fn part(r: &mut impl Read, out: &mut Vec<u8>, n: u64) -> io::Result<bool> {
+        Ok(r.take(n).read_to_end(out)? as u64 == n)
+    }
+    // The magic number first, unbuffered: most files read are not TZif.
+    let mut out = Vec::with_capacity(HEADER_LEN);
+    if !part(&mut reader, &mut out, 4)? || !is_tzif(&out) {
+        return Ok(Sniffed::NotTzif);
+    }
+    let mut r = BufReader::with_capacity(8 << 10, reader);
+    let whole = |out| Ok(Sniffed::Tzif(out));
+    if !part(&mut r, &mut out, HEADER_LEN as u64 - 4)? {
+        return whole(out);
+    }
+    let Ok((version, h1)) = Header::read(&out) else { return whole(out) };
+    if !part(&mut r, &mut out, h1.block_len(Width::Bits32))? || version == Version::V1 {
+        return whole(out);
+    }
+    let second = out.len();
+    if !part(&mut r, &mut out, HEADER_LEN as u64)? {
+        return whole(out);
+    }
+    let Ok((_, h2)) = Header::read(&out[second..]) else { return whole(out) };
+    if !part(&mut r, &mut out, h2.block_len(Width::Bits64))? {
+        return whole(out);
+    }
+    // The footer: a newline, the TZ string, a newline. Read through the first newline;
+    // if that was the leading one, read through the closing one.
+    let footer = out.len();
+    r.read_until(b'\n', &mut out)?;
+    if out[footer..] == *b"\n" {
+        r.read_until(b'\n', &mut out)?;
+    }
+    whole(out)
+}
+
 /// How wide a data block's times are: 32 bits in the version 1 block, 64 in the block
 /// versions 2 and up add.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,14 +196,19 @@ impl Header {
         ))
     }
 
-    fn block_len(&self, width: Width) -> usize {
-        self.timecnt * width.bytes()
-            + self.timecnt
-            + self.typecnt * 6
-            + self.charcnt
-            + self.leapcnt * (width.bytes() + 4)
-            + self.isstdcnt
-            + self.isutcnt
+    /// The length of the data block the header describes. Counts are 32 bits, so this
+    /// can't overflow 64.
+    fn block_len(&self, width: Width) -> u64 {
+        let [time, timecnt, typecnt, charcnt, leapcnt, isstdcnt, isutcnt] =
+            [width.bytes(), self.timecnt, self.typecnt, self.charcnt, self.leapcnt, self.isstdcnt, self.isutcnt]
+                .map(|n| n as u64);
+        timecnt * time + timecnt + typecnt * 6 + charcnt + leapcnt * (time + 4) + isstdcnt + isutcnt
+    }
+
+    /// Where the data block ends in `b`, which starts with the block: an error unless
+    /// `b` holds all of it.
+    fn block_end(&self, width: Width, b: &[u8]) -> Result<usize, TzifError> {
+        usize::try_from(self.block_len(width)).ok().filter(|&n| n <= b.len()).ok_or(TzifError::Truncated)
     }
 }
 
@@ -273,7 +328,8 @@ impl Tzif {
             let ((transitions, types, leaps), _) = Self::parse_block(&h1, &bytes[HEADER_LEN..], Width::Bits32)?;
             return Tzif::new(version, transitions, types, leaps, None);
         }
-        let rest = bytes.get(HEADER_LEN + h1.block_len(Width::Bits32)..).ok_or(TzifError::Truncated)?;
+        let rest = &bytes[HEADER_LEN..];
+        let rest = &rest[h1.block_end(Width::Bits32, rest)?..];
         let (version2, h2) = Header::read(rest)?;
         if version2 != version {
             return Err(TzifError::HeaderVersionsDisagree);
@@ -293,6 +349,9 @@ impl Tzif {
         if h.charcnt == 0 {
             return Err(TzifError::NoAbbreviationChars);
         }
+        // Checked first, so that counts in a header can't size allocations the data
+        // doesn't back.
+        h.block_end(width, b)?;
         let mut r = Reader { b, i: 0 };
         let times = (0..h.timecnt).map(|_| r.time(width)).collect::<Result<Vec<_>, _>>()?;
         let transitions = times.into_iter().zip(r.take(h.timecnt)?.iter().copied()).collect();
@@ -461,7 +520,7 @@ mod tests {
     fn version_1_block_starts_with_the_type_in_effect() {
         let bytes = sample(Version::V2).to_bytes();
         let (_, h1) = Header::read(&bytes).unwrap();
-        let mut v1 = bytes[..HEADER_LEN + h1.block_len(Width::Bits32)].to_vec();
+        let mut v1 = bytes[..HEADER_LEN + h1.block_len(Width::Bits32) as usize].to_vec();
         v1[4] = 0;
         let earliest = i32::MIN as i64;
         assert_eq!(Tzif::parse(&v1).unwrap().transitions(), [(earliest, 1), (1_710_054_000, 2), (1_730_613_600, 1)]);
@@ -479,7 +538,7 @@ mod tests {
         let other = Tzif::new(Version::V1, vec![(0, 0)], vec![ltt(3600, false, "AAA")], vec![], None).unwrap();
         let mut bytes = other.to_bytes();
         bytes[4] = b'2';
-        bytes.extend_from_slice(&fat_bytes[HEADER_LEN + h1.block_len(Width::Bits32)..]);
+        bytes.extend_from_slice(&fat_bytes[HEADER_LEN + h1.block_len(Width::Bits32) as usize..]);
         assert_eq!(Tzif::parse(&bytes).unwrap(), fat);
     }
 
@@ -546,7 +605,7 @@ mod tests {
 
     fn layout(b: &[u8]) -> Layout {
         let (_, h1) = Header::read(b).unwrap();
-        let header = HEADER_LEN + h1.block_len(Width::Bits32);
+        let header = HEADER_LEN + h1.block_len(Width::Bits32) as usize;
         let (_, h) = Header::read(&b[header..]).unwrap();
         let times = header + HEADER_LEN;
         let idxs = times + 8 * h.timecnt;
@@ -582,7 +641,10 @@ mod tests {
             b.truncate(l.footer);
             b.extend_from_slice(b"\nEST5EDT\n");
         });
-        assert!(matches!(bad_rule, Err(Footer(_))), "{bad_rule:?}");
+        match bad_rule {
+            Err(Footer(_)) => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -685,5 +747,54 @@ mod tests {
         assert_eq!(at("2024-03-10T06:59:59Z"), "EST");
         assert_eq!(at("2024-03-10T07:00:00Z"), "EDT");
         assert_eq!(at("2049-07-01"), "EDT");
+    }
+
+    fn utc(version: Version) -> Vec<u8> {
+        let footer = (version != Version::V1).then(|| PosixTz::parse("UTC0").unwrap());
+        Tzif::new(version, vec![(0, 0)], vec![ltt(0, false, "UTC")], vec![], footer).unwrap().to_bytes()
+    }
+
+    /// `read` takes exactly the file, whatever follows it, and every prefix of a file
+    /// that holds the magic number whole, for `parse` to find truncated.
+    #[test]
+    fn reads_exactly_one_file() {
+        for version in [Version::V1, Version::V2, Version::V4] {
+            let file = utc(version);
+            let followed = [&file[..], b"\nmore data that is not part of it"].concat();
+            assert_eq!(read(&followed[..]).unwrap(), Sniffed::Tzif(file.clone()), "{version:?}");
+            for n in 0..file.len() {
+                let Sniffed::Tzif(part) = read(&file[..n]).unwrap() else {
+                    assert!(n < 4, "{version:?} cut to {n}");
+                    continue;
+                };
+                assert_eq!(part, &file[..n], "{version:?} cut to {n}");
+                assert!(Tzif::parse(&part).is_err(), "{version:?} cut to {n}");
+            }
+        }
+        assert_eq!(read(&b"#!/bin/sh\necho hi\n"[..]).unwrap(), Sniffed::NotTzif);
+    }
+
+    /// Input that only starts like TZif is read only as far as a TZif file could go; a
+    /// footer with no closing newline, to the end.
+    #[test]
+    fn reads_no_further_than_tzif_could() {
+        // "TZif2" and zeros forever: empty counts, then a second header without magic.
+        let Sniffed::Tzif(endless) = read(b"TZif2".chain(io::repeat(0))).unwrap() else { panic!() };
+        assert_eq!(endless.len(), 2 * HEADER_LEN);
+        let mut file = utc(Version::V2);
+        file.truncate(file.len() - "UTC0\n".len());
+        let unclosed = [&file[..], &[b'x'; 100_000]].concat();
+        let Sniffed::Tzif(read) = read(&unclosed[..]).unwrap() else { panic!() };
+        assert_eq!(read, unclosed);
+        assert_eq!(Tzif::parse(&read), Err(TzifError::MissingFooter));
+    }
+
+    /// Counts in a header that the data doesn't back are truncation, not allocations.
+    #[test]
+    fn rejects_counts_without_data() {
+        let mut file = utc(Version::V1);
+        file[36..40].copy_from_slice(&u32::MAX.to_be_bytes()); // typecnt
+        assert_eq!(Tzif::parse(&file), Err(TzifError::Truncated));
+        assert_eq!(read(&file[..]).unwrap(), Sniffed::Tzif(file));
     }
 }

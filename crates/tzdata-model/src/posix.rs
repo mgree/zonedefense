@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::LocalTimeType;
 use crate::civil::{SECS_PER_DAY, Timestamp, days_from_civil, days_in_month, is_leap, weekday, year_of, year_start};
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("invalid POSIX TZ string {input:?}: {reason}")]
 pub struct ParseError {
     pub input: String,

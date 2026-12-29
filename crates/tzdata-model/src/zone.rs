@@ -45,6 +45,11 @@ pub struct Window {
 }
 
 impl Window {
+    /// The first year of the default window.
+    pub const DEFAULT_FROM_YEAR: i64 = 1970;
+    /// The year the default window ends at, exclusive.
+    pub const DEFAULT_TO_YEAR: i64 = 2100;
+
     /// January 1 of `from` up to January 1 of `to`, UTC.
     pub fn years(from: i64, to: i64) -> Window {
         Window { start: year_start(from), end: year_start(to) }
@@ -64,7 +69,7 @@ impl Canonical for Window {
 
 impl Default for Window {
     fn default() -> Self {
-        Window::years(1970, 2100)
+        Window::years(Window::DEFAULT_FROM_YEAR, Window::DEFAULT_TO_YEAR)
     }
 }
 

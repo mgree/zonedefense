@@ -10,6 +10,7 @@ database is in the public domain.
 | `zic-2026f/` | Built by Debian's zic (glibc 2.43) from `debian-2026f/tzdata.zi`: `posix/` plainly, `right/` with `-L leapseconds` | 2026f |
 | `jdk-25/` | OpenJDK 25.0.5's `lib/tzdb.dat`; see its `NOTICE.md` | 2026e |
 | `answers/` | What other readers report for the data above; see below | |
+| `sarif/` | OASIS's JSON schema for SARIF 2.1.0 (errata 01), which tzscan's reports are checked against: <https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json>, SHA-256 `c3b4bb2d6093897483348925aaa73af03b3e3f4bd4ca38cef26dcb4212a2682e` | |
 
 `debian-2026f` and `pytz-2023c` disagree about `America/Winnipeg` from November 2026 on
 (a current difference), name Kyiv differently (`Europe/Kiev` exists only in pytz here),

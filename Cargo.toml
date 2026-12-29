@@ -4,6 +4,8 @@ members = [
     "crates/tzdata-model",
     "crates/tzdata-formats",
     "crates/tzdata-compare",
+    "crates/tzdata-cli",
+    "tzscan",
     "tzdiff",
 ]
 
@@ -17,6 +19,7 @@ repository = "https://github.com/mgree/zonedefense"
 tzdata-model = { path = "crates/tzdata-model" }
 tzdata-formats = { path = "crates/tzdata-formats" }
 tzdata-compare = { path = "crates/tzdata-compare" }
+tzdata-cli = { path = "crates/tzdata-cli" }
 thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +32,10 @@ tar = "0.4"
 tempfile = "3"
 jiff = "1.1"
 itertools = "0.16"
+rustix = { version = "1", features = ["fs", "process"] }
+loom = "0.7"
+# Only the validator: no fetching schemas over the network.
+jsonschema = { version = "0.68", default-features = false }
 
 # Small binaries, to ship and copy into containers. Dev and test builds still unwind.
 [profile.release]
@@ -37,3 +44,10 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = "s"
+
+# A release build perf can read: `cargo build --profile profiling`, then
+# `perf record -g target/profiling/tzscan /` and `perf report`.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

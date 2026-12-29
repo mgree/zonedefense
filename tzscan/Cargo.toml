@@ -1,0 +1,35 @@
+[package]
+name = "tzscan"
+description = "Find every copy of time zone data on a system and report where copies disagree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tzdata-model.workspace = true
+tzdata-formats.workspace = true
+tzdata-compare.workspace = true
+tzdata-cli.workspace = true
+itertools.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+zip.workspace = true
+flate2.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+
+# The work queue's model checks: RUSTFLAGS="--cfg loom" cargo test -p tzscan --release --bin tzscan
+[target.'cfg(loom)'.dev-dependencies]
+loom.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
