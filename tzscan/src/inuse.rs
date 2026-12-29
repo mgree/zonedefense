@@ -3,19 +3,46 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use itertools::Itertools as _;
+
 use serde::{Serialize, Serializer};
 use tzdata_formats::path::{RawPath, zone_name};
 use tzdata_formats::tzif::{self, TzifError};
-use tzdata_model::{PosixTz, TzdbInstance};
+use tzdata_model::{PosixTz, RawZone, TzdbInstance};
 
-use crate::scan::{Configured, ConfiguredZone};
+use crate::scan::{Configured, ConfiguredZone, TzdataCopy};
 use crate::tree::{self, File, Tree, TreePath};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct InUse {
     pub zone: String,
+    /// Zones with the same content, for a zone found by content: any could be the one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// Every place that names the zone.
     pub sources: Vec<Source>,
+}
+
+/// A zone found in use, before those found more than once are merged.
+#[derive(Debug)]
+struct Found {
+    zone: String,
+    aliases: Vec<String>,
+    source: Source,
+}
+
+impl Found {
+    fn new(zone: impl Into<String>, source: Source) -> Found {
+        Found { zone: zone.into(), aliases: Vec::new(), source }
+    }
+}
+
+/// The zones of `tzdb` with `raw`'s content but `itself`, the most familiar name first,
+/// and the others.
+fn matching(tzdb: &TzdbInstance, raw: &RawZone, itself: impl Fn(&str) -> bool) -> Option<(String, Vec<String>)> {
+    let hash = raw.expand(tzdb.window()).content_hash();
+    let mut names = tzdb.zones_matching(hash).into_iter().filter(|name| !itself(name)).map(str::to_string);
+    Some((names.next()?, names.collect()))
 }
 
 /// Where a zone in use is named.
@@ -23,8 +50,11 @@ pub struct InUse {
 pub enum Source {
     /// A link on the way from `/etc/localtime`, or the file `TZ` names, names the zone.
     Link(Chain),
-    /// The file the chain ends at has the zone's contents in the reference.
-    Content(Chain),
+    /// The file the chain ends at has the zone's contents.
+    Content {
+        chain: Chain,
+        matched: Matched,
+    },
     /// The chain ends at a file that isn't TZif: programs use UTC.
     NotTzif(Chain),
     /// The chain names no zone and ends at no TZif file: programs use UTC.
@@ -42,7 +72,7 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Link(chain) => write!(f, "{chain}"),
-            Source::Content(chain) => write!(f, "{chain} (content match)"),
+            Source::Content { chain, matched } => write!(f, "{chain} (same content in {matched})"),
             Source::NotTzif(chain) => write!(f, "{chain} is not a TZif file, so programs use UTC"),
             Source::NoTzif(chain) => write!(f, "{chain} names no zone and ends at no TZif file, so programs use UTC"),
             Source::EtcTimezone => f.write_str("/etc/timezone"),
@@ -58,6 +88,27 @@ impl fmt::Display for Source {
 impl Serialize for Source {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
+    }
+}
+
+/// Where a file was found to have a zone's contents: in copies scanned, or else in the
+/// reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Matched {
+    Copies { first: RawPath, others: Vec<RawPath> },
+    Reference,
+}
+
+impl fmt::Display for Matched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Matched::Copies { first, others } => match others.len() {
+                0 => write!(f, "{first}"),
+                1 => write!(f, "{first} and 1 other copy"),
+                n => write!(f, "{first} and {n} other copies"),
+            },
+            Matched::Reference => f.write_str("the reference"),
+        }
     }
 }
 
@@ -118,8 +169,10 @@ impl fmt::Display for Note {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Note::TooManyLinks(start) => write!(f, "{start}: more than {} links", tree::MAX_SYMLINKS),
-            Note::NoMatch(chain) => write!(f, "{chain} matches no zone in the reference copy"),
-            Note::NoReference(chain) => write!(f, "{chain} is a copy of a zone; no reference to identify it"),
+            Note::NoMatch(chain) => write!(f, "{chain} matches no zone in the copies found or the reference"),
+            Note::NoReference(chain) => {
+                write!(f, "{chain} matches no zone in the copies found, and there is no reference to identify it")
+            }
             Note::BadTzif(chain, e) => write!(f, "{chain}: {e}"),
             Note::Unreadable(chain) => write!(f, "{chain} could not be read, so the zone it sets is unknown"),
             Note::PosixRule(tz) => write!(f, "TZ={tz} is a POSIX rule, not a zone name"),
@@ -144,65 +197,73 @@ pub fn zone_from_path(p: &[u8]) -> Option<String> {
     (!rest.is_empty()).then(|| zone_name(rest))
 }
 
+/// What identifies a file that sets the zone by its content: the copies scanned, then the
+/// reference.
+#[derive(Clone, Copy)]
+pub struct Identify<'a> {
+    pub copies: &'a [TzdataCopy],
+    pub reference: Option<&'a TzdbInstance>,
+}
+
 /// Collect zones named by `/etc/localtime`, `/etc/timezone`, `/etc/sysconfig/clock`,
 /// `TZ` (for a live system), application configuration, and the command line. Returns
 /// the zones and notes about settings that name no zone.
 pub fn detect(
     tree: &Tree,
     live: bool,
-    reference: Option<&TzdbInstance>,
+    identify: Identify<'_>,
     configured: &[ConfiguredZone],
     extra: &[String],
 ) -> (Vec<InUse>, Vec<Note>) {
-    let mut found: Vec<(String, Source)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     let mut notes = Vec::new();
 
-    file_zone(tree, reference, Start::Localtime, &mut found, &mut notes);
+    file_zone(tree, identify, Start::Localtime, &mut found, &mut notes);
     if let Some(text) = tree.text(b"/etc/timezone")
         && let Some(z) = text.lines().next().map(str::trim).filter(|z| !z.is_empty())
     {
-        found.push((z.to_string(), Source::EtcTimezone));
+        found.push(Found::new(z, Source::EtcTimezone));
     }
     if let Some(text) = tree.text(b"/etc/sysconfig/clock") {
         for line in text.lines() {
             if let Some(v) = line.trim().strip_prefix("ZONE=") {
-                found.push((v.trim_matches(['"', '\'']).to_string(), Source::SysconfigClock));
+                found.push(Found::new(v.trim_matches(['"', '\'']), Source::SysconfigClock));
             }
         }
     }
     if live && let Some(tz) = std::env::var_os("TZ") {
         use std::os::unix::ffi::OsStrExt;
-        tz_zone(tree, reference, tz.as_bytes(), &mut found, &mut notes);
+        tz_zone(tree, identify, tz.as_bytes(), &mut found, &mut notes);
     }
     for c in configured {
-        found.push((c.zone.clone(), Source::Configured(c.source.clone())));
+        found.push(Found::new(c.zone.clone(), Source::Configured(c.source.clone())));
     }
     for z in extra {
-        found.push((z.clone(), Source::CommandLine));
+        found.push(Found::new(z.clone(), Source::CommandLine));
     }
 
-    let mut by_zone: BTreeMap<String, Vec<Source>> = BTreeMap::new();
-    for (zone, source) in found {
-        let sources = by_zone.entry(zone).or_default();
+    let mut by_zone: BTreeMap<String, (Vec<String>, Vec<Source>)> = BTreeMap::new();
+    for Found { zone, aliases, source } in found {
+        let (known, sources) = by_zone.entry(zone).or_default();
+        for alias in aliases {
+            if !known.contains(&alias) {
+                known.push(alias);
+            }
+        }
         if !sources.contains(&source) {
             sources.push(source);
         }
     }
-    (by_zone.into_iter().map(|(zone, sources)| InUse { zone, sources }).collect(), notes)
+    let in_use = by_zone.into_iter().map(|(zone, (aliases, sources))| InUse { zone, aliases, sources }).collect();
+    (in_use, notes)
 }
 
 /// The zone `TZ` names, as glibc reads it: empty is UTC; a leading `:` is dropped, and
 /// nothing left means `/etc/localtime`; an absolute path is a file; otherwise a zone
 /// name, or a POSIX rule.
-fn tz_zone(
-    tree: &Tree,
-    reference: Option<&TzdbInstance>,
-    tz: &[u8],
-    found: &mut Vec<(String, Source)>,
-    notes: &mut Vec<Note>,
-) {
+fn tz_zone(tree: &Tree, identify: Identify<'_>, tz: &[u8], found: &mut Vec<Found>, notes: &mut Vec<Note>) {
     if tz.is_empty() {
-        found.push(("UTC".into(), Source::EmptyTz));
+        found.push(Found::new("UTC", Source::EmptyTz));
         return;
     }
     let name = tz.strip_prefix(b":").unwrap_or(tz);
@@ -210,13 +271,13 @@ fn tz_zone(
         return;
     }
     if let Some(z) = zone_from_path(name) {
-        found.push((z, Source::Tz));
+        found.push(Found::new(z, Source::Tz));
     } else if name.starts_with(b"/") {
-        file_zone(tree, reference, Start::Tz(name.into()), found, notes);
+        file_zone(tree, identify, Start::Tz(name.into()), found, notes);
     } else if !std::str::from_utf8(name).is_ok_and(|rule| PosixTz::parse(rule).is_ok())
-        || reference.is_some_and(|r| r.zones().contains_key(&zone_name(name)))
+        || identify.reference.is_some_and(|r| r.zones().contains_key(&zone_name(name)))
     {
-        found.push((zone_name(name), Source::Tz));
+        found.push(Found::new(zone_name(name), Source::Tz));
     } else {
         notes.push(Note::PosixRule(tz.into()));
     }
@@ -224,16 +285,12 @@ fn tz_zone(
 
 /// The zone a file sets, `/etc/localtime` or one `TZ` names. It is usually a symlink,
 /// perhaps by way of others, into a zoneinfo tree: the first link whose target names a
-/// zone is the setting. Otherwise the file it ends at is identified by content against
-/// the reference; when there is no TZif file there, programs (glibc's and musl's) use
-/// UTC. A missing `/etc/localtime` sets nothing here: other settings may.
-fn file_zone(
-    tree: &Tree,
-    reference: Option<&TzdbInstance>,
-    start: Start,
-    found: &mut Vec<(String, Source)>,
-    notes: &mut Vec<Note>,
-) {
+/// zone is the setting. Otherwise the file it ends at is identified by content: by the
+/// zones of the same content in each copy scanned, which knows its own zones even when
+/// they are out of date, or failing those, in the reference. When there is no TZif file
+/// there, programs (glibc's and musl's) use UTC. A missing `/etc/localtime` sets nothing
+/// here: other settings may.
+fn file_zone(tree: &Tree, identify: Identify<'_>, start: Start, found: &mut Vec<Found>, notes: &mut Vec<Note>) {
     // Where the file is, should a directory on the way be a link itself.
     let Some(mut at) = tree.resolve_parent(start.path()) else {
         notes.push(Note::TooManyLinks(start));
@@ -255,30 +312,62 @@ fn file_zone(
         };
         if let Some(zone) = zone_from_path(&written).or_else(|| zone_from_path(&resolved)) {
             chain.links.push(written);
-            found.push((zone, Source::Link(chain)));
+            found.push(Found::new(zone, Source::Link(chain)));
             return;
         }
         chain.links.push(resolved.clone());
         at = resolved;
     }
     match tree.files.get(&at).map(|f| &**f) {
-        Some(File::Tzif(bytes)) => match (reference, tzif::parse_raw(bytes)) {
-            (Some(r), Ok(raw)) => {
-                let hash = raw.expand(r.window()).content_hash();
-                match r.zones_matching(hash).first() {
-                    Some(z) => found.push((z.to_string(), Source::Content(chain))),
-                    None => notes.push(Note::NoMatch(chain)),
-                }
+        Some(File::Tzif(bytes)) => match tzif::parse_raw(bytes) {
+            Ok(raw) => {
+                let content = |matched| Source::Content { chain: chain.clone(), matched };
+                // A file in a copy has its own name there, which names nothing.
+                let in_copies: Vec<(&TzdataCopy, String, Vec<String>)> = identify
+                    .copies
+                    .iter()
+                    .filter_map(|c| {
+                        let dir = TreePath::new(&c.location);
+                        let (zone, aliases) = matching(c.tzdb.as_ref()?, &raw, |name| dir.join(name.as_bytes()) == at)?;
+                        Some((c, zone, aliases))
+                    })
+                    .collect();
+                let in_reference = identify.reference.and_then(|r| matching(r, &raw, |_| false));
+                let [(first_copy, first, _), rest @ ..] = &in_copies[..] else {
+                    match (identify.reference, in_reference) {
+                        (None, _) => notes.push(Note::NoReference(chain)),
+                        (Some(_), None) => notes.push(Note::NoMatch(chain)),
+                        (Some(_), Some((zone, aliases))) => {
+                            found.push(Found { zone, aliases, source: content(Matched::Reference) })
+                        }
+                    }
+                    return;
+                };
+                // One name across the copies, which may be of different releases: the
+                // reference's, when it has one of theirs.
+                let names: Vec<&String> = in_copies
+                    .iter()
+                    .flat_map(|(_, zone, aliases)| std::iter::once(zone).chain(aliases))
+                    .unique()
+                    .collect();
+                let zone = in_reference
+                    .as_ref()
+                    .and_then(|(zone, aliases)| std::iter::once(zone).chain(aliases).find(|n| names.contains(n)))
+                    .unwrap_or(first)
+                    .clone();
+                let aliases: Vec<String> = names.into_iter().filter(|n| **n != zone).cloned().collect();
+                let others = rest.iter().map(|(c, ..)| c.location.clone()).collect();
+                let source = content(Matched::Copies { first: first_copy.location.clone(), others });
+                found.push(Found { zone, aliases, source });
             }
-            (None, Ok(_)) => notes.push(Note::NoReference(chain)),
-            (_, Err(e)) => notes.push(Note::BadTzif(chain, e)),
+            Err(e) => notes.push(Note::BadTzif(chain, e)),
         },
-        Some(File::NotTzif) => found.push(("UTC".into(), Source::NotTzif(chain))),
+        Some(File::NotTzif) => found.push(Found::new("UTC", Source::NotTzif(chain))),
         // Whatever it is, it couldn't be read: unknown.
         _ if tree.unreadable.iter().any(|(p, _)| *p == at) => notes.push(Note::Unreadable(chain)),
         // Missing, a directory, or a file read as something else.
         _ if !chain.links.is_empty() || chain.start != Start::Localtime => {
-            found.push(("UTC".into(), Source::NoTzif(chain)))
+            found.push(Found::new("UTC", Source::NoTzif(chain)))
         }
         _ => {}
     }
@@ -313,10 +402,12 @@ mod tests {
         t
     }
 
+    const NONE: Identify<'static> = Identify { copies: &[], reference: None };
+
     /// The one zone found, and where from; or the notes.
-    fn one(found: Vec<(String, Source)>, notes: Vec<Note>) -> Result<(String, String), Vec<String>> {
+    fn one(found: Vec<Found>, notes: Vec<Note>) -> Result<(String, String), Vec<String>> {
         match (&found[..], &notes[..]) {
-            ([(zone, source)], []) => Ok((zone.clone(), source.to_string())),
+            ([Found { zone, aliases, source }], []) if aliases.is_empty() => Ok((zone.clone(), source.to_string())),
             ([], notes) => Err(notes.iter().map(Note::to_string).collect()),
             _ => panic!("{found:?} {notes:?}"),
         }
@@ -325,15 +416,107 @@ mod tests {
     /// The zone `/etc/localtime` names, and where from; or the notes about it.
     fn localtime_of(t: &Tree) -> Result<(String, String), Vec<String>> {
         let (mut found, mut notes) = (Vec::new(), Vec::new());
-        file_zone(t, None, Start::Localtime, &mut found, &mut notes);
+        file_zone(t, NONE, Start::Localtime, &mut found, &mut notes);
         one(found, notes)
     }
 
     /// The zone `TZ` names, and where from; or the notes about it.
     fn tz_of(t: &Tree, tz: &str) -> Result<(String, String), Vec<String>> {
         let (mut found, mut notes) = (Vec::new(), Vec::new());
-        tz_zone(t, None, tz.as_bytes(), &mut found, &mut notes);
+        tz_zone(t, NONE, tz.as_bytes(), &mut found, &mut notes);
         one(found, notes)
+    }
+
+    /// A TZif file of a fixed offset, its bytes and as read.
+    fn fixed(utoff: i32, abbr: &str) -> (Vec<u8>, RawZone) {
+        use tzdata_formats::tzif::{Tzif, Version};
+        let ltt = tzdata_model::LocalTimeType { utoff, is_dst: false, abbr: abbr.into() };
+        let footer = Some(PosixTz::parse(&format!("<{abbr}>{}", -utoff / 3600)).unwrap());
+        let bytes = Tzif::new(Version::V2, vec![], vec![ltt], vec![], footer).unwrap().to_bytes();
+        let raw = tzif::parse_raw(&bytes).unwrap();
+        (bytes, raw)
+    }
+
+    fn copy(location: &str, zones: &[(&str, &RawZone)]) -> TzdataCopy {
+        let mut tzdb = TzdbInstance::new(tzdata_model::Window::default());
+        for (name, raw) in zones {
+            tzdb.insert(*name, raw);
+        }
+        TzdataCopy {
+            location: location.into(),
+            kind: crate::scan::CopyKind::Zoneinfo,
+            releases: vec![],
+            zone_count: zones.len(),
+            tzdb: Some(tzdb),
+            problems: vec![],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn identifies_localtime_by_content() {
+        let (utc_bytes, utc) = fixed(0, "UTC");
+        let (_, tokyo) = fixed(9 * 3600, "JST");
+        let t = tree(&[], &[("/etc/localtime", File::Tzif(utc_bytes))]);
+        let in_use = |copies: &[TzdataCopy], reference: Option<&TzdbInstance>| {
+            let (in_use, notes) = detect(&t, false, Identify { copies, reference }, &[], &[]);
+            let in_use: Vec<String> = in_use
+                .iter()
+                .map(|u| format!("{} also {:?}: {}", u.zone, u.aliases, u.sources.iter().join("; ")))
+                .collect();
+            (in_use, notes.iter().map(Note::to_string).collect::<Vec<_>>())
+        };
+        // By each copy's own zones, every name with the content, the familiar first.
+        let system =
+            copy("/usr/share/zoneinfo", &[("UTC", &utc), ("Zulu", &utc), ("Etc/UTC", &utc), ("Asia/Tokyo", &tokyo)]);
+        let app = copy("/opt/app/zoneinfo", &[("Etc/UTC", &utc), ("Etc/Universal", &utc)]);
+        let reference = copy("/ref", &[("Etc/UTC", &utc)]).tzdb;
+        assert_eq!(
+            in_use(&[system, app], reference.as_ref()),
+            (
+                vec![r#"Etc/UTC also ["UTC", "Zulu", "Etc/Universal"]: /etc/localtime (same content in /usr/share/zoneinfo and 1 other copy)"#.to_string()],
+                vec![]
+            )
+        );
+        // The reference only when no copy has it.
+        let other = copy("/usr/share/zoneinfo", &[("Asia/Tokyo", &tokyo)]);
+        assert_eq!(
+            in_use(std::slice::from_ref(&other), reference.as_ref()),
+            (vec![r#"Etc/UTC also []: /etc/localtime (same content in the reference)"#.to_string()], vec![])
+        );
+        // A file that is in a copy itself doesn't name itself.
+        let t = tree(&[("/etc/localtime", "/opt/tz")], &[("/opt/tz", File::Tzif(fixed(0, "UTC").0))]);
+        let (got, _) = detect(
+            &t,
+            false,
+            Identify { copies: &[copy("/opt", &[("tz", &utc)])], reference: reference.as_ref() },
+            &[],
+            &[],
+        );
+        match &got[..] {
+            [InUse { zone, aliases, sources }] if zone == "Etc/UTC" && aliases.is_empty() => {
+                assert_eq!(sources.iter().join("; "), "/etc/localtime -> /opt/tz (same content in the reference)")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Copies of different releases name the zone as the reference does.
+        let (_, kolkata) = fixed(19800, "IST");
+        let old = copy("/old", &[("Asia/Calcutta", &kolkata)]);
+        let new = copy("/new", &[("Asia/Calcutta", &kolkata), ("Asia/Kolkata", &kolkata)]);
+        let reference = copy("/ref", &[("Asia/Kolkata", &kolkata)]).tzdb;
+        let t = tree(&[], &[("/etc/localtime", File::Tzif(fixed(19800, "IST").0))]);
+        let (got, _) = detect(&t, false, Identify { copies: &[old, new], reference: reference.as_ref() }, &[], &[]);
+        match &got[..] {
+            [InUse { zone, aliases, sources }] if zone == "Asia/Kolkata" && *aliases == ["Asia/Calcutta"] => {
+                assert_eq!(sources.iter().join("; "), "/etc/localtime (same content in /old and 1 other copy)")
+            }
+            other => panic!("{other:?}"),
+        }
+        let tokyo_only = copy("/ref", &[("Asia/Tokyo", &tokyo)]).tzdb;
+        assert_eq!(
+            in_use(std::slice::from_ref(&other), tokyo_only.as_ref()),
+            (vec![], vec!["/etc/localtime matches no zone in the copies found or the reference".to_string()])
+        );
     }
 
     #[test]
@@ -401,7 +584,7 @@ mod tests {
         );
         assert_eq!(
             notes(&tree(&[("/etc/localtime", "/opt/tz")], &[("/opt/tz", tzif())])),
-            ["/etc/localtime -> /opt/tz is a copy of a zone; no reference to identify it"]
+            ["/etc/localtime -> /opt/tz matches no zone in the copies found, and there is no reference to identify it"]
         );
         assert_eq!(
             localtime_of(&tree(&[("/etc/localtime", "/nowhere")], &[])),

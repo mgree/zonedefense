@@ -361,9 +361,14 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         _ => None,
     };
 
-    let (in_use, in_use_notes) = inuse::detect(&tree, live, reference, &scan.configured, &cli.zones);
+    let identify = inuse::Identify { copies: &scan.copies, reference };
+    let (in_use, in_use_notes) = inuse::detect(&tree, live, identify, &scan.configured, &cli.zones);
     notes.extend(in_use_notes.iter().map(ToString::to_string));
     let in_use_names: Vec<String> = in_use.iter().map(|u| u.zone.clone()).collect();
+    // The zones in use and those of the same content as one found by content: any could
+    // be the one, so a difference in any is reported.
+    let in_use_or_alias: Vec<String> =
+        in_use.iter().flat_map(|u| [&u.zone].into_iter().chain(&u.aliases)).cloned().collect();
     let reference_fp = reference.map(|r| r.fingerprint());
 
     let mut copies = Vec::new();
@@ -409,7 +414,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             diff.diffs.retain(|d| d.alone_in() != Some(Side::Reference));
         }
         let mut reported: Vec<ZoneDiff> =
-            diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_names)).cloned().collect();
+            diff.diffs.iter().filter(|d| cli.all_zones || is_in_use(d, &in_use_or_alias)).cloned().collect();
         // A zone in use that a full copy lacks fails to load, whatever the reference has.
         if !partial {
             for zone in in_use_names.iter().filter(|z| !ds.zones().contains_key(*z)) {
@@ -468,7 +473,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     };
     match cli.format {
         Format::Sarif => tzdata_cli::print_json(&sarif::log(&report, &cli)),
-        Format::Text => tzdata_cli::print(text(&report, &cli, &in_use_names, reference)),
+        Format::Text => tzdata_cli::print(text(&report, &cli, &in_use_or_alias, reference)),
     }
     .map_err(Error::Write)?;
     timings.done("report");
@@ -535,11 +540,12 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     if r.in_use.is_empty() {
         out.push_str("  none found (use --zone to name some)\n");
     }
-    for InUse { zone, sources } in r.in_use {
+    for InUse { zone, aliases, sources } in r.in_use {
         let missing = reference.is_some_and(|d| !d.zones().contains_key(zone));
         let missing = if missing { " [not in reference]" } else { "" };
+        let aliases = if aliases.is_empty() { String::new() } else { format!(" [or {}]", aliases.join(", ")) };
         let sources = sources.iter().join("; ");
-        let _ = writeln!(out, "  {zone}{missing}  ({sources})");
+        let _ = writeln!(out, "  {zone}{missing}{aliases}  ({sources})");
     }
     for n in r.notes {
         let _ = writeln!(out, "  note: {n}");
