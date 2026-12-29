@@ -22,6 +22,7 @@
 
 use std::collections::BTreeMap;
 
+use itertools::Itertools as _;
 use serde::Serialize;
 use tzdata_cli::sarif::{
     self, Artifact, ArtifactLocation, Invocation, Level, Location, LogicalLocation, Message, Notification, Results,
@@ -34,7 +35,7 @@ use tzdata_model::civil::UtcDate;
 
 use crate::inuse::InUse;
 use crate::walk::SkippedMount;
-use crate::{Cli, CopyReport, Coverage, ProblemReport, ReleaseReport, Report, Scanned};
+use crate::{Cli, CopyReport, Coverage, Finding, ProblemReport, ReleaseReport, Report, Scanned, UnreadableReport};
 use tzdata_formats::path::RawPath;
 
 const SCANROOT: &str = "SCANROOT";
@@ -44,7 +45,8 @@ pub type Log<'a> = sarif::Log<&'a CopyReport<'a>, ResultProperties<'a>, Invocati
 /// What was scanned and how: the parts of the report about the run itself.
 #[derive(Serialize)]
 pub struct InvocationProperties<'a> {
-    scanned: String,
+    #[serde(serialize_with = "sarif::display")]
+    scanned: &'a Scanned,
     files_seen: u64,
     /// Mounts below the root that a directory scan didn't walk.
     skipped_mounts: &'a [SkippedMount],
@@ -129,19 +131,18 @@ fn scan_root(scanned: &Scanned) -> ArtifactLocation {
     ArtifactLocation { uri, description: Some(Message::new(scanned.to_string())), ..ArtifactLocation::default() }
 }
 
-/// Where a copy is: its archive, for a tree inside one (`archive!/tree`).
-fn copy_location(location: &[u8], index: usize) -> ArtifactLocation {
-    let file = location.windows(2).position(|w| w == b"!/").map_or(location, |at| &location[..at]);
+/// Where a copy is: the file it is, or is in.
+fn copy_location(artifact: &[u8], index: usize) -> ArtifactLocation {
     ArtifactLocation {
-        uri: Some(relative_uri(file)),
+        uri: Some(relative_uri(artifact)),
         uri_base_id: Some(SCANROOT),
         index: Some(index),
         description: None,
     }
 }
 
-fn at_copy(location: &[u8], index: usize, zone: Option<&str>) -> Location {
-    Location::new(copy_location(location, index), zone.map(LogicalLocation::zone))
+fn at_copy(artifact: &[u8], index: usize, zone: Option<&str>) -> Location {
+    Location::new(copy_location(artifact, index), zone.map(LogicalLocation::zone))
 }
 
 fn at_path(path: &[u8]) -> Location {
@@ -157,49 +158,51 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
     let mut results = Results::new("tzscan", &rules);
 
     for f in &report.findings {
-        let i = f.index;
+        let Finding { copy, artifact, index: i, .. } = f;
+        let i = *i;
         for d in &f.reported {
             let level = sarif::difference_level(d.severity, cli.args.fails(d.severity));
-            let message = sarif::difference_message(f.copy, d, &f.diff, SIDES, cli.args.max_intervals);
+            let message = sarif::difference_message(copy, d, &f.diff, SIDES, cli.args.max_intervals);
             let properties = ResultProperties::Difference { difference: d };
             let rule = sarif::difference_rule(d.severity);
-            results.push(&rule, level, message, at_copy(f.copy, i, Some(&d.name)), &d.name, properties);
+            results.push(&rule, level, message, at_copy(artifact, i, Some(&d.name)), &d.name, properties);
         }
         if let Some(coverage) = &f.partial {
             for zone in &coverage.lacks_in_use {
                 let level = if cli.strict_partial { Level::Error } else { Level::Warning };
                 let (zones, reference_zones) = (coverage.zones, coverage.reference_zones);
                 let message = format!(
-                    "{copy} is a partial copy ({zones} of the reference's {reference_zones} zones) and lacks {zone}, a zone in use",
-                    copy = f.copy
+                    "{copy} is a partial copy ({zones} of the reference's {reference_zones} zones) and lacks {zone}, a zone in use"
                 );
                 let properties = ResultProperties::Partial { coverage };
-                results.push(PARTIAL, level, message, at_copy(f.copy, i, Some(zone)), zone, properties);
+                results.push(PARTIAL, level, message, at_copy(artifact, i, Some(zone)), zone, properties);
             }
         }
     }
     for (i, c) in report.copies.iter().enumerate() {
+        let CopyReport { location: copy, artifact, .. } = c;
         if c.releases_disagree {
-            let labels =
-                c.releases.iter().map(|r| format!("{} ({})", r.label, r.source)).collect::<Vec<_>>().join(", ");
-            let message = format!("{copy}: release labels disagree: {labels}", copy = c.location);
+            let labels = c
+                .releases
+                .iter()
+                .format_with(", ", |ReleaseReport { label, source }, f| f(&format_args!("{label} ({source})")));
+            let message = format!("{copy}: release labels disagree: {labels}");
             let properties = ResultProperties::Releases { releases: &c.releases };
-            results.push(LABELS_DISAGREE, Level::Warning, message, at_copy(c.location, i, None), "", properties);
+            results.push(LABELS_DISAGREE, Level::Warning, message, at_copy(artifact, i, None), "", properties);
         }
         if c.label_differs {
             let version = c.version.unwrap_or("?");
             let reference = report.reference.and_then(|r| r.release).unwrap_or("?");
             let message = format!(
-                "{copy} is labeled tzdata {version}, the reference {reference}; its contents aren't compared yet",
-                copy = c.location
+                "{copy} is labeled tzdata {version}, the reference {reference}; its contents aren't compared yet"
             );
             let properties = ResultProperties::Releases { releases: &c.releases };
-            results.push(RELEASE_DIFFERS, Level::Warning, message, at_copy(c.location, i, None), "", properties);
+            results.push(RELEASE_DIFFERS, Level::Warning, message, at_copy(artifact, i, None), "", properties);
         }
         for &ProblemReport { name, error } in &c.problems {
-            let message = format!("{copy}: {name}: {error}", copy = c.location);
+            let message = format!("{copy}: {name}: {error}");
             let properties = ResultProperties::Problem { name, error };
-            let location = at_copy(c.location, i, Some(name));
+            let location = at_copy(artifact, i, Some(name));
             results.push(UNREADABLE_ZONE, Level::Warning, message, location, name, properties);
         }
     }
@@ -208,9 +211,9 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
     let mut notifications: Vec<Notification> = report
         .unreadable
         .iter()
-        .map(|u| {
-            let message = format!("cannot read {path}: {error}", path = u.path, error = u.error);
-            Notification::new("unreadable", Level::Warning, message, vec![at_path(u.path)])
+        .map(|&UnreadableReport { path, error }| {
+            let message = format!("cannot read {path}: {error}");
+            Notification::new("unreadable", Level::Warning, message, vec![at_path(path)])
         })
         .collect();
     notifications
@@ -221,7 +224,7 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
         .iter()
         .enumerate()
         .map(|(i, c)| Artifact {
-            location: ArtifactLocation { index: None, ..copy_location(c.location, i) },
+            location: ArtifactLocation { index: None, ..copy_location(c.artifact, i) },
             properties: c,
         })
         .collect();
@@ -234,7 +237,7 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
             execution_successful: true,
             tool_execution_notifications: notifications,
             properties: InvocationProperties {
-                scanned: report.scanned.to_string(),
+                scanned: &report.scanned,
                 files_seen: report.files_seen,
                 skipped_mounts: report.skipped_mounts,
                 window_start: report.window_start,
@@ -265,6 +268,5 @@ mod tests {
         );
         assert_eq!(relative_uri(b"/srv/a:b"), "srv/a%3Ab");
         assert_eq!(relative_uri(b"/srv/bad\xff"), "srv/bad%FF");
-        assert_eq!(copy_location(b"/x/zones.zip!/zoneinfo", 0).uri.as_deref(), Some("x/zones.zip"));
     }
 }

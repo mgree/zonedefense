@@ -70,8 +70,11 @@ impl Serialize for CopyNote {
 #[derive(Debug)]
 pub struct TzdataCopy {
     /// Path within the scanned root, starting with `/`; for a tree inside an archive,
-    /// `archive!/tree`.
+    /// `archive!/tree`, to show.
     pub location: RawPath,
+    /// For a tree inside an archive, the archive's path, which `location` can't be
+    /// split to give: any path may hold `!/`.
+    pub archive: Option<RawPath>,
     pub kind: CopyKind,
     /// Every release label found, most trusted first.
     pub releases: Vec<Release>,
@@ -160,6 +163,7 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
             File::Jdk(header) => out.copies.push(jdk_copy(header.as_ref().ok(), path.clone().into())),
             File::Icu => out.copies.push(TzdataCopy {
                 location: path.clone().into(),
+                archive: None,
                 kind: CopyKind::Icu,
                 releases: vec![],
                 zone_count: 0,
@@ -174,9 +178,13 @@ pub fn scan(tree: &Tree, window: Window) -> Scan {
                 };
                 let lent = entries.iter().map(|(path, contents)| (path.clone(), lend(contents)));
                 for group in source::group_entries(lent) {
-                    let location =
-                        if group.root.is_empty() { path.clone().into() } else { tree::in_archive(path, &group.root) };
+                    let (location, archive) = if group.root.is_empty() {
+                        (path.clone().into(), None)
+                    } else {
+                        (tree::in_archive(path, &group.root), Some(path.clone().into()))
+                    };
                     let Some(mut copy) = tree_copy(group, location, copy_kind, window) else { continue };
+                    copy.archive = archive;
                     if *kind == ArchiveKind::Zip {
                         let update_bash = path.join(b"../update.bash");
                         copy.releases = tree.text(&update_bash).and_then(source::go_release).into_iter().collect();
@@ -227,6 +235,7 @@ fn tree_copy(group: Group<&[u8]>, location: RawPath, kind: CopyKind, window: Win
     }
     Some(TzdataCopy {
         location,
+        archive: None,
         kind,
         releases: vec![],
         zone_count,
@@ -239,6 +248,7 @@ fn tree_copy(group: Group<&[u8]>, location: RawPath, kind: CopyKind, window: Win
 fn jdk_copy(header: Option<&tzdata_formats::jdk::TzdbDatHeader>, location: RawPath) -> TzdataCopy {
     TzdataCopy {
         location,
+        archive: None,
         kind: CopyKind::Jdk,
         releases: header.iter().map(|h| Release::new(h.releases.join(","), ReleaseSource::JdkHeader)).collect(),
         zone_count: header.map_or(0, |h| h.region_ids.len()),

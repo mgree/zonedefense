@@ -446,6 +446,7 @@ mod tests {
         }
         TzdataCopy {
             location: location.into(),
+            archive: None,
             kind: crate::scan::CopyKind::Zoneinfo,
             releases: vec![],
             zone_count: zones.len(),

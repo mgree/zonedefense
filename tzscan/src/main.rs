@@ -152,6 +152,9 @@ impl fmt::Display for Scanned {
 #[derive(Serialize)]
 struct CopyReport<'a> {
     location: &'a RawPath,
+    /// The file the copy is, or is in: its archive, for a tree inside one.
+    #[serde(skip)]
+    artifact: &'a RawPath,
     kind: CopyKind,
     /// The most trusted release label.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +229,8 @@ const COVERAGE_NAMES: usize = 12;
 
 struct Finding<'a> {
     copy: &'a RawPath,
+    /// The file the copy is, or is in: see [`CopyReport::artifact`].
+    artifact: &'a RawPath,
     /// The copy's index among the copies.
     index: usize,
     is_reference: bool,
@@ -421,6 +426,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         let partial = compared.is_some_and(|(ds, r)| ds.zones().len() < r.zones().len().div_ceil(2));
         copies.push(CopyReport {
             location: &copy.location,
+            artifact: copy.archive.as_ref().unwrap_or(&copy.location),
             kind: copy.kind,
             version: label,
             releases: copy.releases.iter().map(ReleaseReport::new).collect(),
@@ -481,7 +487,17 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         if reported.iter().any(|d| cli.args.fails(d.severity)) {
             failed = true;
         }
-        findings.push(Finding { copy: &copy.location, index, is_reference, partial: coverage, counts, reported, diff });
+        let artifact = copy.archive.as_ref().unwrap_or(&copy.location);
+        findings.push(Finding {
+            copy: &copy.location,
+            artifact,
+            index,
+            is_reference,
+            partial: coverage,
+            counts,
+            reported,
+            diff,
+        });
     }
 
     timings.done("compare");

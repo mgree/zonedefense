@@ -255,6 +255,35 @@ fn shows_argument_paths_by_their_bytes() {
     assert!(stderr.starts_with(&format!("tzscan: cannot open the scan root {shown}: ")), "{stderr}");
 }
 
+/// A copy's artifact is the file it is or is in, whatever its path holds: `!/` included.
+#[test]
+fn locates_copies_in_archives_by_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    copy_tree(&testdata("debian-2026f"), &root.join("usr/share/zoneinfo"));
+    let odd = root.join("opt/x!");
+    copy_tree(&testdata("debian-2026f/Europe"), &odd.join("zoneinfo/Europe"));
+    let mut b = tar::Builder::new(fs::File::create(odd.join("zoneinfo.tar")).unwrap());
+    b.append_path_with_name(testdata("debian-2026f/Etc/UTC"), "share/zoneinfo/Etc/UTC").unwrap();
+    b.finish().unwrap();
+    drop(b);
+    let (_, r) = tzscan(&[root.to_str().unwrap()]);
+    let artifacts: Vec<(String, String)> = run(&r)["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["properties"]["location"].as_str().unwrap().into(), a["location"]["uri"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        artifacts,
+        [
+            ("/opt/x!/zoneinfo".into(), "opt/x!/zoneinfo".into()),
+            ("/opt/x!/zoneinfo.tar!/share/zoneinfo".into(), "opt/x!/zoneinfo.tar".into()),
+            ("/usr/share/zoneinfo".into(), "usr/share/zoneinfo".into()),
+        ]
+    );
+}
+
 #[test]
 fn scans_rootfs_tar() {
     let dir = tempfile::tempdir().unwrap();
