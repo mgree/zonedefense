@@ -201,7 +201,9 @@ pub fn zone_from_path(p: &[u8]) -> Option<String> {
 /// reference.
 #[derive(Clone, Copy)]
 pub struct Identify<'a> {
-    pub copies: &'a [TzdataCopy],
+    /// The reference's copy first, when it is one: a file found by content is said to be
+    /// like the first copy that has its content.
+    pub copies: &'a [&'a TzdataCopy],
     pub reference: Option<&'a TzdbInstance>,
 }
 
@@ -326,7 +328,7 @@ fn file_zone(tree: &Tree, identify: Identify<'_>, start: Start, found: &mut Vec<
                 let in_copies: Vec<(&TzdataCopy, String, Vec<String>)> = identify
                     .copies
                     .iter()
-                    .filter_map(|c| {
+                    .filter_map(|&c| {
                         let dir = TreePath::new(&c.location);
                         let (zone, aliases) = matching(c.tzdb.as_ref()?, &raw, |name| dir.join(name.as_bytes()) == at)?;
                         Some((c, zone, aliases))
@@ -458,7 +460,7 @@ mod tests {
         let (utc_bytes, utc) = fixed(0, "UTC");
         let (_, tokyo) = fixed(9 * 3600, "JST");
         let t = tree(&[], &[("/etc/localtime", File::Tzif(utc_bytes))]);
-        let in_use = |copies: &[TzdataCopy], reference: Option<&TzdbInstance>| {
+        let in_use = |copies: &[&TzdataCopy], reference: Option<&TzdbInstance>| {
             let (in_use, notes) = detect(&t, false, Identify { copies, reference }, &[], &[]);
             let in_use: Vec<String> = in_use
                 .iter()
@@ -472,7 +474,7 @@ mod tests {
         let app = copy("/opt/app/zoneinfo", &[("Etc/UTC", &utc), ("Etc/Universal", &utc)]);
         let reference = copy("/ref", &[("Etc/UTC", &utc)]).tzdb;
         assert_eq!(
-            in_use(&[system, app], reference.as_ref()),
+            in_use(&[&system, &app], reference.as_ref()),
             (
                 vec![r#"Etc/UTC also ["UTC", "Zulu", "Etc/Universal"]: /etc/localtime (same content in /usr/share/zoneinfo and 1 other copy)"#.to_string()],
                 vec![]
@@ -481,7 +483,7 @@ mod tests {
         // The reference only when no copy has it.
         let other = copy("/usr/share/zoneinfo", &[("Asia/Tokyo", &tokyo)]);
         assert_eq!(
-            in_use(std::slice::from_ref(&other), reference.as_ref()),
+            in_use(&[&other], reference.as_ref()),
             (vec![r#"Etc/UTC also []: /etc/localtime (same content in the reference)"#.to_string()], vec![])
         );
         // A file that is in a copy itself doesn't name itself.
@@ -489,7 +491,7 @@ mod tests {
         let (got, _) = detect(
             &t,
             false,
-            Identify { copies: &[copy("/opt", &[("tz", &utc)])], reference: reference.as_ref() },
+            Identify { copies: &[&copy("/opt", &[("tz", &utc)])], reference: reference.as_ref() },
             &[],
             &[],
         );
@@ -505,7 +507,7 @@ mod tests {
         let new = copy("/new", &[("Asia/Calcutta", &kolkata), ("Asia/Kolkata", &kolkata)]);
         let reference = copy("/ref", &[("Asia/Kolkata", &kolkata)]).tzdb;
         let t = tree(&[], &[("/etc/localtime", File::Tzif(fixed(19800, "IST").0))]);
-        let (got, _) = detect(&t, false, Identify { copies: &[old, new], reference: reference.as_ref() }, &[], &[]);
+        let (got, _) = detect(&t, false, Identify { copies: &[&old, &new], reference: reference.as_ref() }, &[], &[]);
         match &got[..] {
             [InUse { zone, aliases, sources }] if zone == "Asia/Kolkata" && *aliases == ["Asia/Calcutta"] => {
                 assert_eq!(sources.iter().join("; "), "/etc/localtime (same content in /old and 1 other copy)")
@@ -514,7 +516,7 @@ mod tests {
         }
         let tokyo_only = copy("/ref", &[("Asia/Tokyo", &tokyo)]).tzdb;
         assert_eq!(
-            in_use(std::slice::from_ref(&other), tokyo_only.as_ref()),
+            in_use(&[&other], tokyo_only.as_ref()),
             (vec![], vec!["/etc/localtime matches no zone in the copies found or the reference".to_string()])
         );
     }

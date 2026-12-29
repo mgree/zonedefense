@@ -29,7 +29,7 @@ use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
 use crate::inuse::InUse;
-use crate::scan::{CopyKind, CopyNote, Scan};
+use crate::scan::{CopyKind, CopyNote, Scan, TzdataCopy};
 use crate::stream::{StreamError, Tool};
 use crate::tree::{TreePath, Unreadable};
 use crate::walk::SkippedMount;
@@ -361,7 +361,12 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         _ => None,
     };
 
-    let identify = inuse::Identify { copies: &scan.copies, reference };
+    // The reference's copy first, when it is one: the name a file is found by is the first
+    // copy's.
+    let (first, others): (Vec<_>, Vec<_>) =
+        scan.copies.iter().enumerate().partition(|(i, _)| Some(*i) == reference_idx);
+    let copies: Vec<&TzdataCopy> = first.into_iter().chain(others).map(|(_, c)| c).collect();
+    let identify = inuse::Identify { copies: &copies, reference };
     let (in_use, in_use_notes) = inuse::detect(&tree, live, identify, &scan.configured, &cli.zones);
     notes.extend(in_use_notes.iter().map(ToString::to_string));
     let in_use_names: Vec<String> = in_use.iter().map(|u| u.zone.clone()).collect();
