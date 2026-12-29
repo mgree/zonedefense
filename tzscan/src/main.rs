@@ -22,7 +22,9 @@ use thiserror::Error;
 use tzdata_cli::{ArgsError, CompareArgs};
 use tzdata_compare::{DifferenceSeverity, Presence, Side, TzdbDiff, ZoneDiff, compare_tzdbs, render};
 use tzdata_formats::path::RawPath;
-use tzdata_formats::source::{EntryError, LoadError, Loaded, Release, ReleaseSource, load_path, releases_disagree};
+use tzdata_formats::source::{
+    EntryError, LoadError, Loaded, Release, ReleaseSource, TarError, load_path, releases_disagree,
+};
 use tzdata_model::civil::UtcDate;
 use tzdata_model::{ContentHash, Timestamp, TzdbInstance};
 
@@ -121,7 +123,7 @@ impl Timings {
     fn done(&mut self, phase: &str) {
         let now = Instant::now();
         if self.enabled {
-            let took = now - self.last;
+            let took = now.saturating_duration_since(self.last);
             eprintln!("tzscan: {phase}: {took:.3?}");
         }
         self.last = now;
@@ -234,6 +236,44 @@ struct Finding<'a> {
     diff: TzdbDiff,
 }
 
+/// What every copy is compared against: `--reference`, or a copy scanned.
+#[derive(Clone, Copy)]
+struct Reference<'a> {
+    /// `--reference`'s path, or the copy's location.
+    name: &'a RawPath,
+    tzdb: &'a TzdbInstance,
+    /// The most trusted release label.
+    release: Option<&'a str>,
+    /// The copy scanned that it is, if it is one.
+    copy: Option<&'a TzdataCopy>,
+}
+
+/// Something the run noted that isn't a finding.
+enum RunNote<'a> {
+    OpenFileLimit(walk::FileLimitError),
+    MountTable(std::io::Error),
+    /// `--reference` is a tar that breaks off.
+    ReferenceBreaks {
+        path: &'a RawPath,
+        error: &'a TarError,
+    },
+    InUse(inuse::Note),
+}
+
+impl fmt::Display for RunNote<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RunNote::OpenFileLimit(e) => write!(f, "{e}"),
+            RunNote::MountTable(e) => write!(f, "cannot read the mount table, so no mounts were skipped: {e}"),
+            RunNote::ReferenceBreaks { path, error } => write!(
+                f,
+                "the reference {path} is a tar archive that breaks off ({error}); only its zones before that were compared"
+            ),
+            RunNote::InUse(note) => write!(f, "{note}"),
+        }
+    }
+}
+
 struct Report<'a> {
     scanned: Scanned,
     files_seen: u64,
@@ -243,10 +283,9 @@ struct Report<'a> {
     window_start: UtcDate,
     window_end: UtcDate,
     now: Timestamp,
-    reference: Option<String>,
-    reference_version: Option<&'a str>,
+    reference: Option<Reference<'a>>,
     in_use: &'a [InUse],
-    notes: &'a [String],
+    notes: Vec<RunNote<'a>>,
     copies: Vec<CopyReport<'a>>,
     findings: Vec<Finding<'a>>,
 }
@@ -292,7 +331,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     let excludes: Vec<TreePath> = cli.exclude.iter().map(|x| TreePath::new(x)).collect();
     let mut notes = Vec::new();
     if let Err(e) = walk::raise_open_file_limit() {
-        notes.push(e.to_string());
+        notes.push(RunNote::OpenFileLimit(e));
     }
     let mut skipped_mounts = Vec::new();
     let image =
@@ -313,7 +352,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         let root = RawPath::from(root.as_path().canonicalize().map_err(|source| Error::Root { path: root, source })?);
         match walk::skipped_mounts(root.as_path(), &cli.include_fs) {
             Ok(mounts) => skipped_mounts = mounts,
-            Err(e) => notes.push(format!("cannot read the mount table, so no mounts were skipped: {e}")),
+            Err(e) => notes.push(RunNote::MountTable(e)),
         }
         let mut skip: HashSet<TreePath> = excludes.iter().cloned().collect();
         skip.extend(skipped_mounts.iter().map(|m| m.tree_path.clone()));
@@ -328,55 +367,56 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
     timings.done("scan");
 
     let external_reference = match &cli.reference {
-        Some(p) => Some(load_path(p.as_path(), window).map_err(Error::Reference)?),
+        Some(path) => Some((path, load_path(path.as_path(), window).map_err(Error::Reference)?)),
         None => None,
     };
-    if let (Some(p), Some(Loaded { broken: Some(e), .. })) = (&cli.reference, &external_reference) {
-        notes.push(format!(
-            "the reference {p} is a tar archive that breaks off ({e}); only its zones before that were compared"
-        ));
+    if let Some((path, Loaded { broken: Some(error), .. })) = &external_reference {
+        notes.push(RunNote::ReferenceBreaks { path, error });
     }
     timings.done("load the reference");
-    let reference_idx = if external_reference.is_some() { None } else { pick_reference(&scan) };
-    let reference: Option<&TzdbInstance> = match &external_reference {
-        Some(loaded) => Some(&loaded.tzdb),
-        None => reference_idx.and_then(|i| scan.copies[i].tzdb.as_ref()),
+    let reference = match &external_reference {
+        Some((path, loaded)) => Some(Reference {
+            name: path,
+            tzdb: &loaded.tzdb,
+            release: loaded.releases.first().map(|r| r.label.as_str()),
+            copy: None,
+        }),
+        None => pick_reference(&scan).map(|(copy, tzdb)| Reference {
+            name: &copy.location,
+            tzdb,
+            release: copy.releases.first().map(|r| r.label.as_str()),
+            copy: Some(copy),
+        }),
     };
-    let reference_release: Option<&str> = match &external_reference {
-        Some(loaded) => loaded.releases.first(),
-        None => reference_idx.and_then(|i| scan.copies[i].releases.first()),
-    }
-    .map(|r| r.label.as_str());
-    let reference_name = match (&cli.reference, reference_idx) {
-        (Some(p), _) => Some(p.to_string()),
-        (None, Some(i)) => Some(scan.copies[i].location.to_string()),
-        _ => None,
-    };
+    let is_reference = |copy: &TzdataCopy| reference.and_then(|r| r.copy).is_some_and(|r| std::ptr::eq(r, copy));
 
     // The reference's copy first, when it is one: the name a file is found by is the first
     // copy's.
-    let (first, others): (Vec<_>, Vec<_>) =
-        scan.copies.iter().enumerate().partition(|(i, _)| Some(*i) == reference_idx);
-    let copies: Vec<&TzdataCopy> = first.into_iter().chain(others).map(|(_, c)| c).collect();
-    let identify = inuse::Identify { copies: &copies, reference };
+    let (first, others): (Vec<&TzdataCopy>, Vec<&TzdataCopy>) = scan.copies.iter().partition(|c| is_reference(c));
+    let copies: Vec<&TzdataCopy> = first.into_iter().chain(others).collect();
+    let identify = inuse::Identify { copies: &copies, reference: reference.map(|r| r.tzdb) };
     let (in_use, in_use_notes) = inuse::detect(&tree, live, identify, &scan.configured, &cli.zones);
-    notes.extend(in_use_notes.iter().map(ToString::to_string));
+    notes.extend(in_use_notes.into_iter().map(RunNote::InUse));
     let in_use_names: Vec<String> = in_use.iter().map(|u| u.zone.clone()).collect();
     // The zones in use and those of the same content as one found by content: any could
     // be the one, so a difference in any is reported.
     let in_use_or_alias: Vec<String> =
         in_use.iter().flat_map(|u| [&u.zone].into_iter().chain(&u.aliases)).cloned().collect();
-    let reference_fp = reference.map(|r| r.fingerprint());
+    let reference_fp = reference.map(|r| r.tzdb.fingerprint());
 
     let mut copies = Vec::new();
     let mut findings = Vec::new();
     let mut failed = false;
-    for (i, copy) in scan.copies.iter().enumerate() {
+    for (index, copy) in scan.copies.iter().enumerate() {
         let fp = copy.tzdb.as_ref().map(|d| d.fingerprint());
-        let is_reference = reference_idx == Some(i);
+        let is_reference = is_reference(copy);
         let label = copy.releases.first().map(|r| r.label.as_str());
+        let reference_release = reference.and_then(|r| r.release);
         let label_differs =
             copy.tzdb.is_none() && label.is_some() && reference_release.is_some_and(|rv| label != Some(rv));
+        let compared = copy.tzdb.as_ref().zip(reference.map(|r| r.tzdb));
+        // Under half the reference's zones.
+        let partial = compared.is_some_and(|(ds, r)| ds.zones().len() < r.zones().len().div_ceil(2));
         copies.push(CopyReport {
             location: &copy.location,
             kind: copy.kind,
@@ -389,12 +429,10 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
             is_reference,
             matches_reference: fp.zip(reference_fp).map(|(a, b)| a == b),
             label_differs,
-            partial: false,
+            partial,
             problems: copy.problems.iter().map(|p| ProblemReport { name: &p.name, error: &p.error }).collect(),
         });
-        let (Some(ds), Some(r)) = (&copy.tzdb, reference) else { continue };
-        let partial = ds.zones().len() * 2 < r.zones().len();
-        copies.last_mut().unwrap().partial = partial;
+        let Some((ds, r)) = compared else { continue };
         let mut diff = if is_reference || fp == reference_fp {
             TzdbDiff {
                 window,
@@ -441,15 +479,7 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         if reported.iter().any(|d| cli.args.fails(d.severity)) {
             failed = true;
         }
-        findings.push(Finding {
-            copy: &copy.location,
-            index: i,
-            is_reference,
-            partial: coverage,
-            counts,
-            reported,
-            diff,
-        });
+        findings.push(Finding { copy: &copy.location, index, is_reference, partial: coverage, counts, reported, diff });
     }
 
     timings.done("compare");
@@ -461,16 +491,15 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
         window_start: window.start.date(),
         window_end: window.end.date(),
         now,
-        reference: reference_name,
-        reference_version: reference_release,
+        reference,
         in_use: &in_use,
-        notes: &notes,
+        notes,
         copies,
         findings,
     };
     match cli.format {
         Format::Sarif => tzdata_cli::print_json(&sarif::log(&report, &cli)),
-        Format::Text => tzdata_cli::print(text(&report, &cli, &in_use_or_alias, reference)),
+        Format::Text => tzdata_cli::print(text(&report, &cli, &in_use_or_alias)),
     }
     .map_err(Error::Write)?;
     timings.done("report");
@@ -481,24 +510,28 @@ fn run(cli: Cli) -> Result<ExitCode, Error> {
 fn is_in_use(d: &ZoneDiff, in_use: &[String]) -> bool {
     let counterpart = match &d.presence {
         Presence::Aliased { counterpart, .. } => Some(counterpart),
-        _ => None,
+        Presence::Both { .. } | Presence::OnlyIn { .. } | Presence::Neither { .. } => None,
     };
     in_use.iter().any(|u| *u == d.name || counterpart == Some(u))
 }
 
 /// The scanned system's /usr/share/zoneinfo, else the tree with the most zones (ties
-/// broken by the latest release label).
-fn pick_reference(scan: &Scan) -> Option<usize> {
-    let readable = || scan.copies.iter().enumerate().filter(|(_, c)| c.tzdb.is_some());
+/// broken by the latest release label); and its contents.
+fn pick_reference(scan: &Scan) -> Option<(&TzdataCopy, &TzdbInstance)> {
+    let readable = || scan.copies.iter().filter_map(|c| Some((c, c.tzdb.as_ref()?)));
     readable()
-        .find(|(_, c)| c.location == "/usr/share/zoneinfo")
-        .or_else(|| readable().max_by_key(|(_, c)| (c.zone_count, c.releases.first().map(|r| r.label.clone()))))
-        .map(|(i, _)| i)
+        .find(|(c, _)| c.location == "/usr/share/zoneinfo")
+        .or_else(|| readable().max_by_key(|(c, _)| (c.zone_count, c.releases.first().map(|r| &r.label))))
 }
 
-fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstance>) -> String {
+/// How many sources of a zone in use text output lists.
+const SOURCES_SHOWN: usize = 3;
+
+fn text(r: &Report, cli: &Cli, in_use: &[String]) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "tzscan: {} ({} files, {} unreadable)", r.scanned, r.files_seen, r.unreadable.len());
+    let Report { scanned, files_seen, window_start, window_end, now, .. } = r;
+    let unreadable = r.unreadable.len();
+    let _ = writeln!(out, "tzscan: {scanned} ({files_seen} files, {unreadable} unreadable)");
     if !r.unreadable.is_empty() {
         // By directory, most first: which parts of the system the scan couldn't see.
         let by_dir = r.unreadable.iter().counts_by(|u| u.path.parent());
@@ -507,8 +540,7 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         let shown =
             by_dir.iter().take(UNREADABLE_SHOWN).format_with(", ", |(dir, n), f| f(&format_args!("{dir} ({n})")));
         let _ = write!(out, "unreadable, by directory: {shown}");
-        if by_dir.len() > UNREADABLE_SHOWN {
-            let more = by_dir.len() - UNREADABLE_SHOWN;
+        if let Some(more) = by_dir.len().checked_sub(UNREADABLE_SHOWN).filter(|&more| more > 0) {
             let _ = write!(out, ", and {more} more directories");
         }
         let _ = writeln!(out, " (see --format sarif)");
@@ -520,15 +552,15 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             .format_with(", ", |SkippedMount { path, fs_type, .. }, f| f(&format_args!("{path} ({fs_type})")));
         let _ = writeln!(out, "skipped mounts: {mounts} (see --include-fs)");
     }
-    let _ = writeln!(out, "window {} to {}, now {}", r.window_start, r.window_end, r.now);
-    match (&r.reference, r.reference_version) {
-        (Some(name), Some(v)) => {
-            let _ = writeln!(out, "reference: {name} (tzdata {v})");
+    let _ = writeln!(out, "window {window_start} to {window_end}, now {now}");
+    match r.reference {
+        Some(Reference { name, release: Some(release), .. }) => {
+            let _ = writeln!(out, "reference: {name} (tzdata {release})");
         }
-        (Some(name), None) => {
+        Some(Reference { name, release: None, .. }) => {
             let _ = writeln!(out, "reference: {name} (no release label)");
         }
-        (None, _) => {
+        None => {
             let _ = writeln!(out, "reference: none (no readable tz data found)");
         }
     }
@@ -538,19 +570,24 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
         out.push_str("  none found (use --zone to name some)\n");
     }
     for InUse { zone, aliases, sources } in r.in_use {
-        let missing = reference.is_some_and(|d| !d.zones().contains_key(zone));
+        let missing = r.reference.is_some_and(|reference| !reference.tzdb.zones().contains_key(zone));
         let missing = if missing { " [not in reference]" } else { "" };
         let aliases = if aliases.is_empty() { String::new() } else { format!(" [or {}]", aliases.join(", ")) };
-        let sources = sources.iter().join("; ");
-        let _ = writeln!(out, "  {zone}{missing}{aliases}  ({sources})");
+        let shown = sources.iter().take(SOURCES_SHOWN).join("; ");
+        let more = match sources.len().checked_sub(SOURCES_SHOWN).filter(|&more| more > 0) {
+            Some(more) => format!("; and {more} more (see --format sarif)"),
+            None => String::new(),
+        };
+        let _ = writeln!(out, "  {zone}{missing}{aliases}  ({shown}{more})");
     }
-    for n in r.notes {
-        let _ = writeln!(out, "  note: {n}");
+    for note in &r.notes {
+        let _ = writeln!(out, "  note: {note}");
     }
 
+    let count = r.copies.len();
     let distinct =
         r.copies.iter().filter_map(|c| c.fingerprint.as_ref()).collect::<std::collections::BTreeSet<_>>().len();
-    let _ = writeln!(out, "\nCopies found: {} ({} distinct readable contents)", r.copies.len(), distinct);
+    let _ = writeln!(out, "\nCopies found: {count} ({distinct} distinct readable contents)");
     let loc_w = r.copies.iter().map(|c| c.location.to_string().chars().count()).max().unwrap_or(0).min(70);
     for c in &r.copies {
         let status = if c.is_reference {
@@ -569,26 +606,22 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             }
         };
         let status = if c.releases_disagree {
-            let labels: Vec<String> = c.releases.iter().map(|r| format!("{} ({})", r.label, r.source)).collect();
-            format!("{status}; release labels disagree: {}", labels.join(", "))
+            let labels = c
+                .releases
+                .iter()
+                .format_with(", ", |ReleaseReport { label, source }, f| f(&format_args!("{label} ({source})")));
+            format!("{status}; release labels disagree: {labels}")
         } else {
             status
         };
+        let CopyReport { location, kind, zones, .. } = c;
+        let version = c.version.unwrap_or("?");
         let short = c.fingerprint.map(|f| f.short());
-        let content: &dyn std::fmt::Display = match &short {
+        let content: &dyn fmt::Display = match &short {
             Some(s) => s,
             None => &"-",
         };
-        let _ = writeln!(
-            out,
-            "  {:<loc_w$}  {:<8} {:<8} {:>4} zones  {:<12}  {}",
-            c.location,
-            c.kind,
-            c.version.unwrap_or("?"),
-            c.zones,
-            content,
-            status,
-        );
+        let _ = writeln!(out, "  {location:<loc_w$}  {kind:<8} {version:<8} {zones:>4} zones  {content:<12}  {status}");
     }
 
     if r.findings.is_empty() {
@@ -598,26 +631,26 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
     out.push_str("\nFindings:\n");
     let through = cli.args.detail_through();
     for f in &r.findings {
+        let Finding { copy, .. } = f;
+        let counts = render::SeverityCounts(&f.diff);
         if f.is_reference {
-            let _ = writeln!(out, "\n{} (the reference): {}", f.copy, render::SeverityCounts(&f.diff));
+            let _ = writeln!(out, "\n{copy} (the reference): {counts}");
         } else {
-            let _ = writeln!(out, "\n{} vs reference: {}", f.copy, render::SeverityCounts(&f.diff));
+            let _ = writeln!(out, "\n{copy} vs reference: {counts}");
         }
-        if let Some(c) = &f.partial {
-            let _ = write!(out, "  partial copy: {} of the reference's {} zones", c.zones, c.reference_zones);
-            match &c.names {
+        if let Some(Coverage { zones, reference_zones, names, lacks_in_use }) = &f.partial {
+            let _ = write!(out, "  partial copy: {zones} of the reference's {reference_zones} zones");
+            match names {
                 Some(names) => {
-                    let _ = writeln!(out, " ({})", names.join(", "));
+                    let names = names.join(", ");
+                    let _ = writeln!(out, " ({names})");
                 }
                 None => out.push('\n'),
             }
-            if !c.lacks_in_use.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  lacks zones in use: {}{}",
-                    c.lacks_in_use.join(", "),
-                    if cli.strict_partial { "" } else { " (not failing; see --strict-partial)" }
-                );
+            if !lacks_in_use.is_empty() {
+                let lacks = lacks_in_use.join(", ");
+                let not_failing = if cli.strict_partial { "" } else { " (not failing; see --strict-partial)" };
+                let _ = writeln!(out, "  lacks zones in use: {lacks}{not_failing}");
             }
         }
         let mut shown = f.diff.clone();
@@ -638,19 +671,18 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
             let _ = write!(out, "{zones}");
         }
         if !cli.all_zones {
+            // Every severity shown, but zones one copy alone has, which are counted by
+            // the copy that has them.
             let others: Vec<&ZoneDiff> = f.diff.diffs.iter().filter(|d| !is_in_use(d, in_use)).collect();
-            let mut parts: Vec<String> = [
-                DifferenceSeverity::Current,
-                DifferenceSeverity::Future,
-                DifferenceSeverity::Limit2038,
-                DifferenceSeverity::Alias,
-            ]
-            .iter()
-            .filter_map(|&c| match others.iter().filter(|d| d.severity == c).count() {
-                0 => None,
-                n => Some(format!("{n} {c}")),
-            })
-            .collect();
+            let alone = |d: &&&ZoneDiff| d.alone_in().is_some();
+            let mut parts: Vec<String> = DifferenceSeverity::ALL
+                .iter()
+                .filter(|&&severity| severity <= through)
+                .filter_map(|&severity| match others.iter().filter(|d| d.severity == severity && !alone(d)).count() {
+                    0 => None,
+                    n => Some(format!("{n} {severity}")),
+                })
+                .collect();
             for (side, label) in [(Side::Copy, "only in this copy"), (Side::Reference, "only in reference")] {
                 let n = others.iter().filter(|d| d.alone_in() == Some(side)).count();
                 if n > 0 {
@@ -658,7 +690,8 @@ fn text(r: &Report, cli: &Cli, in_use: &[String], reference: Option<&TzdbInstanc
                 }
             }
             if !parts.is_empty() {
-                let _ = writeln!(out, "  other zones: {} (use --all-zones)", parts.join(", "));
+                let parts = parts.join(", ");
+                let _ = writeln!(out, "  other zones: {parts} (use --all-zones)");
             }
         }
     }

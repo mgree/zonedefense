@@ -483,3 +483,21 @@ fn walks_whole_with_few_file_descriptors() {
     assert_eq!(invocation["toolExecutionNotifications"], serde_json::json!([]), "{invocation:#}");
     assert_eq!(invocation["properties"]["files_seen"], 600);
 }
+
+/// Zones not in use are counted through the least severe difference shown, as the zones
+/// in use are detailed.
+#[test]
+fn counts_other_zones_through_the_level_shown() {
+    let other_zones = |extra: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_tzscan"))
+            .args(["--reference", testdata("debian-2026f").to_str().unwrap()])
+            .arg(testdata("pytz-2023c"))
+            .args(extra)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        text.lines().find(|l| l.starts_with("  other zones:")).unwrap_or_else(|| panic!("{text}")).to_string()
+    };
+    assert_eq!(other_zones(&[]), "  other zones: 1 current, 1 alias (use --all-zones)");
+    assert_eq!(other_zones(&["--all"]), "  other zones: 1 current, 1 alias, 1 metadata (use --all-zones)");
+}

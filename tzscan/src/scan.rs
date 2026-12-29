@@ -91,18 +91,25 @@ pub struct ConfiguredZone {
     pub source: Configured,
 }
 
-/// Where application configuration names a zone.
+/// Where application configuration names a zone: a file, and the settings in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Configured {
     /// `postgresql.conf` or `postgresql.auto.conf`.
     pub path: TreePath,
-    pub key: PostgresKey,
+    /// At least one.
+    pub keys: Vec<PostgresKey>,
 }
 
 impl fmt::Display for Configured {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Configured { path, key } = self;
-        write!(f, "{path} {key}")
+        let Configured { path, keys } = self;
+        write!(f, "{path} ")?;
+        let mut sep = "";
+        for key in keys {
+            write!(f, "{sep}{key}")?;
+            sep = ", ";
+        }
+        Ok(())
     }
 }
 
@@ -252,9 +259,14 @@ fn postgres_zones(text: &str, path: &TreePath) -> Vec<ConfiguredZone> {
             }
         }
     }
-    set.into_iter()
-        .filter(|(_, zone)| !zone.is_empty())
-        .map(|(key, zone)| ConfiguredZone { zone, source: Configured { path: path.clone(), key } })
+    // One source per zone, naming every setting that sets it.
+    let mut by_zone: BTreeMap<String, Vec<PostgresKey>> = BTreeMap::new();
+    for (key, zone) in set.into_iter().filter(|(_, zone)| !zone.is_empty()) {
+        by_zone.entry(zone).or_default().push(key);
+    }
+    by_zone
+        .into_iter()
+        .map(|(zone, keys)| ConfiguredZone { zone, source: Configured { path: path.clone(), keys } })
         .collect()
 }
 
@@ -298,13 +310,15 @@ mod tests {
         };
         assert_eq!(
             zones("#timezone = 'UTC'\ntimezone = 'Europe/Kyiv'  # set by initdb\nlog_timezone='Etc/UTC'\n"),
-            ["/p timezone: Europe/Kyiv", "/p log_timezone: Etc/UTC"]
+            ["/p log_timezone: Etc/UTC", "/p timezone: Europe/Kyiv"]
         );
         // Any case, no `=`, unquoted, the last setting of each.
         assert_eq!(
             zones("TimeZone 'America/New_York'\n  LOG_TIMEZONE = UTC # comment\nlog_timezone = Asia/Tokyo#x\n"),
             ["/p timezone: America/New_York", "/p log_timezone: Asia/Tokyo"]
         );
+        // One source for a zone both set.
+        assert_eq!(zones("timezone = UTC\nlog_timezone = UTC\n"), ["/p timezone, log_timezone: UTC"]);
         // Quotes within quotes, a `#` within quotes, and settings that aren't these.
         assert_eq!(
             zones("timezone = 'a''b\\'c#d'\ntimezone_abbreviations = 'Default'\nlog_timezone = ''\n"),

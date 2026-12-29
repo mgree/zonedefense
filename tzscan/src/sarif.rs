@@ -76,7 +76,7 @@ pub enum ResultProperties<'a> {
 /// The reference and the zones in use: what every result is judged against.
 #[derive(Serialize)]
 pub struct RunProperties<'a> {
-    reference: Option<&'a str>,
+    reference: Option<&'a RawPath>,
     reference_version: Option<&'a str>,
     in_use: &'a [InUse],
     /// The differences each compared copy has, by severity, reported or not.
@@ -188,7 +188,7 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
         }
         if c.label_differs {
             let version = c.version.unwrap_or("?");
-            let reference = report.reference_version.unwrap_or("?");
+            let reference = report.reference.and_then(|r| r.release).unwrap_or("?");
             let message = format!(
                 "{copy} is labeled tzdata {version}, the reference {reference}; its contents aren't compared yet",
                 copy = c.location
@@ -213,7 +213,8 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
             Notification::new("unreadable", Level::Warning, message, vec![at_path(u.path)])
         })
         .collect();
-    notifications.extend(report.notes.iter().map(|n| Notification::new("note", Level::Note, n.clone(), Vec::new())));
+    notifications
+        .extend(report.notes.iter().map(|n| Notification::new("note", Level::Note, n.to_string(), Vec::new())));
 
     let artifacts = report
         .copies
@@ -244,8 +245,8 @@ pub fn log<'a>(report: &'a Report<'a>, cli: &Cli) -> Log<'a> {
         artifacts,
         results,
         properties: RunProperties {
-            reference: report.reference.as_deref(),
-            reference_version: report.reference_version,
+            reference: report.reference.map(|r| r.name),
+            reference_version: report.reference.and_then(|r| r.release),
             in_use: report.in_use,
             counts,
         },
